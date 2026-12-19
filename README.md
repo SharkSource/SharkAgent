@@ -1,0 +1,241 @@
+# SharkAgent
+
+Cliente desktop de IA para programação, para uso pessoal, com vários provedores:
+Claude, OpenAI, Gemini e modelos locais (Ollama, LM Studio etc.).
+
+Tudo em Rust, em um só executável:
+
+```
+app/src/
+├── main.rs           argumentos e escolha do modo (janela ou console)
+├── protocol.rs       mensagens entre a interface e o agente
+├── agent/            fala com os provedores; não conhece a interface
+│   ├── host.rs       conversas abertas, inclusive em segundo plano
+│   ├── adapter.rs    trait AgentAdapter e pedidos de permissão
+│   ├── providers.rs  liga cada "type" do providers.json a um adaptador
+│   ├── claude.rs     Claude, pelo Claude Code instalado
+│   ├── generic.rs    agente próprio, para os demais provedores
+│   ├── models.rs     formatos de API: Chat Completions, Responses e Gemini
+│   ├── tools.rs      ferramentas do agente próprio (com paths.rs e shell.rs)
+│   ├── store.rs      conversas salvas em disco
+│   ├── library.rs    skills e plugins instalados
+│   ├── kit.rs        agentes e ferramentas que os plugins acrescentam
+│   ├── mcp.rs        cliente dos servidores MCP dos plugins
+│   ├── attach.rs     arquivos anexados às mensagens
+│   ├── config.rs     leitura e alteração do providers.json
+│   ├── secrets.rs    remove chaves de tudo que sai do agente
+│   └── tests.rs      testes com um provedor falso
+├── state.rs          estado da interface, sem nada de WinUI
+├── ui/               janela: tema, navegação, conversa, listas e ajustes
+├── voice/            leitura das respostas em voz alta
+│   ├── script.rs     do Markdown ao que é falado
+│   ├── model.rs      modelo de voz: texto em códigos, códigos em som
+│   └── player.rs     saída de som e velocidade
+├── dictation.rs      microfone, transcrição e conversa por voz
+├── hearing.rs        quando a pessoa começa e termina de falar
+├── onnx.rs           abertura dos modelos locais de voz e ditado
+├── action.rs         traduz chamadas de ferramenta: verbo, alvo, alteração
+├── diff.rs           comparação linha a linha
+├── markdown.rs       leitura das respostas
+├── settings.rs       tema, letras, lateral, abas, voz e últimas escolhas
+├── picker.rs         seletor de pastas e arquivos do Windows
+├── caret.rs          cursor do campo de texto
+├── font.rs           letra dos controles do WinUI
+├── icon.rs           ícone da janela
+├── clipboard.rs      copiar texto
+├── console.rs        modo texto
+└── terminal.rs       abre um console quando o .exe não tem um
+```
+
+## Requisitos
+
+- Windows 11 com o Windows App Runtime 2.x
+- Rust com a toolchain MSVC
+- Para o Claude: Claude Code instalado, com login feito ou `apiKey` no `providers.json`
+
+## Rodando
+
+```powershell
+cd app
+cargo run -- C:\caminho\do\projeto                 # janela
+cargo run -- --console C:\caminho\do\projeto       # modo texto
+cargo run -- --console --provider ollama --model qwen3 C:\caminho\do\projeto
+```
+
+Sem a pasta, a janela usa a da última conversa, e o modo console, a atual. No console, `/ajuda` lista os comandos.
+
+Para distribuir, bastam o `SharkAgent.exe` e o `DirectML.dll` gerados por `cargo build --release`,
+na mesma pasta. Nesse modo,
+o diagnóstico vai para `%APPDATA%\SharkAgent\sharkagent.log`, refeito a cada execução.
+
+## Configuração
+
+Os provedores, as chaves, o tema e as letras ficam em **Ajustes**, dentro do app. Os dados são
+gravados em `%APPDATA%\SharkAgent`: `providers.json` (provedores e chaves, em texto puro) e
+`settings.json` (tema, letras, lateral, abas, voz e últimas escolhas). O formato do primeiro, para quem quiser editar:
+
+```json
+{
+  "providers": [
+    { "id": "claude", "type": "claude-code", "name": "Claude", "models": ["default", "opus", "sonnet", "haiku"] },
+    { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "sk-...", "models": [] },
+    { "id": "gemini", "type": "google", "name": "Gemini", "apiKey": "...", "models": [] },
+    { "id": "ollama", "type": "openai-compatible", "name": "Ollama", "baseUrl": "http://localhost:11434/v1", "models": [] }
+  ]
+}
+```
+
+| campo     | uso                                                                  |
+|-----------|----------------------------------------------------------------------|
+| `id`      | identificador único                                                  |
+| `type`    | `claude-code`, `openai`, `google` ou `openai-compatible`             |
+| `name`    | nome na interface (opcional)                                         |
+| `models`  | modelos do seletor; vazio consulta a lista no próprio provedor       |
+| `apiKey`  | chave; no Claude é opcional e substitui o login                      |
+| `baseUrl` | obrigatório em `openai-compatible`, opcional em `openai` e `google`  |
+
+O Ollama costuma usar uma janela de contexto pequena e corta o início da conversa sem
+avisar. Para usar ferramentas, aumente-a (variável `OLLAMA_CONTEXT_LENGTH`) e escolha um
+modelo com suporte a tools.
+
+## Conversas
+
+Cada conversa é um arquivo JSON em `%APPDATA%\SharkAgent\conversations`, salvo ao fim de
+cada resposta. Ao reabrir uma, a próxima mensagem continua com o contexto anterior. Uma
+conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
+lado do título, na navegação, fica cheio quando ela espera uma decisão sua.
+
+Cada conversa aberta ganha uma aba na barra de título, com o mesmo ponto: vazado enquanto o agente
+trabalha, cheio quando espera você. `Ctrl+Tab` e `Ctrl+Shift+Tab` passam de uma a outra, e
+`Ctrl+W`, o X ou o botão do meio do mouse fecham. Fechar a aba não exclui a conversa nem para o
+agente. As abas voltam quando o app é reaberto.
+
+`Ctrl+N` começa uma conversa e `Ctrl+P` vai para a busca, no topo da lateral: `Enter` abre
+a primeira encontrada e `Esc` volta para onde você estava. O botão direito em uma conversa
+da lateral permite fixar, renomear ou excluir.
+
+Clicar em um projeto da lateral começa uma conversa na pasta dele. O botão de menu, na
+barra de título, recolhe a lateral aos ícones; em janelas estreitas ela já começa
+recolhida e, quando aberta, fica por cima da página.
+
+Com o Claude, o contexto fica no histórico do próprio Claude Code: se ele for apagado, a
+conversa ainda pode ser lida, mas não continuada.
+
+## Anexos
+
+O `+` da caixa de mensagem adiciona arquivos, de qualquer pasta:
+
+- **Imagens** (PNG, JPEG, GIF e WebP, até 3,7 MB) vão como imagens. O modelo escolhido
+  precisa aceitá-las, o que nem todo modelo local faz.
+- **Textos** vão junto da mensagem, até 200 KB somados.
+- **Os demais** são só citados pelo caminho, e o agente os abre com as ferramentas dele.
+
+O `providers.json` é recusado, porque contém as chaves. Fora do Claude, o conteúdo dos
+anexos fica guardado no arquivo da conversa, para ela poder ser continuada.
+
+## Voz
+
+O alto-falante embaixo de uma resposta a lê em voz alta, e o mesmo botão para a leitura. Em
+**Ajustes** dá para ler todas automaticamente, enquanto são escritas, e escolher a velocidade.
+Trechos de código não são lidos. Enviar uma mensagem, ditar ou sair da conversa cala a voz.
+
+Tudo roda neste computador: o texto em códigos de fala no processador, o som na placa de
+vídeo, por DirectML. O modelo ocupa 800 MB em disco e cerca de 1,2 GB de memória. Ele abre
+junto com o app, para a primeira leitura não esperar, e sai da memória após meia hora sem uso. Um programa pesado aberto, como um jogo, atrasa a voz.
+
+Sem os arquivos do modelo em `%APPDATA%\SharkAgent\voice`, o botão não aparece. Eles são o
+Chatterbox multilíngue v3 em ONNX:
+
+| Origem, no Hugging Face | Arquivos |
+| --- | --- |
+| `Masterx/chatterbox-multilingual-v3-ONNX` | `tokenizer.json`, `embed_tokens.onnx`, `language_model_q4.onnx` e os `.onnx_data` deles |
+| `KitsuMate/chatterbox-multilingual-v3-onnx` | `flow_prepare_slim.onnx`, `flow_step_fp16.onnx`, `vocoder_prefix_sum.onnx` e os `.onnx.data` deles |
+
+## Ditado
+
+O microfone da caixa de mensagem, ou `Ctrl+R`, começa a ouvir. `Enter` ou o mesmo botão
+termina, e o texto, já pontuado, aparece na caixa para revisar e enviar; `Esc` descarta. A
+gravação para sozinha em cinco minutos. O áudio não é salvo nem sai deste computador.
+
+Sem os arquivos em `%APPDATA%\SharkAgent\dictation` (670 MB), o botão não aparece. Eles vêm de
+`istupakov/parakeet-tdt-0.6b-v3-onnx`, no Hugging Face: `vocab.txt`, `nemo128.onnx`,
+`encoder-model.int8.onnx` e `decoder_joint-model.int8.onnx`. O modelo é o Parakeet TDT 0.6B v3,
+da NVIDIA (CC BY 4.0), e roda em processadores de qualquer marca.
+
+## Conversa por voz
+
+O fone de ouvido da caixa de mensagem abre o microfone e o deixa aberto: cada fala vira uma
+mensagem quando você faz uma pausa de quase um segundo, e a resposta é falada enquanto é
+escrita. Falar por cima cala a voz e interrompe o agente; se não eram palavras, ela continua de
+onde parou. Com caixas de som funciona, mas com fone é mais fácil interromper.
+
+Pedidos de permissão são avisados em voz alta, mas só valem com clique, porque o microfone
+também ouve outras pessoas. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
+fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e de ditado.
+
+## Skills e plugins
+
+- **Skills:** lidas de `~/.claude/skills`, de `.claude/skills` do projeto e dos plugins
+  ligados. Digite `@` em qualquer ponto da mensagem e escolha uma: as setas movem,
+  `Enter` ou `Tab` completa e `Esc` fecha a lista. Funciona com qualquer provedor, e dá
+  para chamar mais de uma.
+- **Plugins:** os instalados no Claude Code, ligados ou desligados por provedor na página
+  Plugins. Sem uma escolha, vale o que está no Claude Code, que o app nunca altera; as
+  escolhas ficam no campo `plugins` de cada provedor, no `providers.json`.
+
+O Claude usa os plugins por inteiro. Para os demais provedores, o app adapta o que tem
+formato aberto:
+
+| Parte do plugin | Nos demais provedores |
+| --- | --- |
+| Skills e comandos | `@plugin:nome` envia as instruções |
+| Agentes | ferramenta `use_agent`; o agente só recebe as ferramentas que o arquivo dele permite |
+| Servidores MCP | ferramentas `find_plugin_tools` e `call_plugin_tool`; o servidor só liga quando é usado |
+| Hooks, LSP e mudanças na tela do Claude Code | não funcionam |
+
+Uma skill que dependa de recursos próprios do Claude Code pode funcionar só em parte.
+
+## Permissões e segurança
+
+- **Claude:** valem as regras do Claude Code, incluindo as suas configurações e as do
+  projeto aberto (que podem conter hooks). Abra só pastas em que confia.
+- **Demais provedores:** `write_file`, `edit_file` e `run_command` sempre pedem
+  permissão. `read_file`, `list_dir` e `search_text` são livres na pasta de trabalho e
+  pedem permissão fora dela. `call_plugin_tool` sempre pede, e os agentes de plugins
+  seguem estas mesmas regras.
+- **Servidores de plugins:** um servidor local é um programa do plugin e roda com os seus
+  privilégios. As chaves que ele declara vêm das variáveis de ambiente.
+- Um comando autorizado roda com os seus privilégios, sem sandbox.
+- As ferramentas de arquivo recusam o `providers.json`, e as chaves são trocadas por
+  `[REDACTED]` nos eventos, nos logs, nas conversas salvas e nos resultados de ferramentas.
+
+## Como as partes conversam
+
+A interface envia `Command` e recebe `Event` (em `protocol.rs`) por canais. Regras:
+
+- Todo `UserMessage` aceito termina com exatamente um `TurnEnd`.
+- Várias conversas podem trabalhar ao mesmo tempo; `session_id` diz de qual é cada evento.
+- `Session` pode se repetir: o Claude só informa o modelo real no primeiro turno.
+
+O Claude roda como processo filho (`claude -p --input-format=stream-json`), com uma
+mensagem JSON por linha. Os pedidos de permissão usam as mensagens `control_request`, as
+mesmas do SDK oficial, que não têm documentação pública. Se uma atualização do Claude
+Code quebrar a integração, o lugar de olhar é `agent/claude.rs`.
+
+## Novo provedor
+
+Se ele fala o formato da OpenAI, basta uma entrada `openai-compatible` no
+`providers.json`. Se tem um formato HTTP próprio, acrescente uma variante a `Api`, em
+`agent/models.rs`. Nos outros casos, implemente `AgentAdapter`. Os dois são ligados a um
+`type` em `agent/providers.rs`, e a interface não muda.
+
+## Testes
+
+```powershell
+cd app
+cargo test
+cargo test -- --ignored real_claude    # usa o Claude real e um pouco da cota
+cargo test -- --ignored real_preparation   # gera uma frase com o modelo de voz, sem som
+cargo test -- --ignored real_transcription # o ditado transcreve a voz do app, sem som
+cargo clippy --all-targets
+```

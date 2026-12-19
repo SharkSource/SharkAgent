@@ -1,0 +1,6 @@
+target/
+*.log
+.env
+.env.*
+# Contém chaves de API; o arquivo em uso fica em %APPDATA%\SharkAgent
+providers.json

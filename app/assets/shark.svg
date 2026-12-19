@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sea" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="248">
+      <stop offset="0" stop-color="#1486a6"/>
+      <stop offset="1" stop-color="#0a4765"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sea)" d="M8 195 V59 A51 51 0 0 1 59 8 H197 A51 51 0 0 1 248 59 V195 Z"/>
+  <g transform="translate(130 114) scale(.94) translate(-117 -120) rotate(-20 128 128)">
+    <path fill="#f4f8fa" d="M236 126 C212 98 182 86 150 84 C140 60 122 42 94 34 C102 54 102 74 98 92 C82 98 70 106 60 114 C50 92 36 76 14 66 C24 90 30 108 32 124 C28 142 22 156 12 172 C34 166 50 154 62 138 C90 160 128 172 172 166 C192 162 204 154 212 146 C222 142 232 136 236 126 Z"/>
+    <path fill="#c3d6df" d="M236 126 C196 138 120 140 62 138 C90 160 128 172 172 166 C192 162 204 154 212 146 C222 142 232 136 236 126 Z"/>
+    <path fill="#f4f8fa" d="M158 146 C150 178 132 200 102 212 C112 190 114 170 112 146 Z"/>
+    <path fill="none" stroke="#0d5a78" stroke-width="6" stroke-linecap="round" d="M150 104 C144 112 144 120 148 129 M134 104 C128 112 128 120 132 129"/>
+    <circle cx="188" cy="112" r="8" fill="#0d5a78"/>
+  </g>
+  <path fill="#4fc3dc" d="M8 184 C28 178 44 180 62 186 C84 193 104 190 126 184 C148 178 168 182 190 187 C212 191 230 186 248 182 V197 A51 51 0 0 1 197 248 H59 A51 51 0 0 1 8 197 Z"/>
+</svg>

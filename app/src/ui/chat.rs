@@ -1,0 +1,833 @@
+//! Conversa nova e conversa em andamento.
+
+use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice, counts};
+use super::sidebar::signal;
+use super::theme::{
+    BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
+    composer_button, conversation_menu, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button,
+    text, with_fallback,
+};
+use super::{Chat, Message};
+use crate::action::{self, Action, Icon};
+use crate::diff::{Block, Kind};
+use crate::state::{Conversation, Dictation, Entry, Page, Signal, State, folder_name, short_path};
+use std::path::Path;
+use std::rc::Rc;
+use windows_reactor::*;
+
+const MAX_FOLDERS: usize = 10;
+/// Altura da caixa de mensagem com uma linha.
+const COMPOSER: f64 = 52.0;
+/// Anexos lado a lado na caixa de mensagem.
+const FILES_PER_ROW: usize = 3;
+/// Altura de uma skill na lista do "@" e quantas aparecem sem rolar.
+const SKILL: f64 = 44.0;
+const VISIBLE_SKILLS: usize = 4;
+/// Espaço do modelo e dos botões de ditar, conversar e enviar, à direita do texto.
+const CONTROLS: f64 = 352.0;
+
+/// Ícone, nome, resumo e pedido completo das sugestões da tela inicial.
+const SUGGESTIONS: [(&str, &str, &str, &str); 4] = [
+    (
+        glyph::LIBRARY,
+        "Entender o projeto",
+        "Explicar como este projeto está organizado",
+        "Explique como este projeto está organizado: o que ele faz, quais são as partes principais e por onde começar a ler.",
+    ),
+    (
+        glyph::BUG,
+        "Achar um bug",
+        "Procurar um bug e propor a correção",
+        "Procure um bug neste projeto. Mostre onde ele está e explique a correção antes de alterar qualquer arquivo.",
+    ),
+    (
+        glyph::CHECKLIST,
+        "Escrever testes",
+        "Escrever os testes que mais fazem falta",
+        "Veja quais partes importantes deste projeto não têm testes e escreva os que mais fazem falta.",
+    ),
+    (
+        glyph::SEARCH,
+        "Revisar alterações",
+        "Revisar as alterações que ainda não têm commit",
+        "Revise as alterações deste projeto que ainda não têm commit e aponte os problemas que encontrar.",
+    ),
+];
+
+pub fn suggestion(index: usize) -> &'static str {
+    SUGGESTIONS[index].3
+}
+
+pub struct Refs {
+    pub input: ElementRef<TextBox>,
+    pub scroll: ElementRef<ScrollView>,
+    pub search: ElementRef<TextBox>,
+    pub skills: ElementRef<ScrollView>,
+    pub tabs: ElementRef<ScrollView>,
+}
+
+impl Refs {
+    /// Deixa à vista a skill destacada, com uma vizinha de cada lado.
+    pub fn show_skill(&self, index: usize) {
+        let offset = (index as f64 - 1.0).max(0.0) * SKILL;
+        _ = self.skills.request_scroll_to(0.0, offset, false, |_| {});
+    }
+}
+
+/// A pasta da conversa e o menu dela, no alto da página.
+pub fn about(conversation: &Conversation, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let item = &conversation.item;
+    let options = icon_button(glyph::MORE, "Opções da conversa", palette.primary).menu(conversation_menu(
+        &item.session_id,
+        item.pinned,
+        context,
+    ));
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .margin(Thickness::new(MARGIN, 8.0, MARGIN, 8.0))
+        .children((
+            labeled(glyph::FOLDER, folder_name(&item.work_dir), palette.secondary)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .tooltip(&item.work_dir),
+            Border::new().grid_column(1).content(options),
+        ))
+}
+
+pub fn new_conversation(
+    state: &State,
+    focused: bool,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> Grid {
+    // Com texto digitado elas somem sem liberar o espaço, para nada pular.
+    let visible = state.draft.text.is_empty();
+    let suggestions = SUGGESTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (glyph, name, summary, _))| {
+            let content = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(16.0)
+                .children((
+                    icon(glyph, palette.secondary),
+                    line(*summary, BODY, palette.secondary),
+                ));
+            let suggestion = quiet_button()
+                .height(44.0)
+                .padding(Thickness::xy(16.0, 0.0))
+                .is_enabled(visible)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .automation_name(*name)
+                .content(content)
+                .on_click(context.message(Message::Suggest(index)));
+            keyed(index, suggestion)
+        });
+    let title = match folder_name(&state.work_dir) {
+        folder if folder.is_empty() => "O que vamos fazer?".to_owned(),
+        folder => format!("O que vamos fazer em {folder}?"),
+    };
+    let title = line(title, TITLE, palette.primary)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .automation_heading_level(AutomationHeadingLevel::Level1);
+    let folder = Border::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .margin(Thickness::new(0.0, 4.0, 0.0, 20.0))
+        .content(folder_menu(state, palette, context));
+    // Um pouco acima do centro, onde o olho espera o começo da página.
+    Grid::new()
+        .rows([GridLength::Star(2.0), GridLength::Auto, GridLength::Star(3.0)])
+        .children((StackPanel::new()
+            .grid_row(1)
+            .max_width(READING)
+            .margin(Thickness::xy(MARGIN, 0.0))
+            .children((
+                title,
+                folder,
+                composer(state, focused, palette, refs, context),
+                // A lista do "@" ocupa o lugar das sugestões, e nada se move.
+                Grid::new()
+                    .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                    .height(SKILL * VISIBLE_SKILLS as f64 + 16.0)
+                    .children((
+                        StackPanel::new()
+                            .margin(Thickness::xy(0.0, 8.0))
+                            .opacity(if visible { 1.0 } else { 0.0 })
+                            .keyed_children(suggestions),
+                        Grid::new()
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .keyed_children(skill_list(state, palette, refs, context)),
+                    )),
+            )),))
+}
+
+pub fn conversation(
+    state: &State,
+    conversation: &Conversation,
+    focused: bool,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> Grid {
+    let item = &conversation.item;
+    let mut rows = vec![
+        keyed("history", history(state, conversation, palette, refs, context)),
+        keyed(
+            "composer",
+            composer(state, focused, palette, refs, context)
+                .max_width(READING)
+                .margin(Thickness::new(MARGIN, 8.0, MARGIN, 20.0))
+                .grid_row(2),
+        ),
+    ];
+    if let Some(permission) = conversation.permissions.front() {
+        let action = action::describe(&permission.tool, &permission.input, &item.work_dir);
+        let replaces =
+            action.icon == Icon::Create && Path::new(&item.work_dir).join(&action.target).is_file();
+        let sheet = change_sheet(
+            &action,
+            replaces,
+            conversation.permissions.len(),
+            palette,
+            context,
+        );
+        rows.push(keyed("permission", sheet.grid_row(1)));
+    }
+    if let Some(list) = skill_list(state, palette, refs, context) {
+        // Por cima do fim da conversa, que assim não se move.
+        let list = Grid::new()
+            .grid_row(0)
+            .grid_row_span(2)
+            // Passa das bordas do texto, que de outro modo apareceria nos cantos redondos.
+            .max_width(READING + 16.0)
+            .margin(Thickness::xy(MARGIN - 8.0, 0.0))
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .keyed_children([list]);
+        rows.push(keyed("skills", list));
+    }
+    Grid::new()
+        .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .keyed_children(rows)
+}
+
+fn history(
+    state: &State,
+    conversation: &Conversation,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> ScrollView {
+    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool { .. });
+    let mut index = 0;
+    let mut views = Vec::new();
+    for chunk in conversation.entries.chunk_by(|a, b| is_tool(a) && is_tool(b)) {
+        let last = index + chunk.len() == conversation.entries.len();
+        let view: View = match &chunk[0] {
+            Entry::Tool { .. } => {
+                let actions = chunk.iter().filter_map(|entry| match entry {
+                    Entry::Tool { name, input } => {
+                        Some(action::describe(name, input, &conversation.item.work_dir))
+                    }
+                    _ => None,
+                });
+                View::component::<Steps>(StepsInput {
+                    actions: actions.collect(),
+                    palette: *palette,
+                    live: last && conversation.busy,
+                })
+            }
+            Entry::User { text, files } => card()
+                .corner_radius(OVERLAY_CORNER)
+                .padding(Thickness::xy(12.0, 8.0))
+                .margin(Thickness::new(96.0, 8.0, 0.0, 8.0))
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .content(said(text, files, palette))
+                .into(),
+            // Componente próprio: só a resposta que mudou é interpretada de novo.
+            Entry::Agent(content) => View::component::<Answer>(AnswerInput {
+                text: content.clone(),
+                palette: *palette,
+                finished: conversation.ends_turn(index).then_some(if last {
+                    conversation.item.updated_at
+                } else {
+                    0
+                }),
+                voice: state.has_voice.then(|| match state.reading_of(index) {
+                    Some(reading) if reading.sounding => Voice::Speaking,
+                    Some(_) => Voice::Preparing,
+                    None => Voice::Quiet,
+                }),
+                on_listen: context.callback(move |()| Message::Listen(index)),
+            }),
+            Entry::Notice(content) => text(content, CAPTION, palette.secondary).into(),
+            Entry::Error(content) => InfoBar::new()
+                .severity(InfoBarSeverity::Error)
+                .is_open(true)
+                .is_closable(false)
+                .message(content)
+                .into(),
+        };
+        views.push(keyed(index, view));
+        index += chunk.len();
+    }
+    if conversation.busy && conversation.permissions.is_empty() {
+        let ring = ProgressRing::new().is_active(true).width(16.0).height(16.0);
+        let mut parts = vec![
+            keyed("ring", ring),
+            keyed("text", text("Trabalhando", CAPTION, palette.secondary)),
+        ];
+        if state.reading.as_ref().is_some_and(|reading| reading.sounding) {
+            let quiet = icon_button(glyph::STOP, "Parar leitura", palette.secondary)
+                .on_click(context.message(Message::Quiet))
+                .tooltip("Parar leitura");
+            parts.push(keyed("quiet", quiet));
+        }
+        let working = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .height(32.0)
+            .spacing(12.0)
+            .keyed_children(parts);
+        views.push(keyed("working", working));
+    }
+    ScrollView::new()
+        .element_ref(&refs.scroll)
+        // Acompanha o fim da conversa, a menos que o usuário role para cima.
+        .vertical_anchor_ratio(1.0)
+        .content(
+            StackPanel::new()
+                .spacing(16.0)
+                .max_width(READING)
+                .margin(Thickness::new(MARGIN, 0.0, MARGIN, 24.0))
+                .keyed_children(views),
+        )
+}
+
+/// Mensagem do usuário: os anexos e, embaixo, o texto.
+fn said(text: &str, files: &[String], palette: &Palette) -> StackPanel {
+    let file = |file: &String| {
+        let name = labeled(file_glyph(file), folder_name(file), palette.secondary);
+        keyed(file.as_str(), name.tooltip(file))
+    };
+    let text = (!text.is_empty()).then(|| keyed("text", prose(text, BODY, palette.primary)));
+    StackPanel::new()
+        .spacing(4.0)
+        .keyed_children(files.iter().map(file).chain(text))
+}
+
+fn file_glyph(file: &str) -> &'static str {
+    let extension = Path::new(file).extension().map(|e| e.to_ascii_lowercase());
+    let images = ["png", "jpg", "jpeg", "gif", "webp"];
+    if extension.is_some_and(|extension| images.iter().any(|image| extension == *image)) {
+        glyph::PICTURE
+    } else {
+        glyph::READ
+    }
+}
+
+/// O pedido de permissão, mostrado como uma folha de alteração.
+fn change_sheet(
+    action: &Action,
+    replaces: bool,
+    waiting: usize,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> Border {
+    let title = match (&action.command, action.target.is_empty()) {
+        (Some(_), _) => "Executar comando".to_owned(),
+        (None, true) => action.verb.clone(),
+        (None, false) => format!("{} {}", action.verb, action.target),
+    };
+    let mut body: Vec<KeyedView> = Vec::new();
+    if replaces {
+        body.push(keyed(
+            "replaces",
+            text("Substitui todo o arquivo atual", CAPTION, palette.removed),
+        ));
+    }
+    if let Some(command) = &action.command {
+        body.push(keyed("command", code(command, palette)));
+    }
+    if !action.change.is_empty() {
+        let blocks = action
+            .change
+            .iter()
+            .enumerate()
+            .map(|(index, b)| keyed(index, change_block(b, palette)));
+        body.push(keyed(
+            "change",
+            Border::new()
+                .border_brush(palette.hairline)
+                .border_thickness(1.0)
+                .corner_radius(CORNER)
+                .content(StackPanel::new().keyed_children(blocks)),
+        ));
+    }
+    if !action.details.is_empty() {
+        body.push(keyed("details", code(&action.details, palette)));
+    }
+
+    let queue = if waiting > 1 {
+        format!("mais {} na fila", waiting - 1)
+    } else {
+        String::new()
+    };
+    let decide = |name: &str, allow| {
+        Button::new()
+            .content(name)
+            .min_width(96.0)
+            .on_click(context.message(Message::Permit(allow)))
+    };
+    card()
+        .padding(16.0)
+        .max_width(READING)
+        .margin(Thickness::xy(MARGIN, 0.0))
+        .automation_name("Pedido de permissão")
+        .transitions([ThemeTransition::Entrance])
+        .content(
+            StackPanel::new().spacing(12.0).children((
+                Grid::new()
+                    .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        signal(palette, Signal::Waiting),
+                        line(title, BODY, palette.primary)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .grid_column(1),
+                        counts(action, palette).grid_column(2),
+                    )),
+                ScrollView::new()
+                    .max_height(320.0)
+                    .content(StackPanel::new().spacing(8.0).keyed_children(body)),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        decide("Permitir", true).style(ButtonStyle::Accent),
+                        decide("Negar", false),
+                        text(queue, CAPTION, palette.secondary).margin(Thickness::xy(8.0, 0.0)),
+                    )),
+            )),
+        )
+}
+
+fn change_block(block: &Block, palette: &Palette) -> Border {
+    let (mark, color, fill) = match block.kind {
+        Kind::Same => (' ', palette.secondary, Color::transparent()),
+        Kind::Removed => ('\u{2212}', palette.removed, palette.removed_fill),
+        Kind::Added => ('+', palette.added, palette.added_fill),
+    };
+    let lines: Vec<String> = block
+        .text
+        .split('\n')
+        .map(|line| format!("{mark} {line}"))
+        .collect();
+    Border::new()
+        .background(fill)
+        .padding(Thickness::xy(12.0, 4.0))
+        .content(
+            mono(lines.join("\n"), color)
+                .line_height(20.0)
+                .text_wrapping(TextWrapping::Wrap)
+                .is_text_selection_enabled(true),
+        )
+}
+
+fn code(content: &str, palette: &Palette) -> Border {
+    Border::new()
+        .border_brush(palette.hairline)
+        .border_thickness(1.0)
+        .corner_radius(CORNER)
+        .padding(Thickness::xy(16.0, 12.0))
+        .content(
+            mono(content, palette.primary)
+                .line_height(20.0)
+                .text_wrapping(TextWrapping::Wrap)
+                .is_text_selection_enabled(true),
+        )
+}
+
+/// A caixa de mensagem: anexos em cima, texto no meio e os controles nas pontas.
+fn composer(
+    state: &State,
+    focused: bool,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> Border {
+    let sender = context.sender();
+    let draft = state.composing();
+    let placeholder = match state.dictation {
+        _ if state.talk.is_some() => state.talk_status().unwrap_or_default(),
+        Dictation::Listening => "Ouvindo. Enter termina, Esc descarta",
+        Dictation::Transcribing => "Transcrevendo",
+        Dictation::Off if state.current().is_some() => "Responda ou digite @ para skills",
+        Dictation::Off => "Descreva a tarefa ou digite @ para skills",
+    };
+    // Com anexos em cima, só os cantos de baixo são arredondados.
+    let top = if draft.files.is_empty() { CORNER } else { 0.0 };
+    let corners = CornerRadius::new(top, top, CORNER, CORNER);
+    let input = TextBox::new()
+        .element_ref(&refs.input)
+        .automation_name("Mensagem")
+        .placeholder_text(placeholder)
+        .text(&draft.text)
+        .accepts_return(true)
+        .text_wrapping(TextWrapping::Wrap)
+        .background(palette.field)
+        .corner_radius(corners)
+        .padding(Thickness::new(52.0, 16.0, CONTROLS, 16.0))
+        .min_height(COMPOSER)
+        .max_height(320.0)
+        .on_text_changed(context.callback(|text: Rc<str>| Message::Draft(text.to_string())));
+    let choosing = state.mention.is_some();
+    let listening = state.dictation == Dictation::Listening;
+    let talking = state.talk.is_some();
+    let input = Border::new()
+        .on_got_focus(context.callback(|_: FocusEventInfo| Message::ComposerFocus(true)))
+        .on_lost_focus(context.callback(|_: FocusEventInfo| Message::ComposerFocus(false)))
+        .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+            // Shift+Enter continua quebrando a linha.
+            if info.modifiers != InputModifiers::NONE {
+                return false;
+            }
+            let message = match info.key {
+                VirtualKey::ENTER => Message::Enter,
+                VirtualKey::ESCAPE if listening => Message::CancelDictation,
+                VirtualKey::TAB if choosing => Message::Enter,
+                VirtualKey::UP if choosing => Message::MoveSkill(false),
+                VirtualKey::DOWN if choosing => Message::MoveSkill(true),
+                VirtualKey::ESCAPE if choosing => Message::CloseSkills,
+                VirtualKey::ESCAPE if talking => Message::Talk,
+                _ => return false,
+            };
+            sender.send(message)
+        }))
+        .content(input);
+    // Cobre o contorno e o sublinhado que o WinUI desenha no campo. Os de fora são iguais,
+    // mas incluem os anexos.
+    let (background, fill) = if focused {
+        (palette.field_under_focus, palette.field_focused)
+    } else {
+        (palette.field, palette.field)
+    };
+    let cover = Border::new()
+        .is_hit_test_visible(false)
+        .border_brush(fill)
+        .border_thickness(2.0)
+        .corner_radius(corners);
+    // A linha de baixo é a dos campos do Windows: com o foco, mais grossa e na cor de destaque.
+    let line: Brush = if focused {
+        ThemeBrush::Accent.into()
+    } else {
+        palette.strong.into()
+    };
+    let underline = Border::new()
+        .is_hit_test_visible(false)
+        .grid_row_span(2)
+        .border_brush(line)
+        .border_thickness(Thickness::new(0.0, 0.0, 0.0, if focused { 2.0 } else { 1.0 }))
+        .corner_radius(CORNER);
+    Border::new()
+        .background(background)
+        .border_brush(palette.hairline)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 0.0))
+        .corner_radius(CORNER)
+        .content(
+            Grid::new().rows([GridLength::Auto, GridLength::Auto]).children((
+                Grid::new().keyed_children(attachments(&draft.files, fill, palette, context)),
+                Grid::new()
+                    .grid_row(1)
+                    .children((input, cover, controls(state, palette, context))),
+                underline,
+            )),
+        )
+}
+
+fn attachments(
+    files: &[String],
+    fill: Color,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> Option<KeyedView> {
+    let chips = files.iter().enumerate().map(|(index, file)| {
+        let name = folder_name(file);
+        let remove = icon_button(glyph::CLOSE, &format!("Remover {name}"), palette.secondary)
+            .on_click(context.message(Message::Detach(file.clone())))
+            .grid_column(2);
+        let content = Grid::new()
+            .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .children((
+                icon(file_glyph(file), palette.secondary),
+                line(&name, BODY, palette.primary).grid_column(1),
+                remove,
+            ));
+        let chip = Border::new()
+            .grid_row((index / FILES_PER_ROW) as i32)
+            .grid_column((index % FILES_PER_ROW) as i32)
+            .background(palette.raised)
+            .corner_radius(CORNER)
+            .padding(Thickness::new(12.0, 0.0, 0.0, 0.0))
+            .content(content)
+            .tooltip(file);
+        keyed(file.as_str(), chip)
+    });
+    let strip = Border::new()
+        .background(fill)
+        .corner_radius(CornerRadius::new(CORNER, CORNER, 0.0, 0.0))
+        .padding(Thickness::new(8.0, 8.0, 8.0, 0.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR; FILES_PER_ROW])
+                .rows(vec![GridLength::Auto; files.len().div_ceil(FILES_PER_ROW)])
+                .column_spacing(8.0)
+                .row_spacing(8.0)
+                .keyed_children(chips),
+        );
+    (!files.is_empty()).then(|| keyed("files", strip))
+}
+
+/// Skills que combinam com o "@" sendo digitado.
+fn skill_list(
+    state: &State,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> Option<KeyedView> {
+    let selected = state.mention.as_ref()?.selected;
+    let matches = state.matches();
+    let visible = matches.len().min(VISIBLE_SKILLS) as f64;
+    let rows = matches.iter().enumerate().map(|(index, skill)| {
+        let name = format!("@{}", skill.name);
+        let content = Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(16.0)
+            .children((
+                line(&name, BODY, palette.primary)
+                    .font_family(with_fallback(code_family()))
+                    .max_width(280.0),
+                line(&skill.description, CAPTION, palette.secondary).grid_column(1),
+            ));
+        let button = Button::new()
+            .style(ButtonStyle::Subtle)
+            .height(SKILL)
+            .padding(Thickness::xy(12.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .automation_name(&name)
+            .content(content)
+            .on_click(context.message(Message::ChooseSkill(index)));
+        let fill = if index == selected {
+            palette.raised
+        } else {
+            Color::transparent()
+        };
+        let row = Border::new()
+            .background(fill)
+            .corner_radius(CORNER)
+            .content(button);
+        keyed(skill.name.clone(), row)
+    });
+    let list = Border::new()
+        .automation_name("Skills")
+        .background(palette.flyout)
+        .border_brush(palette.flyout_stroke)
+        .border_thickness(1.0)
+        .corner_radius(OVERLAY_CORNER)
+        .padding(4.0)
+        .content(
+            ScrollView::new()
+                .element_ref(&refs.skills)
+                .height(visible * SKILL)
+                .content(StackPanel::new().keyed_children(rows)),
+        );
+    Some(keyed("skills", list))
+}
+
+/// Anexar à esquerda; modelo e enviar à direita.
+fn controls(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let current = state.current();
+    let attach = composer_button(glyph::ADD, "Adicionar arquivos")
+        .style(ButtonStyle::Subtle)
+        .on_click(context.message(Message::PickFiles))
+        .tooltip("Adicionar arquivos");
+    // Com chaves distintas, um botão nunca herda o estilo do outro.
+    let action = if current.is_some_and(|conversation| conversation.busy) {
+        let stop = composer_button(glyph::STOP, "Parar").on_click(context.message(Message::Stop));
+        keyed("stop", stop)
+    } else {
+        let send = composer_button(glyph::SEND, "Enviar")
+            .style(ButtonStyle::Accent)
+            .is_enabled(state.can_send())
+            .on_click(context.message(Message::Send));
+        keyed("send", send)
+    };
+    // Ouvindo, o botão é o de terminar; transcrevendo, só espera.
+    let dictate: View = match state.dictation {
+        Dictation::Off => composer_button(glyph::MICROPHONE, "Ditar")
+            .style(ButtonStyle::Subtle)
+            .on_click(context.message(Message::Dictate))
+            .tooltip("Ditar (Ctrl+R)"),
+        Dictation::Listening => composer_button(glyph::STOP, "Terminar ditado")
+            .style(ButtonStyle::Accent)
+            .on_click(context.message(Message::Dictate))
+            .tooltip("Terminar e transcrever (Enter)"),
+        Dictation::Transcribing => ProgressRing::new()
+            .is_active(true)
+            .width(16.0)
+            .height(16.0)
+            .margin(10.0)
+            .into(),
+    };
+    let dictate_key = match state.dictation {
+        Dictation::Off => "dictate",
+        Dictation::Listening => "listening",
+        Dictation::Transcribing => "transcribing",
+    };
+    let dictate = (state.has_dictation && state.talk.is_none()).then(|| keyed(dictate_key, dictate));
+    let can_talk = state.has_voice && state.has_dictation && state.dictation == Dictation::Off;
+    let talk = can_talk.then(|| match state.talk {
+        Some(_) => {
+            let end = composer_button(glyph::TALK, "Encerrar conversa por voz")
+                .style(ButtonStyle::Accent)
+                .on_click(context.message(Message::Talk))
+                .tooltip("Encerrar conversa por voz (Esc)");
+            keyed("talking", end)
+        }
+        None => {
+            let start = composer_button(glyph::TALK, "Conversar por voz")
+                .style(ButtonStyle::Subtle)
+                .on_click(context.message(Message::Talk))
+                .tooltip("Conversar por voz");
+            keyed("talk", start)
+        }
+    });
+    let voice = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children(dictate.into_iter().chain(talk));
+    let model: View = match current {
+        Some(conversation) => {
+            let provider = state.provider_name(&conversation.item.provider);
+            model_name(provider, &conversation.active_model, palette)
+                .max_width(200.0)
+                .into()
+        }
+        None => model_menu(state, palette, context),
+    };
+    Grid::new()
+        .height(36.0)
+        .margin(8.0)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .columns([
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
+        .column_spacing(8.0)
+        .children((
+            attach,
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(2)
+                .content(model),
+            voice.grid_column(3),
+            Grid::new().grid_column(4).keyed_children([action]),
+        ))
+}
+
+/// Projetos conhecidos e o seletor de pastas do Windows.
+fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    const PICK: &str = "pick";
+    let projects = state.projects();
+    let same_name = |name: &str| projects.iter().filter(|project| project.name == name).count() > 1;
+    let folders = projects.iter().take(MAX_FOLDERS).map(|project| {
+        let label = if same_name(&project.name) {
+            &project.work_dir
+        } else {
+            &project.name
+        };
+        MenuItem::item(project.work_dir.clone(), label.as_str())
+    });
+    let pick = [
+        MenuItem::separator("separator"),
+        MenuItem::item(PICK, "Escolher outra pasta"),
+    ];
+    // O nome da pasta já está no título; aqui vai onde ela fica.
+    let name = match state.work_dir.as_str() {
+        "" => "Escolher pasta",
+        folder => &short_path(folder, 56),
+    };
+    quiet_button()
+        .automation_name("Pasta do projeto")
+        .content(dropdown(
+            labeled(glyph::FOLDER, name, palette.secondary).max_width(480.0),
+            palette,
+        ))
+        .menu(Menu::new(
+            folders.chain(pick),
+            context.callback(|key: Key| match key.as_str() {
+                Some(PICK) | None => Message::PickFolder,
+                Some(folder) => Message::Folder(Some(folder.to_owned())),
+            }),
+        ))
+        .tooltip(&state.work_dir)
+}
+
+/// Um submenu por provedor, com os modelos dele.
+fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    let name = match state.selected_model() {
+        Some((provider, model)) => model_name(&provider.name, model, palette),
+        None if state.loading_providers => model_name("", "Procurando modelos", palette),
+        None => model_name("", "Escolher modelo", palette),
+    };
+    let providers = state.providers.iter().enumerate().map(|(index, provider)| {
+        if provider.models.is_empty() {
+            return MenuItem::disabled(index, format!("{} (indisponível)", provider.name));
+        }
+        let models = provider.models.iter().enumerate();
+        let models = models.map(|(model, name)| MenuItem::item(format!("{index}/{model}"), name.as_str()));
+        MenuItem::submenu(index, provider.name.as_str(), models)
+    });
+    let extra = [
+        MenuItem::separator("separator"),
+        MenuItem::item("settings", "Configurar provedores"),
+    ];
+    let choose = context.callback(|key: Key| {
+        let choice = key.as_str().and_then(|key| key.split_once('/'));
+        match choice.map(|(provider, model)| (provider.parse(), model.parse())) {
+            Some((Ok(provider), Ok(model))) => Message::Select(provider, model),
+            _ => Message::Open(Page::Settings),
+        }
+    });
+    quiet_button()
+        .automation_name("Modelo")
+        .content(dropdown(name.max_width(168.0), palette))
+        .menu(Menu::new(providers.chain(extra), choose))
+}
+
+/// O provedor, mais apagado, e o modelo.
+fn model_name(provider: &str, model: &str, palette: &Palette) -> Grid {
+    let gap = if provider.is_empty() { 0.0 } else { 8.0 };
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR])
+        .column_spacing(gap)
+        .children((
+            line(provider, BODY, palette.secondary),
+            line(model, BODY, palette.primary).grid_column(1),
+        ))
+}
+
+fn dropdown(content: impl Into<View>, palette: &Palette) -> StackPanel {
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .children((
+            content.into(),
+            icon(glyph::EXPANDED, palette.secondary).font_size(12.0),
+        ))
+}

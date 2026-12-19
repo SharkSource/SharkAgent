@@ -1,0 +1,75 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+SharkAgent (antes FinAgent; só a pasta mantém o nome antigo) é um cliente desktop de IA para programação, para Windows, com vários provedores. Um único crate Rust em `app/`, com interface WinUI 3 pelo `windows-reactor`. O `README.md` descreve o uso, o formato do `providers.json` e a função de cada arquivo.
+
+## Comandos
+
+Tudo roda a partir de `app/`:
+
+```powershell
+cargo run -- C:\projeto                        # janela
+cargo run -- --console C:\projeto              # modo texto; exercita o agente sem interface
+cargo clippy --all-targets                     # deve ficar sem avisos
+cargo fmt --check                              # max_width = 110
+cargo test
+cargo test nome_do_teste                       # um só teste
+cargo test -- --ignored real_claude            # usa o Claude Code instalado e gasta cota
+cargo test -- --ignored real_plugins           # liga os servidores MCP instalados; usa a rede
+cargo test -- --ignored real_preparation       # modelo de voz instalado, sem som (real_voice toca de verdade)
+cargo test -- --ignored real_transcription     # o ditado transcreve a voz do app, sem som
+cargo test -- --ignored real_conversation      # conversa por voz simulada, sem som nem microfone
+cargo test -- --ignored --nocapture real_comparison  # texto falado x texto entendido; SHARKAGENT_TEXTS troca as frases
+cargo build --release                          # target\release\SharkAgent.exe
+```
+
+- O build de release falha enquanto o `SharkAgent.exe` gerado estiver aberto. Ao abrir uma versão nova, feche antes a janela anterior.
+- Para testar sem tocar nos dados reais, aponte `SHARKAGENT_CONFIG` para outro `providers.json`: as conversas, o `settings.json`, o log e as pastas `voice` e `dictation` (modelos) ficam ao lado dele. `CLAUDE_CONFIG_DIR` muda a pasta de onde vêm skills e plugins.
+- Em debug, `SHARKAGENT_MICROPHONE` põe um arquivo (16 bits, 16 kHz, sem cabeçalho) no lugar do microfone da conversa por voz, para testar a janela.
+- Em debug, o diagnóstico sai no console; em release, vai para `sharkagent.log`.
+
+## Arquitetura
+
+Duas metades que só se falam por canais, com os tipos de `protocol.rs`: a interface envia `Command` e recebe `Event`.
+
+```
+ui/ (WinUI) ── state.rs ──Command──▶ agent/host.rs ──▶ AgentAdapter ─┬─ claude.rs
+console.rs ◀───────────────Event──── (Outlet: redact)                └─ generic.rs ─▶ models.rs, tools.rs, kit.rs
+```
+
+- **`agent/` não conhece a interface.** O `host.rs` mantém as conversas (várias podem trabalhar ao mesmo tempo, separadas por `session_id`), grava em disco e é a única saída de eventos.
+- **Dois adaptadores.** `claude.rs` conduz o `claude` como processo filho, com JSON por linha; ferramentas, permissões e histórico são os do Claude Code. As mensagens `control_request` não têm documentação pública e são o primeiro lugar a olhar se uma atualização dele quebrar a integração. `generic.rs` é o agente próprio dos demais provedores: alterna modelo (`models.rs`, três formatos de API) e ferramentas (`tools.rs`, e `kit.rs` para as de plugins).
+- **Provedor novo:** compatível com a OpenAI, só uma entrada no `providers.json`; outro formato HTTP, uma variante de `Api` em `models.rs`; o resto, um `AgentAdapter`. O registro é em `providers.rs`, e a interface não muda.
+- **Plugins e skills** vêm da instalação do Claude Code, lidos por `library.rs`. O Claude os carrega sozinho (o app só passa `--settings` com os plugins ligados àquele processo); para os demais, `library::expand` troca `@nome` pelas instruções, e `kit.rs` e `mcp.rs` oferecem os agentes e servidores como ferramentas.
+- **`voice/` lê as respostas em voz alta** com um modelo ONNX local e não passa pelos canais do agente. `state.rs` diz o que ler (`reading`) e entrega só as frases completas (`next_parts`), e `Chat::follow_reading` as repassa ao `Narrator`. Cada leitura tem uma vez (`turn`); pedir outra encerra a anterior. O grafo `flow_step_fp16` roda com tamanho fixo de 600 quadros: sem isso, o DirectML fica umas quatro vezes mais lento. Por isso nenhuma parte pode passar de nove segundos de fala (`script.rs`).
+- **`dictation.rs` grava e transcreve**; o texto vai para o rascunho de onde o ditado começou. Os modelos dos dois abrem por `onnx.rs`, que guarda duas armadilhas: o ONNX Runtime só aceita um ambiente por processo, e sem `with_precise_qmm` um modelo de 8 bits devolve lixo em processadores sem VNNI, como o desta máquina. Som e microfone rodam sempre em thread própria: as do `spawn_background` podem ter o COM em um modo que o `cpal` não aceita.
+- **A conversa por voz junta os dois:** `Listener::converse` mantém o microfone aberto, `hearing.rs` decide pelo volume quando há fala (e desconta o eco da voz do app), e `State::said` envia o texto, interrompendo o agente se preciso. Enquanto alguém fala a leitura fica em pausa (`Narrator::pause`), e retoma se não eram palavras. A voz nunca concede permissões.
+- **`state.rs` é a interface sem WinUI:** métodos recebem eventos ou ações e devolvem os `Commands` a enviar. Lógica nova de tela entra ali, onde dá para testar; `ui/` só desenha e encaminha. Cores, medidas e peças comuns ficam em `ui/theme.rs`.
+
+## Regras que o código precisa manter
+
+- Todo `UserMessage` aceito termina com exatamente um `TurnEnd`, inclusive em erro e interrupção.
+- Ferramenta que altera algo, acesso fora da pasta de trabalho e chamada a servidor MCP passam pelo `PermissionGate`. Sem resposta, conta como negado.
+- Chaves nunca entram em `protocol.rs`: a tela de ajustes as grava direto no arquivo, por `agent::config`, e a interface só recebe `has_key`. Todo valor secreto novo deve ser registrado em `secrets::register`, e todo resultado de ferramenta passa por `redact`. Erros de configuração citam o campo, nunca o conteúdo.
+- O app nunca altera a configuração do Claude Code (`~/.claude`).
+- Processos filhos são criados sem janela de console e encerrados com toda a árvore (`shell.rs`).
+
+## Testes
+
+`agent/tests.rs` roda o agente inteiro contra um provedor falso, por HTTP de verdade: `Fixture::started(|requisição| Reply::…)` cria pastas temporárias e um servidor local, e `until` espera um evento. Prefira esse caminho para mudanças no agente; os demais módulos têm testes no próprio arquivo.
+
+## Convenções
+
+- Rust sempre que possível; outra linguagem só quando ele não der conta.
+- Nomes em inglês; comentários, textos da interface e mensagens de erro em português.
+- O visual segue o Fluent Design do Windows 11 e o FinLauncher (`D:\DEV\Projetos\FinLancher`, só referência, não editar). Escala tipográfica, cores e cantos são os do WinUI 3, reproduzidos em `ui/theme.rs`: use as constantes de lá, não valores soltos. Cantos de 4 px nos controles e 8 px no que flutua; ícones da Segoe Fluent Icons.
+
+## Particularidades do windows-reactor 0.101
+
+- Em um controle, `.menu()` e `.tooltip()` vêm por último na cadeia.
+- O `TextBox` não expõe o cursor; por isso existe `caret.rs`.
+- Só o `TextBlock` tem `.font_family()`. Nos controles e no `RichTextBlock` a letra vem dos recursos do WinUI, que `font.rs` troca, e só vale para o que nasce depois: por isso a chave do corpo da janela inclui a letra.
+- A `NavigationView` esconde o `pane_header` quando recolhida; por isso o botão de abrir a lateral é também um item dela.
+- Na `TitleBar` só os controles interativos recebem o mouse; o resto, mesmo um `Border` com eventos, arrasta a janela. Essa área só é recalculada quando a barra muda de tamanho (`tabs::nudge`).
+- `on_toggled` do `ToggleSwitch` também dispara quando o próprio app muda o valor.

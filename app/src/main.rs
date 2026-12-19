@@ -1,0 +1,143 @@
+// Em release não há janela de console; em debug ela mostra os logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(non_snake_case)] // o executável se chama SharkAgent
+
+mod action;
+mod agent;
+#[cfg(windows)]
+mod caret;
+#[cfg(windows)]
+mod clipboard;
+mod console;
+#[cfg(windows)]
+mod dictation;
+mod diff;
+#[cfg(windows)]
+mod font;
+#[cfg(windows)]
+mod hearing;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod markdown;
+#[cfg(windows)]
+mod onnx;
+#[cfg(windows)]
+mod picker;
+mod protocol;
+mod settings;
+#[cfg(windows)]
+mod state;
+#[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod voice;
+
+use anyhow::{Context, Result, bail};
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+Uso: SharkAgent [--console] [--provider ID] [--model MODELO] [PASTA]
+
+  PASTA        pasta de trabalho do agente; padrão: a última usada na janela
+               ou, no modo console, a atual
+  --console    modo texto, sem interface gráfica
+  --provider   provedor inicial, só no modo console
+  --model      modelo inicial, só no modo console";
+
+#[derive(Default)]
+struct Args {
+    console: bool,
+    help: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    work_dir: Option<PathBuf>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
+    let mut parsed = Args::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--console" => parsed.console = true,
+            "--help" | "-h" => parsed.help = true,
+            "--provider" => parsed.provider = Some(args.next().context("falta o valor de --provider")?),
+            "--model" => parsed.model = Some(args.next().context("falta o valor de --model")?),
+            flag if flag.starts_with('-') => bail!("opção desconhecida: {flag}\n\n{USAGE}"),
+            _ if parsed.work_dir.is_some() => bail!("informe só uma pasta de trabalho\n\n{USAGE}"),
+            _ => parsed.work_dir = Some(arg.into()),
+        }
+    }
+    Ok(parsed)
+}
+
+fn main() -> Result<()> {
+    let args = parse_args(std::env::args().skip(1));
+    let console = cfg!(not(windows)) || args.as_ref().map_or(true, |a| a.console || a.help);
+    #[cfg(windows)]
+    if console {
+        terminal::ensure_console();
+    }
+    let args = args?;
+    if args.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
+    let settings = settings::load();
+    let last = Some(PathBuf::from(&settings.work_dir)).filter(|folder| !console && folder.is_dir());
+    let work_dir = match args.work_dir.or(last) {
+        Some(folder) => folder,
+        None => std::env::current_dir()?,
+    };
+    let work_dir = std::path::absolute(work_dir)?.to_string_lossy().into_owned();
+
+    let paths = agent::config::Paths::from_env();
+    if !console && !cfg!(debug_assertions) {
+        // Sem console não há onde mostrar o diagnóstico.
+        _ = agent::log::to_file(&paths.providers.with_file_name("sharkagent.log"));
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    let agent = {
+        let _guard = runtime.enter();
+        agent::spawn(paths)?
+    };
+    if console {
+        let options = console::Options {
+            work_dir,
+            provider: args.provider,
+            model: args.model,
+        };
+        runtime.block_on(console::run(agent.tx, agent.rx, options));
+    } else {
+        #[cfg(windows)]
+        ui::run(agent.tx, agent.rx, work_dir, settings)?;
+    }
+    runtime.block_on(agent.handle.shutdown());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn parses_options_in_any_order() {
+        let args = parse(&[r"C:\x", "--console", "--provider", "ollama"]).unwrap();
+        assert!(args.console);
+        assert_eq!(args.provider.as_deref(), Some("ollama"));
+        assert_eq!(args.work_dir, Some(PathBuf::from(r"C:\x")));
+    }
+
+    #[test]
+    fn rejects_unknown_or_incomplete_options() {
+        assert!(parse(&["--consol"]).is_err());
+        assert!(parse(&["--model"]).is_err());
+        assert!(parse(&["a", "b"]).is_err());
+    }
+}
