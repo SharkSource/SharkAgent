@@ -5,6 +5,7 @@
 use super::adapter::BoxFuture;
 use super::mcp::{Server, Spec, Tool};
 use super::tools::Definition;
+use crate::protocol::Skill;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -15,13 +16,17 @@ use tokio::sync::Mutex;
 pub const FIND: &str = "find_plugin_tools";
 pub const CALL: &str = "call_plugin_tool";
 pub const DELEGATE: &str = "use_agent";
+pub const SKILL: &str = "use_skill";
 
 /// Quantas ferramentas a procura mostra por inteiro; das outras, só o nome.
 const SHOWN: usize = 6;
 
+/// Quantas letras da descrição de cada skill o modelo recebe.
+const MAX_DESCRIPTION: usize = 200;
+
 /// As nossas ferramentas que fazem o papel das do Claude Code, para o qual os
 /// plugins foram escritos.
-const CLAUDE_TOOLS: [(&str, &[&str]); 11] = [
+const CLAUDE_TOOLS: [(&str, &[&str]); 12] = [
     ("Read", &["read_file"]),
     ("Write", &["write_file"]),
     ("Edit", &["edit_file"]),
@@ -32,10 +37,11 @@ const CLAUDE_TOOLS: [(&str, &[&str]); 11] = [
     ("Bash", &["run_command"]),
     ("PowerShell", &["run_command"]),
     ("ToolSearch", &[FIND]),
+    ("Skill", &[SKILL]),
     ("mcp", &[FIND, CALL]),
 ];
 
-pub const HINT: &str = "Skills e agentes podem citar ferramentas do Claude Code: Read é read_file, Write é write_file, Edit é edit_file, Glob é list_dir, Grep é search_text, Bash é run_command, Task e Agent são use_agent, e as mcp__ se acham com find_plugin_tools. Se uma não existir aqui, siga sem ela.";
+pub const HINT: &str = "Skills e agentes podem citar ferramentas do Claude Code: Read é read_file, Write é write_file, Edit é edit_file, Glob é list_dir, Grep é search_text, Bash é run_command, Task e Agent são use_agent, Skill é use_skill, e as mcp__ se acham com find_plugin_tools. Se uma não existir aqui, siga sem ela.";
 
 /// Agente de um plugin: um ajudante com instruções próprias.
 pub struct Helper {
@@ -55,6 +61,30 @@ impl Helper {
             same.is_some_and(|(_, ours)| ours.contains(&tool))
         })
     }
+}
+
+/// Ferramenta com que o modelo escolhe uma skill; nada, se não há nenhuma.
+pub fn skill_tool(skills: &[Skill]) -> Option<Definition> {
+    let line = |skill: &Skill| {
+        let mut letters = skill.description.chars();
+        let short: String = letters.by_ref().take(MAX_DESCRIPTION).collect();
+        let end = if letters.next().is_some() { "…" } else { "" };
+        format!("- {}: {short}{end}", skill.name)
+    };
+    let lines: Vec<_> = skills.iter().map(line).collect();
+    let description = format!(
+        "Carrega as instruções de uma skill. Use antes de começar, quando a descrição de uma combinar com o pedido. O usuário pode ser consultado; se ele negar, siga sem ela. Skills:\n{}",
+        lines.join("\n")
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "skill": { "type": "string", "description": "Nome da skill" },
+            "request": { "type": "string", "description": "O que o usuário quer dela" },
+        },
+        "required": ["skill"],
+    });
+    (!skills.is_empty()).then_some((SKILL, description, schema))
 }
 
 struct Link {

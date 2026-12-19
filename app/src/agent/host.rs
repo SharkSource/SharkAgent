@@ -6,7 +6,7 @@ use super::config::{self, Paths};
 use super::log::log;
 use super::secrets::redact_event;
 use super::store::{Conversation, Store};
-use super::{attach, library, providers};
+use super::{attach, collection, library, providers};
 use crate::protocol::{Command, ConversationItem, Event, HistoryEntry};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -25,6 +25,8 @@ struct Session {
     conversation: Mutex<Conversation>,
     adapter: OnceLock<Arc<dyn AgentAdapter>>,
     busy: AtomicBool,
+    /// A biblioteca mudou no meio de uma resposta; o agente é refeito ao fim dela.
+    stale: AtomicBool,
     /// Excluída: nada mais do que ela emitir interessa.
     muted: AtomicBool,
 }
@@ -115,6 +117,13 @@ pub async fn serve(
                 let (outlet, paths) = (outlet.clone(), paths.clone());
                 tokio::task::spawn_blocking(move || list_library(&paths, &work_dir, &outlet));
             }
+            Some(Command::ListImports) => {
+                let (outlet, paths) = (outlet.clone(), paths.clone());
+                tokio::task::spawn_blocking(move || {
+                    let (skills, plugins) = collection::importable(&paths);
+                    outlet.send(Event::Imports { skills, plugins });
+                });
+            }
             Some(Command::PermissionResponse {
                 session_id,
                 id,
@@ -138,10 +147,12 @@ pub async fn serve(
 }
 
 fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
-    // Um providers.json inválido já é avisado por quem lista os provedores.
-    let providers = config::load(&paths.providers).unwrap_or_default();
-    let (skills, plugins) = library::list(&paths.claude, Path::new(work_dir), &providers);
-    outlet.send(Event::Library { skills, plugins });
+    let (skills, plugins, project) = library::list(&paths.library, Path::new(work_dir));
+    outlet.send(Event::Library {
+        skills,
+        plugins,
+        project,
+    });
 }
 
 async fn list_providers(paths: Paths, client: Client, outlet: Outlet) {
@@ -206,23 +217,21 @@ impl Host {
     async fn handle(&mut self, command: Command) -> Result<()> {
         match command {
             Command::ListConversations => self.list(),
-            Command::SetPlugin {
-                provider,
-                plugin,
-                enabled,
-                work_dir,
-            } => {
-                let saved = config::set_plugin(&self.paths.providers, &provider, &plugin, enabled);
-                // As ociosas reabrem na próxima mensagem, já com a escolha nova.
-                let idle = self.idle(|conversation| {
-                    conversation.item.provider == provider && !conversation.entries.is_empty()
-                });
-                for id in idle {
+            Command::ChangeLibrary { change, work_dir } => {
+                // As ociosas reabrem na próxima mensagem, já com a escolha nova. Fechadas
+                // antes, também soltam os arquivos de um plugin que vai ser removido.
+                for id in self.idle(|conversation| !conversation.entries.is_empty()) {
                     self.close(&id).await;
                 }
+                for session in self.live().values() {
+                    session.stale.store(true, SeqCst);
+                }
+                let (paths, folder) = (self.paths.clone(), PathBuf::from(&work_dir));
+                let work = move || collection::change(&paths, &folder, change);
+                let saved = tokio::task::spawn_blocking(work).await;
                 // Mesmo com erro: a tela volta a mostrar o que está valendo.
                 list_library(&self.paths, &work_dir, &self.outlet);
-                saved
+                saved?
             }
             Command::StartSession {
                 provider,
@@ -272,6 +281,7 @@ impl Host {
             } => self.message(session_id, text, files).await,
             Command::ListProviders
             | Command::ListLibrary { .. }
+            | Command::ListImports
             | Command::PermissionResponse { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
         }
@@ -385,6 +395,7 @@ impl Host {
             conversation: Mutex::new(conversation),
             adapter: OnceLock::new(),
             busy: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             muted: AtomicBool::new(false),
         });
         // Fraca: o adaptador guarda `emit`, e a sessão guarda o adaptador.
@@ -408,7 +419,8 @@ impl Host {
             return Ok(());
         }
         self.save(&session)?;
-        if id != self.active && !session.busy() {
+        let unneeded = id != self.active || session.stale.load(SeqCst);
+        if unneeded && !session.busy() {
             self.close(&id).await;
         }
         Ok(())

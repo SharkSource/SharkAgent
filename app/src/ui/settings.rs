@@ -390,6 +390,25 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
             .content(explain(format!(
                 "{name} e a chave salva serão removidos. As conversas feitas com ele continuam legíveis, mas não poderão ser continuadas."
             ))),
+        Some(Dialog::Import(form)) => base
+            .title("Importar do Claude Code")
+            .primary_button_text("Importar")
+            .is_primary_button_enabled(form.has_choice())
+            .content(super::library::import_form(form, palette, context)),
+        Some(Dialog::RemoveSkill(name)) => base
+            .title("Remover skill?")
+            .primary_button_text("Remover")
+            .is_primary_button_enabled(true)
+            .content(explain(format!(
+                "A cópia de \"{name}\" na biblioteca do SharkAgent será apagada. O original no Claude Code não muda."
+            ))),
+        Some(Dialog::RemovePlugin { name, .. }) => base
+            .title("Remover plugin?")
+            .primary_button_text("Remover")
+            .is_primary_button_enabled(true)
+            .content(explain(format!(
+                "A cópia de \"{name}\" na biblioteca do SharkAgent será apagada, com as skills, os agentes e os servidores dele. O original no Claude Code não muda."
+            ))),
         Some(Dialog::Rename { title, .. }) => base
             .title("Renomear conversa")
             .primary_button_text("Salvar")

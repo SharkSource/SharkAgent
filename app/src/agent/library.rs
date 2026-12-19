@@ -1,29 +1,57 @@
-//! Skills e plugins instalados no Claude Code. As skills do usuário e do projeto valem
-//! em todo provedor; as de plugins, só onde o plugin está ligado. O Claude carrega tudo
-//! sozinho. Para os demais provedores, "@nome" envia as instruções da skill (`expand`)
-//! e os agentes e servidores dos plugins viram ferramentas (`kit`).
+//! Lê as skills e os plugins da biblioteca do SharkAgent (`collection`) e as skills da
+//! pasta de trabalho, e os entrega aos agentes. Ao Claude, como plugins carregados só
+//! naquele processo (`delivery`). Aos demais, "@nome" envia as instruções da skill
+//! (`expand`), e os agentes e servidores dos plugins viram ferramentas (`kit`).
 
-use super::config::ProviderConfig;
+use super::collection::Choices;
 use super::kit::Helper;
+use super::log::log;
 use super::mcp::Spec;
-use crate::protocol::{Plugin, Skill, SkillSource};
-use serde_json::Value;
+use crate::protocol::{Plugin, ProjectSkills, Skill, SkillSource};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+/// Nome com que o Claude Code vê as skills soltas da biblioteca, que para ele são um plugin.
+const OWN: &str = "shark";
+
 /// De onde vêm as skills de uma conversa.
 pub struct Shelf {
+    /// Pasta da biblioteca.
+    pub library: PathBuf,
     /// Pasta do Claude Code.
     pub claude: PathBuf,
     pub work_dir: PathBuf,
-    pub provider: ProviderConfig,
 }
 
-struct Found {
-    skill: Skill,
-    folder: PathBuf,
+pub struct Found {
+    pub skill: Skill,
+    pub folder: PathBuf,
     body: String,
+}
+
+impl Found {
+    fn new(skill: Skill, folder: PathBuf, body: String) -> Self {
+        let size = body.len();
+        Self {
+            skill: Skill { size, ..skill },
+            folder,
+            body,
+        }
+    }
+
+    /// Nome no Claude Code.
+    fn claude_name(&self) -> String {
+        match self.skill.source {
+            SkillSource::User => format!("{OWN}:{}", self.skill.name),
+            SkillSource::Project | SkillSource::Plugin => self.skill.name.clone(),
+        }
+    }
+
+    fn instructions(&self, request: &str) -> String {
+        self.body.replace("$ARGUMENTS", request)
+    }
 }
 
 fn read_json(path: &Path) -> Value {
@@ -75,7 +103,7 @@ fn unquote(value: &str) -> &str {
 }
 
 /// `plugin` é o id e o nome do plugin que tem as skills, se for o caso.
-fn read_skills(root: &Path, source: SkillSource, plugin: Option<(&str, &str)>) -> Vec<Found> {
+pub fn read_skills(root: &Path, source: SkillSource, plugin: Option<(&str, &str)>) -> Vec<Found> {
     let prefix = plugin.map_or_else(String::new, |(_, name)| format!("{name}:"));
     let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
     let skill = |folder: PathBuf| {
@@ -88,8 +116,9 @@ fn read_skills(root: &Path, source: SkillSource, plugin: Option<(&str, &str)>) -
             description: fields.remove("description").unwrap_or_default(),
             source,
             plugin: plugin.map(|(id, _)| id.to_owned()),
+            ..Skill::default()
         };
-        Some(Found { skill, folder, body })
+        Some(Found::new(skill, folder, body))
     };
     folders.filter_map(|entry| skill(entry.path())).collect()
 }
@@ -115,37 +144,48 @@ fn locate(body: &str, plugin: &Path) -> String {
     body.replace("${CLAUDE_PLUGIN_ROOT}", &plugin.display().to_string())
 }
 
-struct Installed {
-    id: String,
-    folder: PathBuf,
-    version: String,
+/// Um plugin, da biblioteca ou do Claude Code.
+pub struct Package {
+    /// Nome da pasta na biblioteca; no Claude Code, "nome@loja".
+    pub id: String,
+    pub folder: PathBuf,
     manifest: Value,
-    /// Ligado no Claude Code.
-    enabled: bool,
+    version: String,
+    pub on: bool,
 }
 
-impl Installed {
-    fn name(&self) -> &str {
-        self.id.split('@').next().unwrap_or(&self.id)
+impl Package {
+    pub fn name(&self) -> &str {
+        let name = self.manifest["name"].as_str().filter(|name| !name.is_empty());
+        name.or_else(|| self.id.split('@').next()).unwrap_or(&self.id)
     }
 
-    /// Sem uma escolha do usuário, todo provedor segue o Claude Code.
-    fn is_on(&self, provider: &ProviderConfig) -> bool {
-        provider.plugins.get(&self.id).copied().unwrap_or(self.enabled)
+    pub fn describe(&self) -> Plugin {
+        let description = self.manifest["description"].as_str();
+        Plugin {
+            id: self.id.clone(),
+            name: self.name().to_owned(),
+            description: description.unwrap_or_default().to_owned(),
+            version: self.version.clone(),
+            on: self.on,
+            skills: self.skills().len(),
+            agents: self.helpers().len(),
+            servers: self.servers().len(),
+        }
     }
 
     /// Skills e comandos, que funcionam do mesmo jeito.
     fn skills(&self) -> Vec<Found> {
         let commands = read_texts(&self.folder, "commands");
-        let commands = commands.into_iter().map(|(name, mut fields, body)| Found {
-            skill: Skill {
+        let commands = commands.into_iter().map(|(name, mut fields, body)| {
+            let skill = Skill {
                 name: format!("{}:{name}", self.name()),
                 description: fields.remove("description").unwrap_or_default(),
                 source: SkillSource::Plugin,
                 plugin: Some(self.id.clone()),
-            },
-            folder: self.folder.clone(),
-            body,
+                ..Skill::default()
+            };
+            Found::new(skill, self.folder.clone(), body)
         });
         let plugin = Some((self.id.as_str(), self.name()));
         let mut skills = read_skills(&self.folder.join("skills"), SkillSource::Plugin, plugin);
@@ -188,52 +228,132 @@ impl Installed {
     }
 }
 
-fn installed(claude: &Path) -> Vec<Installed> {
+fn by_name(mut plugins: Vec<Package>) -> Vec<Package> {
+    plugins.sort_by_key(|plugin| plugin.name().to_lowercase());
+    plugins
+}
+
+fn manifest(folder: &Path) -> Value {
+    read_json(&folder.join(".claude-plugin").join("plugin.json"))
+}
+
+/// Plugins instalados no Claude Code; `on` é como estão nele.
+pub fn claude_plugins(claude: &Path) -> Vec<Package> {
     let installed = read_json(&claude.join("plugins").join("installed_plugins.json"));
     let settings = read_json(&claude.join("settings.json"));
     let plugins = installed["plugins"].as_object().into_iter().flatten();
     let plugins = plugins.filter_map(|(id, installs)| {
         let folder = PathBuf::from(installs[0]["installPath"].as_str()?);
-        Some(Installed {
+        Some(Package {
             id: id.clone(),
             version: installs[0]["version"].as_str().unwrap_or_default().to_owned(),
-            manifest: read_json(&folder.join(".claude-plugin").join("plugin.json")),
-            enabled: settings["enabledPlugins"][id] == true,
+            manifest: manifest(&folder),
+            on: settings["enabledPlugins"][id] == true,
             folder,
         })
     });
-    let mut plugins: Vec<_> = plugins.collect();
-    plugins.sort_by_key(|plugin| plugin.name().to_lowercase());
-    plugins
+    by_name(plugins.collect())
 }
 
-fn read_plugins(claude: &Path, providers: &[ProviderConfig]) -> (Vec<Plugin>, Vec<Found>) {
-    let mut all = Vec::new();
-    let plugins = installed(claude).into_iter().map(|plugin| {
-        let skills = plugin.skills();
-        let on = providers.iter().filter(|provider| plugin.is_on(provider));
-        let description = plugin.manifest["description"].as_str();
-        let item = Plugin {
-            name: plugin.name().to_owned(),
-            description: description.unwrap_or_default().to_owned(),
-            version: plugin.version.clone(),
-            providers: on.map(|provider| provider.id.clone()).collect(),
-            skills: skills.len(),
-            agents: plugin.helpers().len(),
-            servers: plugin.servers().len(),
-            id: plugin.id,
-        };
-        all.extend(skills);
-        item
+pub fn own_plugins(library: &Path, choices: &Choices) -> Vec<Package> {
+    let folders = std::fs::read_dir(library.join("plugins")).into_iter().flatten();
+    let folders = folders.flatten().filter(|entry| entry.path().is_dir());
+    let plugins = folders.map(|entry| {
+        let (id, folder) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
+        let manifest = manifest(&folder);
+        Package {
+            version: manifest["version"].as_str().unwrap_or_default().to_owned(),
+            on: choices.plugins.contains(&id),
+            manifest,
+            folder,
+            id,
+        }
     });
-    (plugins.collect(), all)
+    by_name(plugins.collect())
 }
 
-/// Agentes e servidores dos plugins ligados no provedor da conversa.
+pub fn own_skills(library: &Path) -> Vec<Found> {
+    read_skills(&library.join("skills"), SkillSource::User, None)
+}
+
+/// O que vale em uma pasta de trabalho.
+struct Contents {
+    /// Só as que podem ser usadas: ficam de fora as de plugins desligados e as de uma
+    /// pasta que o usuário não liberou.
+    skills: Vec<Found>,
+    plugins: Vec<Package>,
+    /// Skills da pasta, se ela não foi liberada.
+    held: Vec<Found>,
+    trusted: Option<bool>,
+}
+
+fn read_all(library: &Path, work_dir: &Path) -> Contents {
+    // Ilegível vale como nada escolhido; quem tenta mudar algo recebe o erro.
+    let choices = Choices::read(library).unwrap_or_else(|error| {
+        log(format!("{error:#}"));
+        Choices::default()
+    });
+    let here = choices.project(work_dir);
+    let plugins = own_plugins(library, &choices);
+    let project = if work_dir.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        let folder = work_dir.join(".claude").join("skills");
+        read_skills(&folder, SkillSource::Project, None)
+    };
+    let (free, held) = if here.trusted == Some(true) {
+        (project, Vec::new())
+    } else {
+        (Vec::new(), project)
+    };
+    let from_plugins = plugins.iter().filter(|plugin| plugin.on);
+    // A skill do projeto tem prioridade sobre a da biblioteca com o mesmo nome.
+    let skills: BTreeMap<_, _> = from_plugins
+        .flat_map(Package::skills)
+        .chain(own_skills(library))
+        .chain(free)
+        .map(|mut found| {
+            let skill = &mut found.skill;
+            skill.auto = choices.auto.contains(&skill.name);
+            skill.always = here.always.contains(&skill.name);
+            (skill.name.to_lowercase(), found)
+        })
+        .collect();
+    Contents {
+        skills: skills.into_values().collect(),
+        plugins,
+        held,
+        trusted: here.trusted,
+    }
+}
+
+impl Shelf {
+    fn read(&self) -> Contents {
+        read_all(&self.library, &self.work_dir)
+    }
+}
+
+/// A biblioteca, do ponto de vista de uma pasta de trabalho.
+pub fn list(library: &Path, work_dir: &Path) -> (Vec<Skill>, Vec<Plugin>, ProjectSkills) {
+    let contents = read_all(library, work_dir);
+    let skills: Vec<_> = contents.skills.into_iter().map(|found| found.skill).collect();
+    let held = contents.held.iter().map(|found| &found.skill);
+    let free = skills.iter().filter(|skill| skill.source == SkillSource::Project);
+    let mut names: Vec<_> = held.chain(free).map(|skill| skill.name.clone()).collect();
+    names.sort();
+    let project = ProjectSkills {
+        names,
+        allowed: contents.trusted,
+    };
+    let plugins = contents.plugins.iter().map(Package::describe).collect();
+    (skills, plugins, project)
+}
+
+/// Agentes e servidores dos plugins ligados.
 pub fn kit(shelf: &Shelf) -> (Vec<Helper>, Vec<Spec>) {
     let (mut helpers, mut servers): (Vec<_>, Vec<Spec>) = (Vec::new(), Vec::new());
-    for plugin in installed(&shelf.claude) {
-        if !plugin.is_on(&shelf.provider) {
+    for plugin in shelf.read().plugins {
+        if !plugin.on {
             continue;
         }
         helpers.extend(plugin.helpers());
@@ -248,32 +368,90 @@ pub fn kit(shelf: &Shelf) -> (Vec<Helper>, Vec<Spec>) {
     (helpers, servers)
 }
 
-fn read_all(claude: &Path, work_dir: &Path, providers: &[ProviderConfig]) -> (Vec<Found>, Vec<Plugin>) {
-    let (plugins, from_plugins) = read_plugins(claude, providers);
-    let user = read_skills(&claude.join("skills"), SkillSource::User, None);
-    let project = if work_dir.as_os_str().is_empty() {
-        Vec::new()
-    } else {
-        read_skills(
-            &work_dir.join(".claude").join("skills"),
-            SkillSource::Project,
-            None,
-        )
-    };
-    // A skill do projeto tem prioridade sobre a do usuário com o mesmo nome.
-    let skills: BTreeMap<_, _> = from_plugins
-        .into_iter()
-        .chain(user)
-        .chain(project)
-        .map(|found| ((found.skill.name.to_lowercase(), found.skill.name.clone()), found))
-        .collect();
-    (skills.into_values().collect(), plugins)
+/// Skills que o agente pode escolher sozinho ou sugerir. As ativadas no projeto já estão
+/// nas instruções dele.
+pub fn offered(shelf: &Shelf) -> Vec<Skill> {
+    let skills = shelf.read().skills.into_iter().map(|found| found.skill);
+    skills.filter(|skill| !skill.always).collect()
 }
 
-/// Tudo o que está instalado; `Plugin::providers` diz onde cada plugin vale.
-pub fn list(claude: &Path, work_dir: &Path, providers: &[ProviderConfig]) -> (Vec<Skill>, Vec<Plugin>) {
-    let (skills, plugins) = read_all(claude, work_dir, providers);
-    (skills.into_iter().map(|found| found.skill).collect(), plugins)
+/// Skill escolhida pelo agente, com as instruções prontas para ele.
+pub fn load(shelf: &Shelf, name: &str, request: &str) -> Option<(Skill, String)> {
+    let name = name.trim().trim_start_matches('@');
+    let mut skills = shelf.read().skills.into_iter();
+    let found = skills.find(|found| found.skill.name.eq_ignore_ascii_case(name))?;
+    let text = format!(
+        "Instruções da skill \"{}\" (pasta: {}):\n\n{}",
+        found.skill.name,
+        found.folder.display(),
+        found.instructions(request)
+    );
+    Some((found.skill, text))
+}
+
+/// Instruções das skills ativadas no projeto, para toda conversa dele.
+pub fn guide(shelf: &Shelf) -> String {
+    let skills = shelf.read().skills.into_iter().filter(|found| found.skill.always);
+    let texts = skills.map(|found| {
+        format!(
+            "O usuário ativou a skill \"{}\" (pasta: {}) para todas as conversas deste projeto. Ela já está carregada; siga estas instruções em todo pedido:\n\n{}",
+            found.skill.name,
+            found.folder.display(),
+            found.instructions("(o pedido do usuário)")
+        )
+    });
+    texts.collect::<Vec<_>>().join("\n\n")
+}
+
+/// O que passar ao processo do Claude Code para ele usar só a biblioteca.
+pub struct Delivery {
+    /// Pastas de plugins.
+    pub folders: Vec<PathBuf>,
+    /// Configurações que valem só naquele processo.
+    pub settings: Value,
+    /// Skills que ele pode usar sem perguntar, pelo nome que têm nele.
+    pub free: Vec<String>,
+}
+
+pub fn delivery(shelf: &Shelf) -> Delivery {
+    let contents = shelf.read();
+    let mut folders = Vec::new();
+    if shelf.library.join("skills").is_dir() {
+        // Sem o manifesto, o Claude Code usaria o nome da pasta.
+        let folder = shelf.library.join(".claude-plugin");
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("plugin.json"), json!({ "name": OWN }).to_string()));
+        match written {
+            Ok(()) => folders.push(shelf.library.clone()),
+            Err(error) => log(format!("skills não entregues ao Claude: {error}")),
+        }
+    }
+    let on = contents.plugins.iter().filter(|plugin| plugin.on);
+    folders.extend(on.map(|plugin| plugin.folder.clone()));
+
+    let others = claude_plugins(&shelf.claude).into_iter();
+    let others: BTreeMap<_, _> = others.map(|plugin| (plugin.id, false)).collect();
+    let held = contents.held.iter().flat_map(|found| {
+        let folder = found.folder.file_name();
+        let folder = folder.map(|name| name.to_string_lossy().into_owned());
+        folder.into_iter().chain([found.skill.name.clone()])
+    });
+    let held: BTreeMap<_, _> = held.map(|name| (name, "off")).collect();
+    // Em uma pasta dentro da do usuário, o CLAUDE.md pessoal passaria por ser do projeto.
+    let personal = shelf.claude.join("CLAUDE.md").display().to_string();
+    let free = contents.skills.iter();
+    let free = free.filter(|found| found.skill.auto || found.skill.always);
+    Delivery {
+        folders,
+        settings: json!({
+            "enabledPlugins": others,
+            "skillOverrides": held,
+            "claudeMdExcludes": [personal.replace('\\', "/")],
+            // Quem decide é o adaptador, que conhece as escolhas do usuário.
+            "permissions": { "ask": ["Skill"] },
+        }),
+        free: free.map(Found::claude_name).collect(),
+    }
 }
 
 /// Skills chamadas com "@nome", na ordem em que aparecem. O "@" vale no começo de uma
@@ -313,14 +491,7 @@ fn called(text: &str, shelf: &Shelf) -> (Vec<Found>, String) {
     if !text.contains('@') {
         return (Vec::new(), text.to_owned());
     }
-    let provider = std::slice::from_ref(&shelf.provider);
-    let (mut skills, plugins) = read_all(&shelf.claude, &shelf.work_dir, provider);
-    let on = |id: &String| {
-        plugins
-            .iter()
-            .any(|plugin| plugin.id == *id && !plugin.providers.is_empty())
-    };
-    skills.retain(|found| found.skill.plugin.as_ref().is_none_or(on));
+    let skills = shelf.read().skills;
     let (mut order, mut request, mut last) = (Vec::new(), String::new(), 0);
     for (range, index) in mentions(text, &skills) {
         request.push_str(&text[last..range.start]);
@@ -339,18 +510,18 @@ fn called(text: &str, shelf: &Shelf) -> (Vec<Found>, String) {
 }
 
 /// Troca as chamadas pelo comando do Claude Code, "/nome pedido". Ele só aceita um por
-/// mensagem; as demais skills são pedidas por escrito.
-pub fn command(text: &str, shelf: &Shelf) -> String {
+/// mensagem; as demais skills são pedidas por escrito. Devolve também os nomes delas.
+pub fn command(text: &str, shelf: &Shelf) -> (String, Vec<String>) {
     let (skills, request) = called(text, shelf);
-    let Some((first, others)) = skills.split_first() else {
-        return text.to_owned();
+    let names: Vec<_> = skills.iter().map(Found::claude_name).collect();
+    let Some((first, others)) = names.split_first() else {
+        return (text.to_owned(), names);
     };
-    let mut command = format!("/{} {request}", first.skill.name).trim_end().to_owned();
+    let mut command = format!("/{first} {request}").trim_end().to_owned();
     if !others.is_empty() {
-        let names: Vec<_> = others.iter().map(|found| found.skill.name.as_str()).collect();
-        command.push_str(&format!("\n\nUse também estas skills: {}", names.join(", ")));
+        command.push_str(&format!("\n\nUse também estas skills: {}", others.join(", ")));
     }
-    command
+    (command, names)
 }
 
 /// Troca as chamadas pelas instruções das skills; outros textos ficam como estão.
@@ -365,7 +536,7 @@ pub fn expand(text: &str, shelf: &Shelf) -> String {
             "O usuário acionou a skill \"{}\" (pasta: {}). Siga estas instruções:\n\n{}",
             found.skill.name,
             found.folder.display(),
-            found.body.replace("$ARGUMENTS", &request)
+            found.instructions(&request)
         ));
     }
     if skills.iter().any(|found| !found.body.contains("$ARGUMENTS")) {
@@ -388,9 +559,7 @@ mod tests {
         let found = |name: &str| Found {
             skill: Skill {
                 name: name.into(),
-                description: String::new(),
-                source: SkillSource::User,
-                plugin: None,
+                ..Skill::default()
             },
             folder: PathBuf::new(),
             body: String::new(),

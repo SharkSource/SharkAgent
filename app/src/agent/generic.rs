@@ -52,9 +52,9 @@ impl Generic {
             }
         };
         let shelf = Shelf {
+            library: config.paths.library,
             claude: config.paths.claude,
             work_dir: config.work_dir.clone(),
-            provider: config.provider,
         };
         let (helpers, servers) = library::kit(&shelf);
         emit(AgentEvent::Session { model: config.model });
@@ -74,17 +74,22 @@ impl Generic {
     }
 
     fn instructions(&self) -> String {
-        [
+        let own = [
             "Você é um agente de programação que trabalha na máquina do usuário por meio de ferramentas.",
             &format!("Pasta de trabalho: {}", self.context.work_dir.display()),
-            &format!("Sistema: {}. Os comandos rodam em {}.", std::env::consts::OS, shell::NAME),
+            &format!(
+                "Sistema: {}. Os comandos rodam em {}.",
+                std::env::consts::OS,
+                shell::NAME
+            ),
             "Leia os arquivos relevantes antes de alterá-los e siga o estilo do código existente.",
             "Se o usuário negar uma ação, não tente contorná-la; explique o que faria e pergunte como seguir.",
             "Depois de alterar código, verifique o resultado quando houver um teste ou build disponível.",
             kit::HINT,
             "Responda no idioma do usuário, de forma direta.",
-        ]
-        .join("\n")
+        ];
+        let text = format!("{}\n\n{}", own.join("\n"), library::guide(&self.shelf));
+        text.trim_end().to_owned()
     }
 
     async fn turn(&self, text: String, attachments: Attachments, cancel: Cancel) {
@@ -114,7 +119,8 @@ impl Generic {
 
     fn tools(&self) -> Vec<Definition> {
         let own = tools::definitions().into_iter();
-        own.chain(self.kit.definitions()).collect()
+        let skills = kit::skill_tool(&library::offered(&self.shelf));
+        own.chain(self.kit.definitions()).chain(skills).collect()
     }
 
     async fn run(&self, job: &Job<'_>, cancel: &Cancel) -> Result<()> {
@@ -215,7 +221,7 @@ impl Generic {
         })
     }
 
-    /// Ferramentas que vêm dos plugins.
+    /// Ferramentas que vêm da biblioteca.
     async fn call_kit(&self, call: &ToolCall, cancel: &Cancel) -> Result<String> {
         let text = |field: &str| {
             let text = call.input[field].as_str().filter(|text| !text.trim().is_empty());
@@ -233,6 +239,25 @@ impl Generic {
                 announce(&call.input);
                 // Termina sozinho ao ser interrompido.
                 return self.delegate(agent, task, cancel).await;
+            }
+            kit::SKILL => {
+                let name = text("skill")?;
+                let request = call.input["request"].as_str().unwrap_or_default();
+                let (skill, instructions) = library::load(&self.shelf, name, request)
+                    .with_context(|| format!("não existe uma skill chamada {name}"))?;
+                let mut shown = json!({ "skill": skill.name });
+                if !request.is_empty() {
+                    shown["request"] = request.into();
+                }
+                announce(&shown);
+                // Sem a liberação do usuário, escolher uma skill é só uma sugestão.
+                if !skill.auto
+                    && !skill.always
+                    && let Some(answer) = self.refused(&call.name, shown, cancel).await
+                {
+                    return Ok(answer);
+                }
+                return Ok(instructions);
             }
             kit::FIND => {
                 let query = text("query")?;
@@ -274,7 +299,7 @@ impl Generic {
             "a ferramenta {} não existe aqui",
             call.name
         );
-        if [kit::FIND, kit::CALL, kit::DELEGATE].contains(&call.name.as_str()) {
+        if [kit::FIND, kit::CALL, kit::DELEGATE, kit::SKILL].contains(&call.name.as_str()) {
             return self.call_kit(call, cancel).await;
         }
         let tool = Tool::parse(&call.name, &call.input)?;

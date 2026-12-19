@@ -16,7 +16,7 @@ cargo fmt --check                              # max_width = 110
 cargo test
 cargo test nome_do_teste                       # um só teste
 cargo test -- --ignored real_claude            # usa o Claude Code instalado e gasta cota
-cargo test -- --ignored real_plugins           # liga os servidores MCP instalados; usa a rede
+cargo test -- --ignored real_plugins           # liga os servidores MCP da biblioteca; usa a rede
 cargo test -- --ignored real_preparation       # modelo de voz instalado, sem som (real_voice toca de verdade)
 cargo test -- --ignored real_transcription     # o ditado transcreve a voz do app, sem som
 cargo test -- --ignored real_conversation      # conversa por voz simulada, sem som nem microfone
@@ -25,7 +25,7 @@ cargo build --release                          # target\release\SharkAgent.exe
 ```
 
 - O build de release falha enquanto o `SharkAgent.exe` gerado estiver aberto. Ao abrir uma versão nova, feche antes a janela anterior.
-- Para testar sem tocar nos dados reais, aponte `SHARKAGENT_CONFIG` para outro `providers.json`: as conversas, o `settings.json`, o log e as pastas `voice` e `dictation` (modelos) ficam ao lado dele. `CLAUDE_CONFIG_DIR` muda a pasta de onde vêm skills e plugins.
+- Para testar sem tocar nos dados reais, aponte `SHARKAGENT_CONFIG` para outro `providers.json`: as conversas, o `settings.json`, o log, a biblioteca (`library`) e as pastas `voice` e `dictation` (modelos) ficam ao lado dele. `CLAUDE_CONFIG_DIR` muda a pasta de onde se importam skills e plugins.
 - Em debug, `SHARKAGENT_MICROPHONE` põe um arquivo (16 bits, 16 kHz, sem cabeçalho) no lugar do microfone da conversa por voz, para testar a janela.
 - Em debug, o diagnóstico sai no console; em release, vai para `sharkagent.log`.
 
@@ -41,7 +41,7 @@ console.rs ◀───────────────Event──── (Ou
 - **`agent/` não conhece a interface.** O `host.rs` mantém as conversas (várias podem trabalhar ao mesmo tempo, separadas por `session_id`), grava em disco e é a única saída de eventos.
 - **Dois adaptadores.** `claude.rs` conduz o `claude` como processo filho, com JSON por linha; ferramentas, permissões e histórico são os do Claude Code. As mensagens `control_request` não têm documentação pública e são o primeiro lugar a olhar se uma atualização dele quebrar a integração. `generic.rs` é o agente próprio dos demais provedores: alterna modelo (`models.rs`, três formatos de API) e ferramentas (`tools.rs`, e `kit.rs` para as de plugins).
 - **Provedor novo:** compatível com a OpenAI, só uma entrada no `providers.json`; outro formato HTTP, uma variante de `Api` em `models.rs`; o resto, um `AgentAdapter`. O registro é em `providers.rs`, e a interface não muda.
-- **Plugins e skills** vêm da instalação do Claude Code, lidos por `library.rs`. O Claude os carrega sozinho (o app só passa `--settings` com os plugins ligados àquele processo); para os demais, `library::expand` troca `@nome` pelas instruções, e `kit.rs` e `mcp.rs` oferecem os agentes e servidores como ferramentas.
+- **Skills e plugins são do SharkAgent**, não dos provedores: ficam na pasta `library`, copiados do Claude Code por `collection.rs`, que também guarda as escolhas do usuário (`library.json`). `library.rs` os lê e entrega. Ao Claude, `delivery` dá as pastas por `--plugin-dir`, esconde o que é do Claude Code pessoal (`--setting-sources=project,local` e `--settings`) e faz toda skill pedir permissão, que o adaptador concede sozinho às liberadas; as skills soltas chegam a ele como o plugin `shark`. Aos demais, `expand` troca `@nome` pelas instruções, `use_skill` deixa o modelo escolher uma, e `kit.rs` e `mcp.rs` oferecem agentes e servidores. As ativadas em um projeto (`guide`) entram nas instruções de sistema; no Claude isso exige `--system-prompt-snapshot=off`, senão a conversa retomada repetiria as da primeira mensagem.
 - **`voice/` lê as respostas em voz alta** com um modelo ONNX local e não passa pelos canais do agente. `state.rs` diz o que ler (`reading`) e entrega só as frases completas (`next_parts`), e `Chat::follow_reading` as repassa ao `Narrator`. Cada leitura tem uma vez (`turn`); pedir outra encerra a anterior. O grafo `flow_step_fp16` roda com tamanho fixo de 600 quadros: sem isso, o DirectML fica umas quatro vezes mais lento. Por isso nenhuma parte pode passar de nove segundos de fala (`script.rs`).
 - **`dictation.rs` grava e transcreve**; o texto vai para o rascunho de onde o ditado começou. Os modelos dos dois abrem por `onnx.rs`, que guarda duas armadilhas: o ONNX Runtime só aceita um ambiente por processo, e sem `with_precise_qmm` um modelo de 8 bits devolve lixo em processadores sem VNNI, como o desta máquina. Som e microfone rodam sempre em thread própria: as do `spawn_background` podem ter o COM em um modo que o `cpal` não aceita.
 - **A conversa por voz junta os dois:** `Listener::converse` mantém o microfone aberto, `hearing.rs` decide pelo volume quando há fala (e desconta o eco da voz do app), e `State::said` envia o texto, interrompendo o agente se preciso. Enquanto alguém fala a leitura fica em pausa (`Narrator::pause`), e retoma se não eram palavras. A voz nunca concede permissões.
@@ -52,7 +52,8 @@ console.rs ◀───────────────Event──── (Ou
 - Todo `UserMessage` aceito termina com exatamente um `TurnEnd`, inclusive em erro e interrupção.
 - Ferramenta que altera algo, acesso fora da pasta de trabalho e chamada a servidor MCP passam pelo `PermissionGate`. Sem resposta, conta como negado.
 - Chaves nunca entram em `protocol.rs`: a tela de ajustes as grava direto no arquivo, por `agent::config`, e a interface só recebe `has_key`. Todo valor secreto novo deve ser registrado em `secrets::register`, e todo resultado de ferramenta passa por `redact`. Erros de configuração citam o campo, nunca o conteúdo.
-- O app nunca altera a configuração do Claude Code (`~/.claude`).
+- O app nunca altera a configuração do Claude Code (`~/.claude`); dele só se copia.
+- As skills que vêm na pasta de trabalho não são usadas, em nenhum provedor, antes de o usuário permitir naquela pasta.
 - Processos filhos são criados sem janela de console e encerrados com toda a árvore (`shell.rs`).
 
 ## Testes

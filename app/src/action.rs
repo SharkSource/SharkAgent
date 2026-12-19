@@ -61,7 +61,7 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
         "use_agent" => (Icon::Other, "Delegar", "agent"),
         "find_plugin_tools" => (Icon::Search, "Procurar nos plugins", "query"),
         "call_plugin_tool" => (Icon::Other, "Usar plugin", "tool"),
-        "Skill" => (Icon::Other, "Usar skill", "skill"),
+        "Skill" | "use_skill" => (Icon::Other, "Usar skill", "skill"),
         _ => (Icon::Other, name, ""),
     };
 
@@ -84,6 +84,8 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
     };
     let full = match full {
         Some(path) if key.ends_with("path") => relative(&path, work_dir),
+        // O Claude vê as skills da biblioteca como sendo de um plugin chamado "shark".
+        Some(skill) if key == "skill" => skill.strip_prefix("shark:").unwrap_or(&skill).to_owned(),
         other => other.unwrap_or_default(),
     };
 

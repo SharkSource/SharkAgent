@@ -2,7 +2,10 @@
 //! usuário e devolve os comandos a enviar.
 
 use crate::agent::config::{ProviderEdit, is_valid_url};
-use crate::protocol::{Command, ConversationItem, Event, HistoryEntry, Plugin, Provider, Skill, SkillSource};
+use crate::protocol::{
+    Command, ConversationItem, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Provider, Skill,
+    SkillSource,
+};
 use crate::voice::script::{self, Part};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -160,6 +163,41 @@ impl ProviderForm {
     }
 }
 
+/// O que importar do Claude Code: cada item e se está marcado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportForm {
+    pub skills: Vec<(Skill, bool)>,
+    pub plugins: Vec<(Plugin, bool)>,
+}
+
+impl ImportForm {
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.plugins.is_empty()
+    }
+
+    pub fn change(&self) -> LibraryChange {
+        let skills = self.skills.iter().filter(|(_, chosen)| *chosen);
+        let plugins = self.plugins.iter().filter(|(_, chosen)| *chosen);
+        LibraryChange::Import {
+            skills: skills.map(|(skill, _)| skill.name.clone()).collect(),
+            plugins: plugins.map(|(plugin, _)| plugin.id.clone()).collect(),
+        }
+    }
+
+    pub fn has_choice(&self) -> bool {
+        self.skills.iter().any(|(_, chosen)| *chosen) || self.plugins.iter().any(|(_, chosen)| *chosen)
+    }
+}
+
+/// Custo aproximado de manter as instruções na conversa, a quatro bytes por token.
+pub fn size_label(bytes: usize) -> String {
+    match (bytes / 4 + 500) / 1000 {
+        0 => "menos de mil tokens".to_owned(),
+        1 => "cerca de mil tokens".to_owned(),
+        thousands => format!("cerca de {thousands} mil tokens"),
+    }
+}
+
 /// Diálogo aberto sobre a janela.
 #[derive(Clone, PartialEq)]
 pub enum Dialog {
@@ -167,6 +205,9 @@ pub enum Dialog {
     Rename { session_id: String, title: String },
     Provider(ProviderForm),
     RemoveProvider { id: String, name: String },
+    Import(ImportForm),
+    RemoveSkill(String),
+    RemovePlugin { id: String, name: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,8 +231,8 @@ pub struct State {
     pub open: HashMap<String, Conversation>,
     pub skills: Vec<Skill>,
     pub plugins: Vec<Plugin>,
-    /// Provedor mostrado na página de plugins; sem escolha, o da próxima conversa.
-    pub plugins_of: Option<String>,
+    /// Skills que vêm na pasta das próximas conversas.
+    pub project: ProjectSkills,
     /// Pasta das próximas conversas.
     pub work_dir: String,
     /// Mensagem da conversa nova.
@@ -275,7 +316,7 @@ impl State {
             open: HashMap::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
-            plugins_of: None,
+            project: ProjectSkills::default(),
             work_dir,
             draft: Draft::default(),
             mention: None,
@@ -315,29 +356,11 @@ impl State {
         Some((provider, provider.models.get(self.model?)?))
     }
 
-    /// Provedor da conversa na tela ou, fora dela, da próxima.
-    fn active_provider(&self) -> Option<&str> {
-        let selected = || Some(self.providers.get(self.provider?)?.id.as_str());
-        self.current().map(|c| c.item.provider.as_str()).or_else(selected)
-    }
-
-    /// Skills que o provedor ativo pode usar: todas, menos as de plugins desligados nele.
-    pub fn usable_skills(&self) -> impl Iterator<Item = &Skill> {
-        let provider = self.active_provider();
-        let on = move |id: &String| {
-            let plugin = self.plugins.iter().find(|plugin| plugin.id == *id);
-            plugin.is_some_and(|plugin| plugin.providers.iter().any(|on| Some(on.as_str()) == provider))
-        };
-        self.skills
-            .iter()
-            .filter(move |skill| skill.plugin.as_ref().is_none_or(on))
-    }
-
     /// As skills que podem ser usadas, por origem: as do usuário, as do projeto e as de cada
     /// plugin, com o nome dele.
     pub fn skill_groups(&self) -> Vec<(&str, Vec<&Skill>)> {
         let mut groups: Vec<(&str, Vec<&Skill>)> = vec![("Suas", Vec::new()), ("Do projeto", Vec::new())];
-        for skill in self.usable_skills() {
+        for skill in &self.skills {
             let plugin = skill.plugin.as_ref();
             let plugin = plugin.and_then(|id| self.plugins.iter().find(|plugin| plugin.id == *id));
             let index = match (plugin, skill.source) {
@@ -357,34 +380,29 @@ impl State {
         groups
     }
 
-    /// Provedor cujos plugins a página mostra.
-    pub fn plugin_provider(&self) -> Option<&Provider> {
-        let find = |id: &str| self.providers.iter().find(|provider| provider.id == id);
-        let chosen = self.plugins_of.as_deref().and_then(find);
-        chosen
-            .or_else(|| find(self.active_provider()?))
-            .or(self.providers.first())
-    }
-
-    pub fn set_plugin(&mut self, provider: String, plugin: String, enabled: bool) -> Commands {
-        let Some(found) = self.plugins.iter_mut().find(|other| other.id == plugin) else {
-            return Vec::new();
-        };
-        // O botão também avisa quando foi o app que mudou o valor dele.
-        if found.providers.contains(&provider) == enabled {
-            return Vec::new();
-        }
-        if enabled {
-            found.providers.push(provider.clone());
-        } else {
-            found.providers.retain(|other| *other != provider);
-        }
-        vec![Command::SetPlugin {
-            provider,
-            plugin,
-            enabled,
+    pub fn change_library(&self, change: LibraryChange) -> Commands {
+        vec![Command::ChangeLibrary {
+            change,
             work_dir: self.work_dir.clone(),
         }]
+    }
+
+    pub fn set_plugin(&mut self, id: String, on: bool) -> Commands {
+        let plugin = self.plugins.iter_mut().find(|plugin| plugin.id == id);
+        // O botão também avisa quando foi o app que mudou o valor dele.
+        let Some(plugin) = plugin.filter(|plugin| plugin.on != on) else {
+            return Vec::new();
+        };
+        plugin.on = on;
+        self.change_library(LibraryChange::Plugin { id, on })
+    }
+
+    /// Skills da pasta de trabalho à espera de uma resposta: usar ou não.
+    pub fn unanswered_skills(&self) -> &[String] {
+        match self.project.allowed {
+            None if matches!(self.page, Page::New | Page::Skills) => &self.project.names,
+            _ => &[],
+        }
     }
 
     pub fn provider_name<'a>(&'a self, id: &'a str) -> &'a str {
@@ -496,10 +514,14 @@ impl State {
     /// Abre a tela de conversa nova. Sem pasta, usa a da conversa aberta.
     pub fn new_conversation(&mut self, work_dir: Option<String>) -> Commands {
         let current = self.current().map(|c| c.item.work_dir.clone());
-        if let Some(work_dir) = work_dir.or(current) {
-            self.work_dir = work_dir;
-        }
-        self.show(Page::New)
+        let work_dir = work_dir.or(current).unwrap_or_else(|| self.work_dir.clone());
+        let mut commands = if same_folder(&work_dir, &self.work_dir) {
+            Vec::new()
+        } else {
+            self.set_folder(work_dir)
+        };
+        commands.extend(self.show(Page::New));
+        commands
     }
 
     /// Fecha a aba e, se ela estava na tela, mostra a vizinha. A conversa continua na
@@ -597,7 +619,8 @@ impl State {
             return Vec::new();
         };
         let mut found: Vec<_> = self
-            .usable_skills()
+            .skills
+            .iter()
             .filter(|skill| skill.name.to_lowercase().contains(&typed))
             .collect();
         found.sort_by_key(|skill| !skill.name.to_lowercase().starts_with(&typed));
@@ -957,7 +980,22 @@ impl State {
                     self.tabs.splice(0..0, tabs);
                 }
             }
-            Event::Library { skills, plugins } => (self.skills, self.plugins) = (skills, plugins),
+            Event::Library {
+                skills,
+                plugins,
+                project,
+            } => (self.skills, self.plugins, self.project) = (skills, plugins, project),
+            // Quem já saiu da página não quer mais a resposta.
+            Event::Imports { skills, plugins } if matches!(self.page, Page::Skills | Page::Plugins) => {
+                self.dialog = Some(Dialog::Import(ImportForm {
+                    skills: skills.into_iter().map(|skill| (skill, true)).collect(),
+                    plugins: plugins
+                        .into_iter()
+                        .map(|plugin| (plugin.clone(), plugin.on))
+                        .collect(),
+                }));
+            }
+            Event::Imports { .. } => {}
             Event::History { item, busy, entries } => self.set_history(item, busy, entries),
             Event::Session {
                 session_id,
@@ -1595,13 +1633,12 @@ mod tests {
     fn with_skills(mut state: State) -> State {
         let skill = |name: &str| Skill {
             name: name.into(),
-            description: String::new(),
-            source: crate::protocol::SkillSource::User,
-            plugin: None,
+            ..Skill::default()
         };
         state.event(Event::Library {
             skills: ["kit:revisar", "medir", "revisar"].map(skill).into(),
             plugins: Vec::new(),
+            project: ProjectSkills::default(),
         });
         state
     }
@@ -1642,46 +1679,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plugin_skills_follow_the_provider() {
-        let mut state = started();
-        let skill = |name: &str, plugin: Option<&str>| Skill {
+    fn plugin(name: &str, on: bool) -> Plugin {
+        Plugin {
+            id: name.into(),
             name: name.into(),
             description: String::new(),
-            source: crate::protocol::SkillSource::User,
-            plugin: plugin.map(str::to_owned),
-        };
-        let plugin = Plugin {
-            id: "kit@loja".into(),
-            name: "kit".into(),
-            description: String::new(),
             version: String::new(),
-            providers: vec!["vazio".into()],
+            on,
             skills: 1,
             agents: 0,
             servers: 0,
+        }
+    }
+
+    #[test]
+    fn one_switch_turns_a_plugin_on_everywhere() {
+        let mut state = ready();
+        let skill = |name: &str, plugin: Option<&str>| Skill {
+            name: name.into(),
+            plugin: plugin.map(str::to_owned),
+            ..Skill::default()
         };
         state.event(Event::Library {
-            skills: vec![skill("minha", None), skill("kit:medir", Some("kit@loja"))],
-            plugins: vec![plugin],
+            skills: vec![skill("kit:medir", Some("kit")), skill("minha", None)],
+            plugins: vec![plugin("kit", true)],
+            project: ProjectSkills::default(),
         });
-        let names = |state: &State| state.usable_skills().map(|s| s.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&state), ["minha"], "a conversa é do provedor a");
-        assert_eq!(state.plugin_provider().unwrap().id, "a");
-        let on = Command::SetPlugin {
-            provider: "a".into(),
-            plugin: "kit@loja".into(),
-            enabled: true,
-            work_dir: r"C:\proj".into(),
-        };
-        assert_eq!(state.set_plugin("a".into(), "kit@loja".into(), true), [on]);
-        assert_eq!(names(&state), ["minha", "kit:medir"]);
         let groups = state.skill_groups().into_iter();
         let groups: Vec<_> = groups.map(|(name, skills)| (name, skills.len())).collect();
-        assert_eq!(groups, [("Suas", 1), (state.plugins[0].name.as_str(), 1)]);
-        assert!(state.set_plugin("a".into(), "kit@loja".into(), true).is_empty());
-        state.set_plugin("vazio".into(), "kit@loja".into(), false);
-        assert_eq!(state.plugins[0].providers, ["a"]);
+        assert_eq!(groups, [("Suas", 1), ("kit", 1)]);
+        let off = LibraryChange::Plugin {
+            id: "kit".into(),
+            on: false,
+        };
+        let off = state.change_library(off);
+        assert_eq!(state.set_plugin("kit".into(), false), off);
+        assert!(
+            state.set_plugin("kit".into(), false).is_empty(),
+            "o aviso do próprio botão não repete o pedido"
+        );
+    }
+
+    #[test]
+    fn folder_skills_wait_for_an_answer() {
+        let mut state = ready();
+        let project = |allowed| Event::Library {
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            project: ProjectSkills {
+                names: vec!["local".into()],
+                allowed,
+            },
+        };
+        state.event(project(None));
+        assert_eq!(state.unanswered_skills(), ["local"]);
+        for allowed in [true, false] {
+            state.event(project(Some(allowed)));
+            assert!(state.unanswered_skills().is_empty());
+        }
+        let commands = state.new_conversation(Some(r"E:\outra".into()));
+        let list = Command::ListLibrary {
+            work_dir: r"E:\outra".into(),
+        };
+        assert_eq!(commands, [list], "cada pasta tem as suas");
+    }
+
+    #[test]
+    fn import_takes_only_what_is_checked() {
+        let mut state = ready();
+        let found = || Event::Imports {
+            skills: vec![Skill {
+                name: "unslop".into(),
+                ..Skill::default()
+            }],
+            plugins: vec![plugin("ligado", true), plugin("parado", false)],
+        };
+        state.event(found());
+        assert!(state.dialog.is_none(), "só a página que pediu mostra a lista");
+        state.show(Page::Skills);
+        state.event(found());
+        let Some(Dialog::Import(form)) = &mut state.dialog else {
+            panic!("sem a lista");
+        };
+        let expected = LibraryChange::Import {
+            skills: vec!["unslop".into()],
+            plugins: vec!["ligado".into()],
+        };
+        assert_eq!(form.change(), expected);
+        (form.skills[0].1, form.plugins[0].1) = (false, false);
+        assert!(!form.has_choice());
+    }
+
+    #[test]
+    fn size_is_shown_in_thousands() {
+        assert_eq!(size_label(600), "menos de mil tokens");
+        assert_eq!(size_label(4000), "cerca de mil tokens");
+        assert_eq!(size_label(32_295), "cerca de 8 mil tokens");
     }
 
     #[test]
@@ -1740,9 +1833,14 @@ mod tests {
         state.open.get_mut("s").unwrap().item.work_dir = r"D:\outro".into();
         assert_eq!(
             state.delete("s".into()),
-            [Command::DeleteConversation {
-                session_id: "s".into()
-            }]
+            [
+                Command::ListLibrary {
+                    work_dir: r"D:\outro".into()
+                },
+                Command::DeleteConversation {
+                    session_id: "s".into()
+                }
+            ]
         );
         assert_eq!(
             (state.page.clone(), state.work_dir.as_str()),

@@ -277,7 +277,11 @@ impl Console {
                     self.idle();
                 }
             }
-            Event::Conversations { .. } | Event::Library { .. } | Event::History { .. } | Event::Exited => {}
+            Event::Conversations { .. }
+            | Event::Library { .. }
+            | Event::Imports { .. }
+            | Event::History { .. }
+            | Event::Exited => {}
         }
     }
 }

@@ -13,11 +13,11 @@ pub enum Command {
     ListLibrary {
         work_dir: String,
     },
-    /// Liga ou desliga um plugin em um só provedor.
-    SetPlugin {
-        provider: String,
-        plugin: String,
-        enabled: bool,
+    /// O que há no Claude Code que ainda não está na biblioteca.
+    ListImports,
+    ChangeLibrary {
+        change: LibraryChange,
+        /// A pasta de `LibraryChange::Always` e `Trust`, e da lista enviada em resposta.
         work_dir: String,
     },
     StartSession {
@@ -53,6 +53,34 @@ pub enum Command {
     Interrupt {
         session_id: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryChange {
+    /// Liga ou desliga um plugin, em todos os provedores.
+    Plugin {
+        id: String,
+        on: bool,
+    },
+    /// O agente pode usar a skill sem perguntar.
+    Auto {
+        skill: String,
+        on: bool,
+    },
+    /// A skill vale em toda conversa da pasta.
+    Always {
+        skill: String,
+        on: bool,
+    },
+    /// Se as skills que vêm na pasta podem ser usadas.
+    Trust(bool),
+    /// Copia do Claude Code: nomes de skills e ids de plugins.
+    Import {
+        skills: Vec<String>,
+        plugins: Vec<String>,
+    },
+    RemoveSkill(String),
+    RemovePlugin(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,18 +129,34 @@ pub enum HistoryEntry {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub source: SkillSource,
-    /// Plugin de onde veio (`Plugin::id`); sem ele, a skill vale em todo provedor.
+    /// Plugin de onde veio (`Plugin::id`).
     pub plugin: Option<String>,
+    /// O agente usa sem perguntar; senão, ele sugere e o usuário decide.
+    pub auto: bool,
+    /// Vale em toda conversa da pasta de trabalho.
+    pub always: bool,
+    /// Tamanho das instruções, em bytes.
+    pub size: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Skills que vêm na pasta de trabalho.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSkills {
+    pub names: Vec<String>,
+    /// Resposta do usuário; antes dela, as skills não são usadas.
+    pub allowed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
+    /// Solta na biblioteca.
+    #[default]
     User,
     Project,
     Plugin,
@@ -120,13 +164,13 @@ pub enum SkillSource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plugin {
-    /// "nome@loja", como no Claude Code.
+    /// Pasta na biblioteca; em `Event::Imports`, o "nome@loja" do Claude Code.
     pub id: String,
     pub name: String,
     pub description: String,
     pub version: String,
-    /// Provedores em que está ligado.
-    pub providers: Vec<String>,
+    /// Ligado, em todos os provedores; em `Event::Imports`, se está ligado no Claude Code.
+    pub on: bool,
     /// Inclui os comandos.
     pub skills: usize,
     pub agents: usize,
@@ -146,6 +190,12 @@ pub enum Event {
         items: Vec<ConversationItem>,
     },
     Library {
+        skills: Vec<Skill>,
+        plugins: Vec<Plugin>,
+        project: ProjectSkills,
+    },
+    /// Resposta a `Command::ListImports`.
+    Imports {
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
     },

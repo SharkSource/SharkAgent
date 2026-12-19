@@ -12,7 +12,7 @@ mod theme;
 use crate::agent::attach;
 use crate::agent::config::{self, Paths};
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event};
+use crate::protocol::{Command, Event, LibraryChange};
 use crate::settings::{Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Link, Page, Reading, State, Talk};
 use crate::voice::Narrator;
@@ -192,10 +192,16 @@ enum Message {
     ReadAloud(bool),
     /// Posição em `settings::SPEEDUPS`.
     VoiceSpeedup(Option<usize>),
-    /// Provedor, plugin e se deve ficar ligado.
-    SetPlugin(String, String, bool),
-    /// Provedor da página de plugins, pela posição na lista.
-    PluginsOf(Option<usize>),
+    Library(LibraryChange),
+    /// Plugin e se deve ficar ligado.
+    SetPlugin(String, bool),
+    AskRemoveSkill(String),
+    /// Id e nome do plugin.
+    AskRemovePlugin(String, String),
+    /// Procura o que importar do Claude Code.
+    FindImports,
+    /// Marca ou desmarca um item a importar: se é plugin, a posição e a escolha.
+    ChooseImport(bool, usize, bool),
     Refresh,
     ScrollToEnd,
 }
@@ -355,6 +361,9 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::Rename { session_id, title } => return state.rename(session_id, &title),
         Dialog::Provider(form) => config::save(&path, &form.edit()),
         Dialog::RemoveProvider { id, .. } => config::remove(&path, &id),
+        Dialog::Import(form) => return state.change_library(form.change()),
+        Dialog::RemoveSkill(name) => return state.change_library(LibraryChange::RemoveSkill(name)),
+        Dialog::RemovePlugin { id, .. } => return state.change_library(LibraryChange::RemovePlugin(id)),
     };
     let commands = state.refresh_providers();
     state.error = saved.err().map(|error| format!("{error:#}"));
@@ -525,7 +534,9 @@ impl Component for Chat {
             Message::Stop => state.stop(),
             Message::Permit(allow) => state.permit(allow),
             Message::Pin(id) => state.toggle_pin(id),
-            Message::SetPlugin(provider, plugin, on) => state.set_plugin(provider, plugin, on),
+            Message::SetPlugin(plugin, on) => state.set_plugin(plugin, on),
+            Message::Library(change) => state.change_library(change),
+            Message::FindImports => vec![Command::ListImports],
             Message::Refresh => state.refresh_providers(),
             Message::DialogClosed(result) => match state.dialog.take() {
                 Some(dialog) if result == ContentDialogResult::Primary => accept(state, dialog),
@@ -787,12 +798,8 @@ impl Chat {
             }
             Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
             Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
-            Page::Skills => ("Skills", count(state.usable_skills().count()), Vec::new()),
-            Page::Plugins => (
-                "Plugins",
-                count(state.plugins.len()),
-                library::plugin_actions(state, context),
-            ),
+            Page::Skills => ("Skills", count(state.skills.len()), library::actions(context)),
+            Page::Plugins => ("Plugins", count(state.plugins.len()), library::actions(context)),
             Page::Settings => ("Ajustes", String::new(), Vec::new()),
         };
         if title.is_empty() && actions.is_empty() {
@@ -830,9 +837,11 @@ impl Chat {
     /// O problema atual, dito de forma que dê para resolver.
     fn warning(&self, context: &ViewContext<Self>) -> Option<KeyedView> {
         let state = &self.state;
+        // Sem o título da página, o aviso encostaria nas abas.
+        let above = if state.page == Page::New { 12.0 } else { 0.0 };
         let bar = InfoBar::new()
             .max_width(theme::PAGE)
-            .margin(Thickness::new(MARGIN, 0.0, MARGIN, 12.0))
+            .margin(Thickness::new(MARGIN, above, MARGIN, 12.0))
             .severity(InfoBarSeverity::Warning)
             .is_open(true);
         if state.link == Link::Dead {
@@ -844,6 +853,12 @@ impl Chat {
                 .message(error)
                 .on_closed(context.message(Message::DismissError));
             return Some(keyed(error.as_str(), bar));
+        }
+        let unanswered = state.unanswered_skills();
+        if !unanswered.is_empty() && !self.lacks_model() {
+            let palette = &theme::palette(self.scheme);
+            let question = library::trust_question(unanswered, above, palette, context);
+            return Some(keyed("trust", question));
         }
         self.lacks_model().then(|| {
             let message = "Nenhum modelo disponível. Adicione a chave de um provedor para começar";
@@ -941,8 +956,19 @@ impl Chat {
                 self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
             }
             Message::CloseSkills => state.mention = None,
-            Message::PluginsOf(Some(index)) => {
-                state.plugins_of = state.providers.get(index).map(|provider| provider.id.clone());
+            Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
+            Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
+            Message::ChooseImport(is_plugin, index, chosen) => {
+                if let Some(Dialog::Import(form)) = &mut state.dialog {
+                    let mark = if is_plugin {
+                        form.plugins.get_mut(index).map(|(_, mark)| mark)
+                    } else {
+                        form.skills.get_mut(index).map(|(_, mark)| mark)
+                    };
+                    if let Some(mark) = mark {
+                        *mark = chosen;
+                    }
+                }
             }
             Message::CaretToEnd => crate::caret::to_end(self.window as _),
             Message::PickFiles => {

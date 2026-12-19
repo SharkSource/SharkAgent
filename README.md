@@ -18,7 +18,8 @@ app/src/
 │   ├── models.rs     formatos de API: Chat Completions, Responses e Gemini
 │   ├── tools.rs      ferramentas do agente próprio (com paths.rs e shell.rs)
 │   ├── store.rs      conversas salvas em disco
-│   ├── library.rs    skills e plugins instalados
+│   ├── library.rs    skills e plugins: leitura e entrega aos agentes
+│   ├── collection.rs biblioteca em disco: importar, remover e escolhas
 │   ├── kit.rs        agentes e ferramentas que os plugins acrescentam
 │   ├── mcp.rs        cliente dos servidores MCP dos plugins
 │   ├── attach.rs     arquivos anexados às mensagens
@@ -175,25 +176,39 @@ fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e
 
 ## Skills e plugins
 
-- **Skills:** lidas de `~/.claude/skills`, de `.claude/skills` do projeto e dos plugins
-  ligados. Digite `@` em qualquer ponto da mensagem e escolha uma: as setas movem,
-  `Enter` ou `Tab` completa e `Esc` fecha a lista. Funciona com qualquer provedor, e dá
-  para chamar mais de uma.
-- **Plugins:** os instalados no Claude Code, ligados ou desligados por provedor na página
-  Plugins. Sem uma escolha, vale o que está no Claude Code, que o app nunca altera; as
-  escolhas ficam no campo `plugins` de cada provedor, no `providers.json`.
+O SharkAgent tem a sua própria biblioteca, em `%APPDATA%\SharkAgent\library`, e só o que está
+nela vale nas conversas, com qualquer provedor. **Importar do Claude Code**, nas páginas Skills e
+Plugins, copia o que você marcar; o original não muda, e a cópia não se atualiza sozinha. Para
+trazer uma versão nova, remova o item e importe de novo.
 
-O Claude usa os plugins por inteiro. Para os demais provedores, o app adapta o que tem
-formato aberto:
+**Skills** são instruções para uma tarefa. Cada uma pode ser usada de quatro formas:
+
+- **Chamada por você:** digite `@` em qualquer ponto da mensagem e escolha; as setas movem,
+  `Enter` ou `Tab` completa e `Esc` fecha a lista. Dá para chamar mais de uma.
+- **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega.
+- **Automática:** no menu da skill, "Deixar o agente usar sozinho" dispensa a pergunta.
+- **Sempre, em um projeto:** no mesmo menu, "Usar sempre em" põe as instruções em toda conversa
+  daquela pasta. Elas ocupam a memória do modelo; o menu mostra quanto.
+
+As skills que vêm em `.claude/skills` na pasta do projeto só são usadas depois que você permite. O app
+pergunta uma vez por pasta.
+
+**Plugins** são pacotes de skills, agentes e servidores MCP. Um botão liga o plugin em todos os
+provedores. O Claude os usa por inteiro; para os demais, o app adapta o que tem formato aberto:
 
 | Parte do plugin | Nos demais provedores |
 | --- | --- |
-| Skills e comandos | `@plugin:nome` envia as instruções |
+| Skills e comandos | `@plugin:nome` envia as instruções; a ferramenta `use_skill` deixa o agente escolher |
 | Agentes | ferramenta `use_agent`; o agente só recebe as ferramentas que o arquivo dele permite |
 | Servidores MCP | ferramentas `find_plugin_tools` e `call_plugin_tool`; o servidor só liga quando é usado |
 | Hooks, LSP e mudanças na tela do Claude Code | não funcionam |
 
 Uma skill que dependa de recursos próprios do Claude Code pode funcionar só em parte.
+
+Para valer só a biblioteca, o Claude roda no app sem as suas configurações pessoais do Claude Code:
+plugins, skills, agentes, hooks, permissões já liberadas e o `CLAUDE.md` global. Continuam valendo o
+`CLAUDE.md` e as configurações do projeto, as skills que já vêm no Claude Code e os conectores da sua
+conta. Fora do app, nada muda.
 
 ## Permissões e segurança
 

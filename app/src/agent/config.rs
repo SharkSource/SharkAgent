@@ -5,7 +5,6 @@
 use super::secrets;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +18,6 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
-    /// Plugins ligados ou desligados pelo usuário neste provedor.
-    pub plugins: BTreeMap<String, bool>,
 }
 
 /// Onde ficam os arquivos que o agente usa.
@@ -28,7 +25,9 @@ pub struct ProviderConfig {
 pub struct Paths {
     pub providers: PathBuf,
     pub conversations: PathBuf,
-    /// Pasta de configuração do Claude Code, com skills e plugins.
+    /// Skills e plugins do SharkAgent; veja `collection`.
+    pub library: PathBuf,
+    /// Pasta de configuração do Claude Code, de onde se importam skills e plugins.
     pub claude: PathBuf,
 }
 
@@ -45,7 +44,9 @@ impl Paths {
 
     pub fn new(providers: PathBuf, claude: PathBuf) -> Self {
         let conversations = providers.with_file_name("conversations");
+        let library = providers.with_file_name("library");
         Self {
+            library,
             providers,
             conversations,
             claude,
@@ -148,14 +149,6 @@ pub fn save(path: &Path, edit: &ProviderEdit) -> Result<()> {
     })
 }
 
-pub fn set_plugin(path: &Path, provider: &str, plugin: &str, enabled: bool) -> Result<()> {
-    change(path, |items| {
-        let item = items.iter_mut().find(|item| item["id"] == provider);
-        item.context("este provedor não existe mais em providers.json")?["plugins"][plugin] = enabled.into();
-        Ok(())
-    })
-}
-
 pub fn remove(path: &Path, id: &str) -> Result<()> {
     change(path, |items| {
         items.retain(|item| item["id"] != id);
@@ -223,12 +216,7 @@ fn read_provider(item: &Value) -> Result<ProviderConfig, &'static str> {
         }
         _ => return Err("models"),
     };
-    let plugins = match &item["plugins"] {
-        Value::Null => BTreeMap::new(),
-        plugins => serde_json::from_value(plugins.clone()).map_err(|_| "plugins")?,
-    };
     Ok(ProviderConfig {
-        plugins,
         kind: optional("type")?.ok_or("type")?,
         name: optional("name")?.unwrap_or_else(|| id.clone()),
         models,

@@ -183,7 +183,10 @@ pub fn conversation(
         ),
     ];
     if let Some(permission) = conversation.permissions.front() {
-        let action = action::describe(&permission.tool, &permission.input, &item.work_dir);
+        let mut action = action::describe(&permission.tool, &permission.input, &item.work_dir);
+        if matches!(permission.tool.as_str(), "Skill" | "use_skill") {
+            action.verb = "O agente sugere a skill".to_owned();
+        }
         let replaces =
             action.icon == Icon::Create && Path::new(&item.work_dir).join(&action.target).is_file();
         let sheet = change_sheet(

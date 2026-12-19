@@ -4,6 +4,7 @@
 mod adapter;
 pub mod attach;
 mod claude;
+mod collection;
 pub mod config;
 mod generic;
 mod host;

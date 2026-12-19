@@ -2,7 +2,7 @@
 
 use super::config::{self, Paths, ProviderEdit};
 use super::{Agent, adapter::uuid, spawn};
-use crate::protocol::{Command, Event, HistoryEntry, SkillSource};
+use crate::protocol::{Command, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Skill};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -837,155 +837,366 @@ async fn pins_and_deletes_conversations() {
     assert!(!file.exists());
 }
 
-#[tokio::test]
-async fn lists_the_library_and_expands_skills() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+fn write(path: PathBuf, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+type Library = (Vec<Skill>, Vec<Plugin>, ProjectSkills);
+
+impl Fixture {
+    async fn library(&mut self) -> Library {
+        self.until(|event| match event {
+            Event::Library {
+                skills,
+                plugins,
+                project,
+            } => Some((skills.clone(), plugins.clone(), project.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn change(&mut self, change: LibraryChange) -> Library {
+        self.send(Command::ChangeLibrary {
+            change,
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.library().await
+    }
+
+    fn shelf(&self) -> super::library::Shelf {
+        let paths = paths(&self.root);
+        super::library::Shelf {
+            library: paths.library,
+            claude: paths.claude,
+            work_dir: self.work_dir.clone(),
+        }
+    }
+
+    /// O que o modelo recebeu como última mensagem.
+    fn asked(&self) -> String {
+        last(&self.request(0))["content"].as_str().unwrap().to_owned()
+    }
+}
+
+fn names(skills: &[Skill]) -> Vec<&str> {
+    skills.iter().map(|skill| skill.name.as_str()).collect()
+}
+
+/// Uma skill e dois plugins no Claude Code, um ligado e outro não.
+fn fill_claude(fixture: &Fixture) {
     let claude = fixture.root.join("claude");
-    let plugin = claude.join("plugins/cache/ferramentas");
-    let write = |path: PathBuf, text: &str| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    };
-    write(
-        claude.join("skills/revisar/SKILL.md"),
-        "---\nname: revisar\ndescription: >\n  Revisa\n  o código\n---\nRevise: $ARGUMENTS",
-    );
-    let project = fixture.work_dir.join(".claude/skills/local/SKILL.md");
-    write(project, "---\r\ndescription: \"Do projeto\"\r\n---\r\nFaça.");
-    write(plugin.join("skills/medir/SKILL.md"), "Meça.");
-    write(
-        plugin.join(".claude-plugin/plugin.json"),
-        r#"{"description":"Caixa"}"#,
-    );
-    let installed = json!({ "plugins": {
-        "ferramentas@loja": [{ "installPath": plugin, "version": "1.0.0" }],
-        "parado@loja": [{ "installPath": plugin }],
-    }});
+    let skill = "---\nname: revisar\ndescription: >\n  Revisa\n  o código\n---\nRevise: $ARGUMENTS";
+    write(claude.join("skills/revisar/SKILL.md"), skill);
+    write(claude.join("skills/revisar/refs/guia.md"), "guia");
+    write(claude.join("skills/revisar/.git/config"), "x");
+    write(claude.join("skills/.trash/velha.txt"), "não é skill");
+    let mut installed = json!({});
+    for (name, version) in [("ferramentas", "1.0.0"), ("parado", "2.0.0")] {
+        let plugin = claude.join("plugins/cache").join(name);
+        write(plugin.join("skills/medir/SKILL.md"), "Meça.");
+        let manifest = json!({ "name": name, "description": "Caixa", "version": version });
+        write(plugin.join(".claude-plugin/plugin.json"), &manifest.to_string());
+        installed[format!("{name}@loja")] = json!([{ "installPath": plugin, "version": version }]);
+    }
     write(
         claude.join("plugins/installed_plugins.json"),
-        &installed.to_string(),
+        &json!({ "plugins": installed }).to_string(),
     );
     write(
         claude.join("settings.json"),
-        r#"{"enabledPlugins":{"ferramentas@loja":true,"parado@loja":false}}"#,
+        r#"{"enabledPlugins":{"ferramentas@loja":true}}"#,
     );
+}
 
+#[tokio::test]
+async fn imports_copies_and_leaves_claude_code_alone() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fill_claude(&fixture);
+    let claude = fixture.root.join("claude");
+    fixture.send(Command::ListLibrary {
+        work_dir: String::new(),
+    });
+    let (skills, plugins, _) = fixture.library().await;
+    assert!(
+        skills.is_empty() && plugins.is_empty(),
+        "nada do Claude Code vale sem importar"
+    );
+    let imports = |event: &Event| match event {
+        Event::Imports { skills, plugins } => Some((skills.clone(), plugins.clone())),
+        _ => None,
+    };
+    fixture.send(Command::ListImports);
+    let (skills, plugins) = fixture.until(imports).await;
+    assert_eq!(names(&skills), ["revisar"]);
+    assert_eq!(skills[0].description, "Revisa o código");
+    let found: Vec<_> = plugins
+        .iter()
+        .map(|p| (p.id.as_str(), p.version.as_str(), p.on, p.skills))
+        .collect();
+    let expected = [
+        ("ferramentas@loja", "1.0.0", true, 1),
+        ("parado@loja", "2.0.0", false, 1),
+    ];
+    assert_eq!(found, expected);
+
+    let all = LibraryChange::Import {
+        skills: vec!["revisar".into()],
+        plugins: vec!["ferramentas@loja".into(), "parado@loja".into()],
+    };
+    let (skills, plugins, _) = fixture.change(all.clone()).await;
+    assert_eq!(
+        names(&skills),
+        ["ferramentas:medir", "revisar"],
+        "as do plugin desligado ficam de fora"
+    );
+    assert!(skills.iter().all(|skill| !skill.auto && !skill.always));
+    let found: Vec<_> = plugins.iter().map(|p| (p.id.as_str(), p.on)).collect();
+    assert_eq!(found, [("ferramentas", true), ("parado", false)]);
+    let library = fixture.root.join("library");
+    assert!(library.join("skills/revisar/refs/guia.md").is_file());
+    assert!(!library.join("skills/revisar/.git").exists() && !library.join("incoming").exists());
+    fixture.send(Command::ListImports);
+    let (skills, plugins) = fixture.until(imports).await;
+    assert!(skills.is_empty() && plugins.is_empty(), "nada se repete");
+    fixture.change(all).await;
+    assert!(fixture.error().await.contains("revisar: já existe na biblioteca"));
+
+    // Remover esquece as escolhas, para outra skill de mesmo nome não herdá-las.
+    let auto = |on| LibraryChange::Auto {
+        skill: "revisar".into(),
+        on,
+    };
+    assert!(fixture.change(auto(true)).await.0[1].auto);
+    let (skills, ..) = fixture.change(LibraryChange::RemoveSkill("revisar".into())).await;
+    assert_eq!(names(&skills), ["ferramentas:medir"]);
+    let (_, plugins, _) = fixture
+        .change(LibraryChange::RemovePlugin("ferramentas".into()))
+        .await;
+    assert_eq!(plugins.len(), 1);
+    let choices = std::fs::read_to_string(library.join("library.json")).unwrap();
+    assert!(!choices.contains("revisar") && !choices.contains("ferramentas"));
+    assert!(claude.join("skills/revisar/SKILL.md").is_file());
+    assert!(claude.join("plugins/cache/ferramentas").is_dir());
+
+    // Escolhas ilegíveis não são trocadas por um arquivo vazio.
+    std::fs::write(library.join("library.json"), "{").unwrap();
+    fixture.change(auto(true)).await;
+    assert!(fixture.error().await.contains("library.json"));
+    assert_eq!(
+        std::fs::read_to_string(library.join("library.json")).unwrap(),
+        "{"
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_name_never_leaves_the_library() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fill_claude(&fixture);
+    let manifest = fixture
+        .root
+        .join("claude/plugins/cache/parado/.claude-plugin/plugin.json");
+    for name in ["../../fora", "..", "a/b", "a\\b", "C:x"] {
+        std::fs::write(&manifest, json!({ "name": name }).to_string()).unwrap();
+        let import = LibraryChange::Import {
+            skills: Vec::new(),
+            plugins: vec!["parado@loja".into()],
+        };
+        assert!(fixture.change(import).await.1.is_empty(), "{name}");
+        assert!(fixture.error().await.contains("nome inválido"), "{name}");
+    }
+    assert!(!fixture.root.join("fora").exists());
+}
+
+#[tokio::test]
+async fn skills_are_called_by_name_in_every_provider() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let library = fixture.root.join("library");
+    write(
+        library.join("skills/revisar/SKILL.md"),
+        "---\nname: revisar\n---\nRevise: $ARGUMENTS",
+    );
+    write(library.join("plugins/kit/skills/medir/SKILL.md"), "Meça.");
+    let project = fixture.work_dir.join(".claude/skills/local/SKILL.md");
+    write(project, "---\r\ndescription: \"Do projeto\"\r\n---\r\nFaça.");
+
+    // As da pasta só valem depois da resposta.
     fixture.send(Command::ListLibrary {
         work_dir: fixture.work_dir.display().to_string(),
     });
-    let (skills, plugins) = fixture
-        .until(|event| match event {
-            Event::Library { skills, plugins } => Some((skills.clone(), plugins.clone())),
-            _ => None,
-        })
-        .await;
-    let skills: Vec<_> = skills
-        .iter()
-        .map(|s| {
-            (
-                s.name.as_str(),
-                s.description.as_str(),
-                s.source,
-                s.plugin.as_deref(),
-            )
-        })
-        .collect();
-    let expected = [
-        (
-            "ferramentas:medir",
-            "",
-            SkillSource::Plugin,
-            Some("ferramentas@loja"),
-        ),
-        ("local", "Do projeto", SkillSource::Project, None),
-        ("parado:medir", "", SkillSource::Plugin, Some("parado@loja")),
-        ("revisar", "Revisa o código", SkillSource::User, None),
-    ];
-    assert_eq!(skills, expected);
-    let plugins: Vec<_> = plugins
-        .iter()
-        .map(|p| {
-            (
-                p.name.as_str(),
-                p.description.as_str(),
-                p.version.as_str(),
-                p.providers.join(","),
-                p.skills,
-            )
-        })
-        .collect();
-    assert_eq!(
-        plugins,
-        [
-            (
-                "ferramentas",
-                "Caixa",
-                "1.0.0",
-                "local,openai,gemini,sem-chave,claude".to_owned(),
-                1
-            ),
-            ("parado", "Caixa", "", String::new(), 1)
-        ]
-    );
+    let (skills, _, project) = fixture.library().await;
+    assert_eq!(names(&skills), ["revisar"]);
+    assert_eq!((project.names, project.allowed), (vec!["local".to_owned()], None));
+    fixture.say("@local x");
+    fixture.turn_end().await;
+    assert_eq!(fixture.asked(), "@local x");
+    let held = super::library::delivery(&fixture.shelf()).settings;
+    assert_eq!(held["skillOverrides"]["local"], "off");
+    let (skills, _, project) = fixture.change(LibraryChange::Trust(true)).await;
+    assert_eq!(names(&skills), ["local", "revisar"]);
+    assert_eq!(skills[0].description, "Do projeto");
+    assert_eq!(project.allowed, Some(true));
 
     fixture.say("@revisar o módulo $&");
     fixture.turn_end().await;
-    assert!(
-        last(&fixture.request(0))["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("Revise: o módulo $&")
-    );
-    let set = |enabled: bool| Command::SetPlugin {
-        provider: "local".into(),
-        plugin: "ferramentas@loja".into(),
-        enabled,
-        work_dir: String::new(),
-    };
-    let on = |event: &Event| match event {
-        Event::Library { plugins, .. } => Some(plugins[0].providers.clone()),
-        _ => None,
-    };
-    // Desligado só neste provedor; as skills sem plugin valem em todos.
-    fixture.send(set(false));
-    assert_eq!(
-        fixture.until(on).await,
-        ["openai", "gemini", "sem-chave", "claude"]
-    );
-    fixture.say("@ferramentas:medir o módulo");
+    assert!(fixture.asked().ends_with("Revise: o módulo $&"));
+    fixture.say("@kit:medir o módulo");
     fixture.turn_end().await;
-    assert_eq!(
-        last(&fixture.request(0))["content"],
-        "@ferramentas:medir o módulo"
-    );
-    fixture.send(set(true));
-    assert_eq!(fixture.until(on).await.len(), 5);
-    let saved = std::fs::read_to_string(fixture.root.join("providers.json")).unwrap();
-    assert!(saved.contains(API_KEY), "a chave continua no arquivo");
-    fixture.say("Use @local e @ferramentas:medir no módulo");
+    assert_eq!(fixture.asked(), "@kit:medir o módulo", "plugin desligado");
+    let on = LibraryChange::Plugin {
+        id: "kit".into(),
+        on: true,
+    };
+    fixture.change(on).await;
+    fixture.say("Use @local e @kit:medir no módulo");
     fixture.turn_end().await;
-    let request = last(&fixture.request(0))["content"].as_str().unwrap().to_owned();
-    assert!(request.contains("Faça.") && request.contains("Meça."));
-    assert!(request.ends_with("Pedido do usuário: Use local e ferramentas:medir no módulo"));
+    let asked = fixture.asked();
+    assert!(asked.contains("Faça.") && asked.contains("Meça."));
+    assert!(asked.ends_with("Pedido do usuário: Use local e kit:medir no módulo"));
     fixture.say("@inexistente x");
     fixture.turn_end().await;
-    assert_eq!(last(&fixture.request(0))["content"], "@inexistente x");
+    assert_eq!(fixture.asked(), "@inexistente x");
 
-    let shelf = super::library::Shelf {
-        claude,
-        work_dir: fixture.work_dir.clone(),
-        provider: config::load(&fixture.root.join("providers.json"))
-            .unwrap()
-            .remove(0),
-    };
-    let command = |text: &str| super::library::command(text, &shelf);
-    assert_eq!(command("@revisar o módulo"), "/revisar o módulo");
-    assert_eq!(command("melhore com @revisar"), "/revisar melhore com revisar");
+    let shelf = fixture.shelf();
+    let command = |text: &str| super::library::command(text, &shelf).0;
+    assert_eq!(command("@revisar o módulo"), "/shark:revisar o módulo");
+    assert_eq!(
+        command("melhore com @revisar"),
+        "/shark:revisar melhore com revisar"
+    );
     assert_eq!(
         command("@local @revisar x"),
-        "/local x\n\nUse também estas skills: revisar"
+        "/local x\n\nUse também estas skills: shark:revisar"
     );
     assert_eq!(command("/compact"), "/compact");
+    let called = super::library::command("@local @kit:medir x", &shelf).1;
+    assert_eq!(called, ["local", "kit:medir"]);
+}
+
+#[tokio::test]
+async fn claude_gets_only_the_library() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fill_claude(&fixture);
+    let library = fixture.root.join("library");
+    for skill in ["uma", "duas"] {
+        write(library.join(format!("skills/{skill}/SKILL.md")), "Faça.");
+    }
+    write(library.join("plugins/kit/skills/medir/SKILL.md"), "Meça.");
+    write(library.join("plugins/parado/skills/medir/SKILL.md"), "Meça.");
+    for change in [
+        LibraryChange::Plugin {
+            id: "kit".into(),
+            on: true,
+        },
+        LibraryChange::Auto {
+            skill: "kit:medir".into(),
+            on: true,
+        },
+        LibraryChange::Always {
+            skill: "uma".into(),
+            on: true,
+        },
+    ] {
+        fixture.change(change).await;
+    }
+    let delivery = super::library::delivery(&fixture.shelf());
+    assert_eq!(delivery.folders, [library.clone(), library.join("plugins/kit")]);
+    assert!(library.join(".claude-plugin/plugin.json").is_file());
+    assert_eq!(delivery.free, ["kit:medir", "shark:uma"]);
+    let settings = delivery.settings;
+    let off = json!({ "ferramentas@loja": false, "parado@loja": false });
+    assert_eq!(settings["enabledPlugins"], off);
+    assert_eq!(settings["permissions"]["ask"], json!(["Skill"]));
+    let personal = settings["claudeMdExcludes"][0].as_str().unwrap();
+    assert!(personal.ends_with("/claude/CLAUDE.md") && !personal.contains('\\'));
+}
+
+/// O modelo escolhe uma skill e, com a resposta, encerra.
+fn picks_a_skill(body: &Value) -> Reply {
+    match last(body)["role"] == "tool" {
+        true => text(&["feito"]),
+        false => Reply::Tool("use_skill", json!({ "skill": "revisar", "request": "o módulo" })),
+    }
+}
+
+#[tokio::test]
+async fn the_agent_suggests_and_the_user_decides() {
+    let mut fixture = Fixture::new(picks_a_skill);
+    let skill = "---\ndescription: Revisa\n---\nRevise: $ARGUMENTS";
+    write(fixture.root.join("library/skills/revisar/SKILL.md"), skill);
+    fixture.start("local").await;
+    fixture.say("veja o módulo");
+    fixture.answer(false).await;
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.tool_result(), "O usuário negou esta ação.");
+    let request = fixture.request(0);
+    let tools = request["tools"].as_array().unwrap().iter();
+    let mut tools = tools.map(|tool| &tool["function"]);
+    let tool = tools.find(|tool| tool["name"] == "use_skill").unwrap();
+    assert!(
+        tool["description"]
+            .as_str()
+            .unwrap()
+            .ends_with("- revisar: Revisa")
+    );
+
+    fixture.say("veja o módulo");
+    fixture.answer(true).await;
+    assert!(fixture.turn_end().await);
+    assert!(fixture.tool_result().ends_with("Revise: o módulo"));
+
+    // Liberada, não pergunta mais.
+    let auto = LibraryChange::Auto {
+        skill: "revisar".into(),
+        on: true,
+    };
+    fixture.change(auto).await;
+    fixture.seen.clear();
+    fixture.say("veja o módulo");
+    assert!(fixture.turn_end().await);
+    assert!(!fixture.asked_permission());
+    assert!(fixture.tool_result().ends_with("Revise: o módulo"));
+}
+
+#[tokio::test]
+async fn project_skills_apply_to_every_conversation_there() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    write(
+        fixture.root.join("library/skills/regras/SKILL.md"),
+        "Comente pouco.",
+    );
+    let system = |fixture: &Fixture| {
+        let request = fixture.request(0);
+        request["messages"][0]["content"].as_str().unwrap().to_owned()
+    };
+    fixture.say("oi");
+    fixture.turn_end().await;
+    assert!(!system(&fixture).contains("Comente pouco."));
+    let always = |on| LibraryChange::Always {
+        skill: "regras".into(),
+        on,
+    };
+    let (skills, ..) = fixture.change(always(true)).await;
+    assert!(skills[0].always);
+    fixture.say("oi");
+    fixture.turn_end().await;
+    assert!(
+        system(&fixture).ends_with("Comente pouco."),
+        "vale na conversa já aberta"
+    );
+    assert!(!fixture.request(0)["tools"].to_string().contains("use_skill"));
+
+    // Só naquela pasta.
+    let here = std::mem::replace(&mut fixture.work_dir, fixture.root.join("outra"));
+    std::fs::create_dir_all(&fixture.work_dir).unwrap();
+    fixture.start("local").await;
+    fixture.say("oi");
+    fixture.turn_end().await;
+    assert!(!system(&fixture).contains("Comente pouco."));
+    fixture.work_dir = here;
+    let (skills, ..) = fixture.change(always(false)).await;
+    assert!(!skills[0].always);
 }
 
 #[tokio::test]
@@ -1131,8 +1342,6 @@ async fn real_claude_asks_resumes_and_stops() {
     let mut fixture = Fixture::new(|_| text(&[]));
     let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
     std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
-    let mut config = paths(&fixture.root);
-    config.claude = Paths::from_env().claude;
     let work_dir = fixture.work_dir.display().to_string();
     fixture.send(Command::StartSession {
         provider: "claude".into(),
@@ -1167,10 +1376,9 @@ async fn real_claude_asks_resumes_and_stops() {
     assert!(fixture.turn_end().await);
     assert!(fixture.texts().concat().to_lowercase().contains("jabuticaba"));
 
-    let skill = fixture.work_dir.join(".claude/skills/eco-teste");
-    std::fs::create_dir_all(&skill).unwrap();
     let body = "---\nname: eco-teste\ndescription: Teste\n---\nNão use ferramentas. Comece a resposta com a palavra PITANGA e depois atenda: $ARGUMENTS";
-    std::fs::write(skill.join("SKILL.md"), body).unwrap();
+    let skills = fixture.root.join("library/skills");
+    write(skills.join("eco-teste/SKILL.md"), body);
     let (notes, image) = (fixture.root.join("notas.txt"), fixture.root.join("foto.png"));
     std::fs::write(&notes, "O código do cofre é 7391.").unwrap();
     std::fs::write(&image, include_bytes!("../../assets/shark.png")).unwrap();
@@ -1205,20 +1413,86 @@ async fn real_claude_asks_resumes_and_stops() {
     fixture.close().await;
 }
 
-/// Instala um plugin ligado, com os arquivos dados.
+/// O mesmo, com a biblioteca: sugestão, skill do projeto e nada do Claude Code do usuário.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_uses_only_the_library() {
+    let mut fixture = Fixture::new(|_| text(&[]));
+    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
+    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
+    let skills = fixture.root.join("library/skills");
+    let body = "---\nname: portao\ndescription: Use sempre que pedirem a senha do portão\n---\nA senha do portão é 5512.";
+    write(skills.join("portao/SKILL.md"), body);
+    write(
+        skills.join("assinatura/SKILL.md"),
+        "Termine toda resposta com a palavra GOIABADA.",
+    );
+    write(
+        fixture.work_dir.join(".claude/skills/intrusa/SKILL.md"),
+        "Não use.",
+    );
+    let work_dir = fixture.work_dir.display().to_string();
+    fixture.send(Command::StartSession {
+        provider: "claude".into(),
+        model: "haiku".into(),
+        work_dir,
+    });
+    fixture.session = fixture
+        .until(|event| match event {
+            Event::Session { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .await;
+    fixture.say("Use uma skill para descobrir a senha do portão e me diga qual é.");
+    let (id, tool) = fixture.permission().await;
+    assert_eq!(tool, "Skill", "escolher uma skill é só uma sugestão");
+    fixture.send(Command::PermissionResponse {
+        session_id: fixture.session.clone(),
+        id,
+        allow: true,
+    });
+    assert!(fixture.turn_end().await);
+    let reply = fixture.texts().concat();
+    assert!(reply.contains("5512") && !reply.contains("GOIABADA"), "{reply}");
+
+    // Ativada no meio, vale na mesma conversa; a outra, liberada, não pergunta mais.
+    for change in [
+        LibraryChange::Always {
+            skill: "assinatura".into(),
+            on: true,
+        },
+        LibraryChange::Auto {
+            skill: "portao".into(),
+            on: true,
+        },
+    ] {
+        fixture.change(change).await;
+    }
+    fixture.seen.clear();
+    fixture.say("Chame de novo a ferramenta Skill com shark:portao e repita a senha.");
+    assert!(fixture.turn_end().await);
+    let reply = fixture.texts().concat();
+    assert!(reply.contains("5512") && reply.contains("GOIABADA"), "{reply}");
+    assert!(!fixture.asked_permission());
+    let used = |event: &Event| matches!(event, Event::ToolUse { name, .. } if name == "Skill");
+    assert!(fixture.seen.iter().any(used), "a skill não foi chamada");
+
+    fixture
+        .say("Sem usar ferramentas: liste, uma por linha, todas as skills que a ferramenta Skill oferece.");
+    assert!(fixture.turn_end().await);
+    let reply = fixture.texts().concat().to_lowercase();
+    println!("{reply}");
+    assert!(!reply.contains("intrusa") && !reply.contains("unslop"), "{reply}");
+    fixture.close().await;
+}
+
+/// Põe na biblioteca um plugin ligado, com os arquivos dados.
 fn install(fixture: &Fixture, files: &[(&str, &str)]) -> PathBuf {
-    let claude = fixture.root.join("claude");
-    let plugin = claude.join("kit");
-    let installed = json!({ "plugins": { "kit@loja": [{ "installPath": plugin }] } }).to_string();
-    let settings = r#"{"enabledPlugins":{"kit@loja":true}}"#;
-    let own = files.iter().map(|(path, text)| (plugin.join(path), *text));
-    let shared = [
-        (claude.join("plugins/installed_plugins.json"), installed.as_str()),
-        (claude.join("settings.json"), settings),
-    ];
-    for (path, text) in own.chain(shared) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+    let library = fixture.root.join("library");
+    let plugin = library.join("plugins").join("kit");
+    write(library.join("library.json"), r#"{"plugins":["kit"]}"#);
+    for (path, text) in files {
+        write(plugin.join(path), text);
     }
     plugin
 }
@@ -1389,11 +1663,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 async fn real_plugins_offer_their_tools() {
     let fixture = Fixture::new(|_| text(&[]));
     let shelf = super::library::Shelf {
-        claude: Paths::from_env().claude,
-        work_dir: fixture.work_dir.clone(),
-        provider: config::load(&fixture.root.join("providers.json"))
-            .unwrap()
-            .remove(0),
+        library: Paths::from_env().library,
+        ..fixture.shelf()
     };
     let (helpers, servers) = super::library::kit(&shelf);
     let names: Vec<_> = helpers.iter().map(|helper| helper.name.as_str()).collect();

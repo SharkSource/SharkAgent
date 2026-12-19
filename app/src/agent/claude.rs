@@ -1,5 +1,6 @@
 //! Claude pelo Claude Code instalado na máquina: ferramentas, sessões e permissões
-//! são as dele, incluindo as configurações e o CLAUDE.md do usuário.
+//! são as dele. As skills e os plugins são os da biblioteca do SharkAgent: as
+//! configurações pessoais do Claude Code, com o CLAUDE.md global, não são lidas.
 //!
 //! O `claude` roda como processo filho e troca uma mensagem JSON por linha. As
 //! mensagens `control_request` e `control_response` são as que o SDK oficial usa;
@@ -31,6 +32,8 @@ pub struct Claude {
     pid: u32,
     exited: watch::Receiver<bool>,
     shelf: Shelf,
+    /// Skills que o Claude pode usar sem perguntar.
+    free: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -42,6 +45,8 @@ struct State {
     model: String,
     busy: bool,
     interrupted: bool,
+    /// Skills que o usuário chamou na última mensagem.
+    called: Vec<String>,
     /// Últimas linhas do stderr, para explicar uma saída inesperada.
     complaint: String,
 }
@@ -85,10 +90,23 @@ impl Claude {
         if config.model != "default" {
             command.arg(format!("--model={}", config.model));
         }
-        if !config.provider.plugins.is_empty() {
-            // Vale só para este processo; as configurações do Claude Code não mudam.
-            let settings = json!({ "enabledPlugins": config.provider.plugins });
-            command.arg(format!("--settings={settings}"));
+        let shelf = Shelf {
+            library: config.paths.library,
+            claude: config.paths.claude,
+            work_dir: config.work_dir,
+        };
+        // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
+        let delivery = library::delivery(&shelf);
+        command
+            .arg("--setting-sources=project,local")
+            .arg(format!("--settings={}", delivery.settings))
+            // Senão, a conversa retomada repetiria as instruções da primeira mensagem, e
+            // ativar uma skill no projeto só valeria nas conversas novas.
+            .arg("--system-prompt-snapshot=off");
+        for folder in &delivery.folders {
+            let mut option = std::ffi::OsString::from("--plugin-dir=");
+            option.push(folder);
+            command.arg(option);
         }
         let session_id = saved.clone().unwrap_or_else(uuid);
         let option = if saved.is_some() {
@@ -103,7 +121,7 @@ impl Claude {
         let mut child = command
             // Presente quando o próprio SharkAgent foi aberto de dentro do Claude Code.
             .env_remove("CLAUDECODE")
-            .current_dir(&config.work_dir)
+            .current_dir(&shelf.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -130,11 +148,8 @@ impl Claude {
             emit,
             pid,
             exited,
-            shelf: Shelf {
-                claude: config.paths.claude,
-                work_dir: config.work_dir,
-                provider: config.provider,
-            },
+            shelf,
+            free: delivery.free,
             state: Mutex::new(State {
                 input: Some(input),
                 ready: Some(ready),
@@ -142,13 +157,17 @@ impl Claude {
                 model: config.model,
                 busy: false,
                 interrupted: false,
+                called: Vec::new(),
                 complaint: String::new(),
             }),
         });
         let stdout = child.stdout.take().expect("pipe");
         tokio::spawn(Arc::clone(&this).read(child, stdout, exit));
 
-        this.request(INITIALIZE, INITIALIZE);
+        // Pelo stdin, porque as instruções não caberiam na linha de comando do Windows.
+        let guide = library::guide(&this.shelf);
+        let start = json!({ "subtype": INITIALIZE, "appendSystemPrompt": guide });
+        this.write(json!({ "type": "control_request", "request_id": INITIALIZE, "request": start }));
         let started = match tokio::time::timeout(START_TIMEOUT, started).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("o Claude Code encerrou ao iniciar".to_owned()),
@@ -314,8 +333,13 @@ impl Claude {
         let tool = request["tool_name"].as_str().unwrap_or_default().to_owned();
         let input = request["input"].take();
         let this = Arc::clone(self);
+        // Uma skill que o usuário liberou ou acabou de chamar não precisa de outra resposta.
+        let skill = input["skill"].as_str().filter(|_| tool == "Skill");
+        let known = |names: &[String]| skill.is_some_and(|skill| names.iter().any(|name| name == skill));
+        let free = known(&self.free) || known(&self.state().called);
         tokio::spawn(async move {
-            let decision = if this.permissions.request(id.clone(), tool, input.clone()).await {
+            let allowed = free || this.permissions.request(id.clone(), tool, input.clone()).await;
+            let decision = if allowed {
                 json!({ "behavior": "allow", "updatedInput": input })
             } else {
                 json!({ "behavior": "deny", "message": "O usuário negou esta ação." })
@@ -350,7 +374,8 @@ fn result_error(message: &Value) -> String {
 
 impl AgentAdapter for Claude {
     fn send(self: Arc<Self>, text: String, attachments: Attachments) {
-        let text = [library::command(&text, &self.shelf), attachments.text].join("\n\n");
+        let (text, called) = library::command(&text, &self.shelf);
+        let text = [text, attachments.text].join("\n\n");
         let text = text.trim();
         let content = if attachments.images.is_empty() {
             json!(text)
@@ -364,7 +389,7 @@ impl AgentAdapter for Claude {
         };
         {
             let mut state = self.state();
-            (state.busy, state.interrupted) = (true, false);
+            (state.busy, state.interrupted, state.called) = (true, false, called);
         }
         let message = json!({ "role": "user", "content": content });
         if !self.write(json!({ "type": "user", "message": message, "parent_tool_use_id": null })) {
