@@ -448,12 +448,17 @@ async fn lists_providers_and_discovers_models() {
         .iter()
         .map(|p| (p.name.as_str(), p.models.join(" ")))
         .collect();
+    // Os do Claude só aparecem onde o Claude Code está instalado.
+    let claude = match super::claude::find_claude() {
+        Ok(_) => "default opus sonnet haiku",
+        Err(_) => "",
+    };
     let expected = [
         ("Local", "gpt-a qwen-b"),
         ("openai", "gpt-a"),
         ("gemini", "gemini-x"),
         ("sem-chave", ""),
-        ("claude", "default opus sonnet haiku"),
+        ("claude", claude),
     ];
     assert_eq!(summary, expected.map(|(name, models)| (name, models.to_owned())));
 }
