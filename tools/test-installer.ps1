@@ -61,8 +61,10 @@ $installer = (Get-Item "$Packages\sharkagent-*-instalador.exe").FullName
 $zip = (Get-Item "$Packages\sharkagent-*-x64.zip").FullName
 $temporary = Join-Path ([IO.Path]::GetTempPath()) "sharkagent-teste-$PID"
 Expand-Archive $zip $temporary
-$runtime = Get-AppxPackage 'Microsoft.WindowsAppRuntime.2*'
-Write-Host "Windows App Runtime nesta máquina: $($runtime.Version ?? 'ausente')"
+# Pelo registro: o Get-AppxPackage não funciona no PowerShell 7 de todo Windows.
+$known = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+$runtime = Get-ChildItem $known -ErrorAction SilentlyContinue | Where-Object PSChildName -like 'Microsoft.WindowsAppRuntime.2_*'
+Write-Host "Windows App Runtime nesta máquina: $($runtime.PSChildName ?? 'ausente')"
 
 if ($Voice) {
     New-Item -ItemType Directory $data | Out-Null

@@ -45,12 +45,13 @@ Name: "area"; Description: "Criar um atalho na área de trabalho"; Flags: unchec
 [Files]
 Source: "{#Packages}\x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; Sem uma conversa anterior, o app começa na pasta de onde foi aberto.
 [Icons]
-Name: "{userprograms}\SharkAgent"; Filename: "{app}\SharkAgent.exe"
-Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; Tasks: area
+Name: "{userprograms}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"
+Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Tasks: area
 
 [Run]
-Filename: "{app}\SharkAgent.exe"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const

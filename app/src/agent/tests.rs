@@ -710,12 +710,13 @@ async fn command_output_is_utf8_with_exit_code() {
 
 #[tokio::test]
 async fn command_stops_at_the_timeout() {
-    let command = json!({ "command": "Write-Output antes; Start-Sleep 60", "timeout_seconds": 3 });
+    // O limite inclui abrir o PowerShell, que demora em uma máquina ocupada.
+    let command = json!({ "command": "Write-Output antes; Start-Sleep 60", "timeout_seconds": 10 });
     let mut fixture = Fixture::started(once("run_command", command)).await;
     fixture.say("rode");
     fixture.answer(true).await;
     assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "antes\n[encerrado após 3s]");
+    assert_eq!(fixture.tool_result(), "antes\n[encerrado após 10s]");
 }
 
 #[tokio::test]
