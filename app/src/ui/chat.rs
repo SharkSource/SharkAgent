@@ -415,7 +415,7 @@ fn change_sheet(
         )
 }
 
-fn change_block(block: &Block, palette: &Palette) -> Border {
+pub fn change_block(block: &Block, palette: &Palette) -> Border {
     let (mark, color, fill) = match block.kind {
         Kind::Same => (' ', palette.secondary, Color::transparent()),
         Kind::Removed => ('\u{2212}', palette.removed, palette.removed_fill),
@@ -437,7 +437,7 @@ fn change_block(block: &Block, palette: &Palette) -> Border {
         )
 }
 
-fn code(content: &str, palette: &Palette) -> Border {
+pub fn code(content: &str, palette: &Palette) -> Border {
     Border::new()
         .border_brush(palette.hairline)
         .border_thickness(1.0)
@@ -804,7 +804,7 @@ fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
         let choice = key.as_str().and_then(|key| key.split_once('/'));
         match choice.map(|(provider, model)| (provider.parse(), model.parse())) {
             Some((Ok(provider), Ok(model))) => Message::Select(provider, model),
-            _ => Message::Open(Page::Settings),
+            _ => Message::Open(Page::Providers),
         }
     });
     quiet_button()

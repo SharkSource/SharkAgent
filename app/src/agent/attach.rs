@@ -41,7 +41,8 @@ struct Found {
     image: Option<&'static str>,
 }
 
-/// Confere se o arquivo pode ser anexado. O providers.json (`protected`) nunca pode.
+/// Confere se o arquivo pode ser anexado. O providers.json (`protected`) e o
+/// mcp.json nunca podem.
 pub fn check(file: &str, protected: &Path) -> Result<()> {
     find(file, protected).map(|_| ())
 }

@@ -99,8 +99,8 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Pasta escolhida; `None` se o usuário cancelar. `owner` é a janela que fica bloqueada.
-pub fn folder(owner: isize, start: &str) -> Option<String> {
-    pick(owner, start, "Escolher pasta do projeto", PICK_FOLDERS).pop()
+pub fn folder(owner: isize, start: &str, title: &'static str) -> Option<String> {
+    pick(owner, start, title, PICK_FOLDERS).pop()
 }
 
 /// Arquivos escolhidos; nenhum se o usuário cancelar.

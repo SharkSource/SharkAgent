@@ -11,6 +11,8 @@ const BAR: f64 = 48.0;
 const HEIGHT: f64 = 40.0;
 /// Curva que liga o pé da aba à página; ocupa também o espaço entre duas abas.
 const CURVE: f64 = 8.0;
+/// Lado da borda de onde saem as curvas.
+const OUTER: f64 = 2.0 * CURVE;
 /// As abas encolhem até `NARROWEST` para caber; depois disso, rolam.
 const WIDEST: f64 = 248.0;
 const NARROWEST: f64 = 136.0;
@@ -20,7 +22,7 @@ const AFTER: f64 = 40.0 + 48.0 + 144.0;
 
 /// `pane` é a largura da lateral, onde as abas começam.
 fn available(window: f64, pane: f64) -> f64 {
-    (window - pane - OVERLAY_CORNER - AFTER).max(NARROWEST)
+    (window - pane - AFTER).max(NARROWEST)
 }
 
 fn width(state: &State, window: f64, pane: f64) -> f64 {
@@ -28,9 +30,9 @@ fn width(state: &State, window: f64, pane: f64) -> f64 {
     share.clamp(NARROWEST, WIDEST).floor()
 }
 
-/// Largura de todas as abas juntas.
+/// Largura de todas as abas juntas. A primeira não tem a curva da esquerda.
 pub fn extent(state: &State, window: f64, pane: f64) -> f64 {
-    state.tabs.len() as f64 * width(state, window, pane)
+    state.tabs.len() as f64 * width(state, window, pane) - CURVE
 }
 
 /// Onde rolar para a aba da tela aparecer, com um pedaço da anterior.
@@ -74,10 +76,14 @@ pub fn view(
         .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
         .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
         .max_width(available(window, pane))
-        .height(HEIGHT)
+        // O controle arredonda o próprio recorte; a sobra embaixo tira esses cantos do pé das abas.
+        .height(HEIGHT + CORNER)
+        .margin(Thickness::new(0.0, 0.0, 0.0, -CORNER))
         .vertical_alignment(VerticalAlignment::Bottom)
         .content(
             StackPanel::new()
+                .height(HEIGHT)
+                .vertical_alignment(VerticalAlignment::Top)
                 .orientation(Orientation::Horizontal)
                 .keyed_children(tabs),
         );
@@ -88,11 +94,8 @@ pub fn view(
         .margin(Thickness::new(4.0, 0.0, 4.0, 4.0))
         .vertical_alignment(VerticalAlignment::Bottom)
         .content(add);
-    // As abas começam onde termina o canto redondo da página: sobre ele, a curva do pé da
-    // primeira deixaria uma fenda.
     let strip = StackPanel::new()
         .grid_column(1)
-        .margin(Thickness::new(OVERLAY_CORNER, 0.0, 0.0, 0.0))
         .orientation(Orientation::Horizontal)
         .children((tabs, add));
     Grid::new()
@@ -133,6 +136,8 @@ fn tab(
         _ => ("Nova conversa", Signal::None),
     };
     let selected = state.page == *page;
+    let first = state.tabs.first() == Some(page);
+    let start = if first { 0.0 } else { CURVE };
     // Fechar a única aba nova só abriria outra igual.
     let closable = (selected || hovered) && state.tabs[..] != [Page::New];
     let (fill, weight, mark) = if selected {
@@ -209,7 +214,9 @@ fn tab(
         .content(Grid::new().keyed_children(parts));
     let mut pieces = vec![keyed("body", body)];
     if selected {
-        pieces.push(keyed("left", foot(palette, true).grid_column(0)));
+        if !first {
+            pieces.push(keyed("left", foot(palette, true).grid_column(0)));
+        }
         pieces.push(keyed("right", foot(palette, false).grid_column(2)));
     } else if divided {
         let divider = Border::new()
@@ -222,7 +229,7 @@ fn tab(
     }
     let (middle, entered, exited) = (page.clone(), page.clone(), page.clone());
     Border::new()
-        .width(width)
+        .width(width - CURVE + start)
         .height(HEIGHT)
         .background(Color::transparent())
         .on_pointer_entered(
@@ -241,7 +248,7 @@ fn tab(
         .content(
             Grid::new()
                 .columns([
-                    GridLength::Pixel(CURVE),
+                    GridLength::Pixel(start),
                     GridLength::STAR,
                     GridLength::Pixel(CURVE),
                 ])
@@ -252,7 +259,6 @@ fn tab(
 /// Canto côncavo no pé da aba: o lado de dentro de uma borda arredondada, de que só cabe
 /// um quarto no espaço.
 fn foot(palette: &Palette, left: bool) -> Border {
-    const OUTER: f64 = 2.0 * CURVE;
     let (corners, thickness, side) = if left {
         (
             CornerRadius::new(0.0, 0.0, OUTER, 0.0),

@@ -4,17 +4,19 @@
 //! (`expand`), e os agentes e servidores dos plugins viram ferramentas (`kit`).
 
 use super::collection::Choices;
+use super::config::Paths;
 use super::kit::Helper;
 use super::log::log;
 use super::mcp::Spec;
-use crate::protocol::{Plugin, ProjectSkills, Skill, SkillSource};
+use super::servers;
+use crate::protocol::{Plugin, ProjectSkills, Server, Skill, SkillSource};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Nome com que o Claude Code vê as skills soltas da biblioteca, que para ele são um plugin.
-const OWN: &str = "shark";
+pub const OWN: &str = "shark";
 
 /// De onde vêm as skills de uma conversa.
 pub struct Shelf {
@@ -22,6 +24,8 @@ pub struct Shelf {
     pub library: PathBuf,
     /// Pasta do Claude Code.
     pub claude: PathBuf,
+    /// Servidores MCP do usuário.
+    pub servers: PathBuf,
     pub work_dir: PathBuf,
 }
 
@@ -39,6 +43,12 @@ impl Found {
             folder,
             body,
         }
+    }
+
+    /// Nome da pasta, que identifica a skill em disco.
+    pub fn folder_name(&self) -> String {
+        let name = self.folder.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     /// Nome no Claude Code.
@@ -95,6 +105,11 @@ fn parse(text: &str) -> (HashMap<String, String>, String) {
     (fields, body.to_owned())
 }
 
+/// O cabeçalho de um arquivo de skill, comando ou agente.
+pub fn header(text: &str) -> HashMap<String, String> {
+    parse(text).0
+}
+
 fn unquote(value: &str) -> &str {
     ['"', '\'']
         .iter()
@@ -144,6 +159,27 @@ fn locate(body: &str, plugin: &Path) -> String {
     body.replace("${CLAUDE_PLUGIN_ROOT}", &plugin.display().to_string())
 }
 
+/// O que o arquivo de uma skill diz dela.
+pub struct SkillFile {
+    pub name: Option<String>,
+    pub description: String,
+}
+
+impl SkillFile {
+    pub fn parse(text: &str) -> Self {
+        let mut fields = header(text);
+        Self {
+            name: fields.remove("name").filter(|name| !name.is_empty()),
+            description: fields.remove("description").unwrap_or_default(),
+        }
+    }
+
+    pub fn read(folder: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(folder.join("SKILL.md")).ok()?;
+        Some(Self::parse(&text))
+    }
+}
+
 /// Um plugin, da biblioteca ou do Claude Code.
 pub struct Package {
     /// Nome da pasta na biblioteca; no Claude Code, "nome@loja".
@@ -152,9 +188,22 @@ pub struct Package {
     manifest: Value,
     version: String,
     pub on: bool,
+    origin: String,
 }
 
 impl Package {
+    pub fn read(folder: &Path, id: String) -> Self {
+        let manifest = read_json(&folder.join(".claude-plugin").join("plugin.json"));
+        Self {
+            version: manifest["version"].as_str().unwrap_or_default().to_owned(),
+            manifest,
+            folder: folder.to_owned(),
+            on: false,
+            origin: String::new(),
+            id,
+        }
+    }
+
     pub fn name(&self) -> &str {
         let name = self.manifest["name"].as_str().filter(|name| !name.is_empty());
         name.or_else(|| self.id.split('@').next()).unwrap_or(&self.id)
@@ -171,6 +220,7 @@ impl Package {
             skills: self.skills().len(),
             agents: self.helpers().len(),
             servers: self.servers().len(),
+            origin: self.origin.clone(),
         }
     }
 
@@ -233,10 +283,6 @@ fn by_name(mut plugins: Vec<Package>) -> Vec<Package> {
     plugins
 }
 
-fn manifest(folder: &Path) -> Value {
-    read_json(&folder.join(".claude-plugin").join("plugin.json"))
-}
-
 /// Plugins instalados no Claude Code; `on` é como estão nele.
 pub fn claude_plugins(claude: &Path) -> Vec<Package> {
     let installed = read_json(&claude.join("plugins").join("installed_plugins.json"));
@@ -245,11 +291,9 @@ pub fn claude_plugins(claude: &Path) -> Vec<Package> {
     let plugins = plugins.filter_map(|(id, installs)| {
         let folder = PathBuf::from(installs[0]["installPath"].as_str()?);
         Some(Package {
-            id: id.clone(),
             version: installs[0]["version"].as_str().unwrap_or_default().to_owned(),
-            manifest: manifest(&folder),
             on: settings["enabledPlugins"][id] == true,
-            folder,
+            ..Package::read(&folder, id.clone())
         })
     });
     by_name(plugins.collect())
@@ -259,28 +303,34 @@ pub fn own_plugins(library: &Path, choices: &Choices) -> Vec<Package> {
     let folders = std::fs::read_dir(library.join("plugins")).into_iter().flatten();
     let folders = folders.flatten().filter(|entry| entry.path().is_dir());
     let plugins = folders.map(|entry| {
-        let (id, folder) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
-        let manifest = manifest(&folder);
+        let id = entry.file_name().to_string_lossy().into_owned();
         Package {
-            version: manifest["version"].as_str().unwrap_or_default().to_owned(),
             on: choices.plugins.contains(&id),
-            manifest,
-            folder,
-            id,
+            origin: choices.origin_label(true, &id),
+            ..Package::read(&entry.path(), id)
         }
     });
     by_name(plugins.collect())
 }
 
-pub fn own_skills(library: &Path) -> Vec<Found> {
-    read_skills(&library.join("skills"), SkillSource::User, None)
+/// As skills soltas, inclusive as desligadas.
+pub fn own_skills(library: &Path, choices: &Choices) -> Vec<Found> {
+    let mut skills = read_skills(&library.join("skills"), SkillSource::User, None);
+    for found in &mut skills {
+        let folder = found.folder_name();
+        found.skill.off = choices.off.contains(&folder);
+        found.skill.origin = choices.origin_label(false, &folder);
+    }
+    skills
 }
 
 /// O que vale em uma pasta de trabalho.
 struct Contents {
-    /// Só as que podem ser usadas: ficam de fora as de plugins desligados e as de uma
-    /// pasta que o usuário não liberou.
+    /// Só as que podem ser usadas: ficam de fora as desligadas, as de plugins desligados
+    /// e as de uma pasta que o usuário não liberou.
     skills: Vec<Found>,
+    /// Skills soltas desligadas.
+    off: Vec<Found>,
     plugins: Vec<Package>,
     /// Skills da pasta, se ela não foi liberada.
     held: Vec<Found>,
@@ -306,11 +356,14 @@ fn read_all(library: &Path, work_dir: &Path) -> Contents {
     } else {
         (Vec::new(), project)
     };
+    let (off, own): (Vec<_>, Vec<_>) = own_skills(library, &choices)
+        .into_iter()
+        .partition(|found| found.skill.off);
     let from_plugins = plugins.iter().filter(|plugin| plugin.on);
     // A skill do projeto tem prioridade sobre a da biblioteca com o mesmo nome.
     let skills: BTreeMap<_, _> = from_plugins
         .flat_map(Package::skills)
-        .chain(own_skills(library))
+        .chain(own)
         .chain(free)
         .map(|mut found| {
             let skill = &mut found.skill;
@@ -321,6 +374,7 @@ fn read_all(library: &Path, work_dir: &Path) -> Contents {
         .collect();
     Contents {
         skills: skills.into_values().collect(),
+        off,
         plugins,
         held,
         trusted: here.trusted,
@@ -328,15 +382,76 @@ fn read_all(library: &Path, work_dir: &Path) -> Contents {
 }
 
 impl Shelf {
+    pub fn new(paths: &Paths, work_dir: &Path) -> Self {
+        Self {
+            library: paths.library.clone(),
+            claude: paths.claude.clone(),
+            servers: paths.servers.clone(),
+            work_dir: work_dir.to_owned(),
+        }
+    }
+
     fn read(&self) -> Contents {
         read_all(&self.library, &self.work_dir)
     }
 }
 
-/// A biblioteca, do ponto de vista de uma pasta de trabalho.
-pub fn list(library: &Path, work_dir: &Path) -> (Vec<Skill>, Vec<Plugin>, ProjectSkills) {
-    let contents = read_all(library, work_dir);
-    let skills: Vec<_> = contents.skills.into_iter().map(|found| found.skill).collect();
+/// Os servidores MCP do usuário e, depois, os dos plugins ligados. Cada nome é único.
+fn all_servers(shelf: &Shelf, plugins: &[Package]) -> Vec<(Spec, Server)> {
+    let own = servers::read(&shelf.servers).unwrap_or_else(|error| {
+        log(format!("{error:#}"));
+        Vec::new()
+    });
+    let own = own.into_iter().map(|entry| {
+        let spec = Spec {
+            name: entry.name,
+            config: entry.config,
+            root: PathBuf::new(),
+        };
+        (None, entry.on, spec)
+    });
+    let on = plugins.iter().filter(|plugin| plugin.on);
+    let others = on.flat_map(|plugin| {
+        let servers = plugin.servers().into_iter();
+        servers.map(|spec| (Some(plugin.name().to_owned()), true, spec))
+    });
+    let mut servers: Vec<(Spec, Server)> = Vec::new();
+    for (plugin, on, mut spec) in own.chain(others) {
+        if let Some(plugin) = &plugin
+            && servers.iter().any(|(other, _)| other.name == spec.name)
+        {
+            spec.name = format!("{plugin}-{}", spec.name);
+        }
+        let server = Server {
+            name: spec.name.clone(),
+            address: servers::address(&spec.config),
+            plugin,
+            on,
+        };
+        servers.push((spec, server));
+    }
+    servers
+}
+
+/// Um servidor pelo nome, mesmo desligado.
+pub fn server(shelf: &Shelf, name: &str) -> Option<Spec> {
+    let servers = all_servers(shelf, &shelf.read().plugins).into_iter();
+    let mut specs = servers.map(|(spec, _)| spec);
+    specs.find(|spec| spec.name == name)
+}
+
+/// O que a tela mostra, do ponto de vista de uma pasta de trabalho.
+pub struct Listing {
+    pub skills: Vec<Skill>,
+    pub plugins: Vec<Plugin>,
+    pub servers: Vec<Server>,
+    pub project: ProjectSkills,
+}
+
+pub fn list(shelf: &Shelf) -> Listing {
+    let contents = shelf.read();
+    let skills = contents.skills.into_iter().chain(contents.off);
+    let skills: Vec<_> = skills.map(|found| found.skill).collect();
     let held = contents.held.iter().map(|found| &found.skill);
     let free = skills.iter().filter(|skill| skill.source == SkillSource::Project);
     let mut names: Vec<_> = held.chain(free).map(|skill| skill.name.clone()).collect();
@@ -345,27 +460,24 @@ pub fn list(library: &Path, work_dir: &Path) -> (Vec<Skill>, Vec<Plugin>, Projec
         names,
         allowed: contents.trusted,
     };
-    let plugins = contents.plugins.iter().map(Package::describe).collect();
-    (skills, plugins, project)
+    let servers = all_servers(shelf, &contents.plugins).into_iter();
+    Listing {
+        skills,
+        plugins: contents.plugins.iter().map(Package::describe).collect(),
+        servers: servers.map(|(_, server)| server).collect(),
+        project,
+    }
 }
 
-/// Agentes e servidores dos plugins ligados.
+/// Agentes dos plugins ligados e todos os servidores ligados.
 pub fn kit(shelf: &Shelf) -> (Vec<Helper>, Vec<Spec>) {
-    let (mut helpers, mut servers): (Vec<_>, Vec<Spec>) = (Vec::new(), Vec::new());
-    for plugin in shelf.read().plugins {
-        if !plugin.on {
-            continue;
-        }
-        helpers.extend(plugin.helpers());
-        for mut spec in plugin.servers() {
-            if servers.iter().any(|other| other.name == spec.name) {
-                spec.name = format!("{}-{}", plugin.name(), spec.name);
-            }
-            servers.push(spec);
-        }
-    }
+    let plugins = shelf.read().plugins;
+    let on = plugins.iter().filter(|plugin| plugin.on);
+    let mut helpers: Vec<_> = on.flat_map(Package::helpers).collect();
     helpers.sort_by(|a, b| a.name.cmp(&b.name));
-    (helpers, servers)
+    let servers = all_servers(shelf, &plugins).into_iter();
+    let servers = servers.filter(|(_, server)| server.on);
+    (helpers, servers.map(|(spec, _)| spec).collect())
 }
 
 /// Skills que o agente pode escolher sozinho ou sugerir. As ativadas no projeto já estão
@@ -407,6 +519,8 @@ pub fn guide(shelf: &Shelf) -> String {
 pub struct Delivery {
     /// Pastas de plugins.
     pub folders: Vec<PathBuf>,
+    /// O mcp.json, se há nele algum servidor ligado.
+    pub servers: Option<PathBuf>,
     /// Configurações que valem só naquele processo.
     pub settings: Value,
     /// Skills que ele pode usar sem perguntar, pelo nome que têm nele.
@@ -416,13 +530,18 @@ pub struct Delivery {
 pub fn delivery(shelf: &Shelf) -> Delivery {
     let contents = shelf.read();
     let mut folders = Vec::new();
-    if shelf.library.join("skills").is_dir() {
-        // Sem o manifesto, o Claude Code usaria o nome da pasta.
-        let folder = shelf.library.join(".claude-plugin");
+    let own = contents.skills.iter();
+    let own = own.filter(|found| found.skill.source == SkillSource::User);
+    let own: Vec<_> = own.map(|found| format!("./{}", found.folder_name())).collect();
+    if !own.is_empty() {
+        // O manifesto dá o nome e diz quais valem: as desligadas ficam fora da lista.
+        let root = shelf.library.join("skills");
+        let folder = root.join(".claude-plugin");
+        let manifest = json!({ "name": OWN, "skills": own }).to_string();
         let written = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(folder.join("plugin.json"), json!({ "name": OWN }).to_string()));
+            .and_then(|()| std::fs::write(folder.join("plugin.json"), manifest));
         match written {
-            Ok(()) => folders.push(shelf.library.clone()),
+            Ok(()) => folders.push(root),
             Err(error) => log(format!("skills não entregues ao Claude: {error}")),
         }
     }
@@ -441,8 +560,11 @@ pub fn delivery(shelf: &Shelf) -> Delivery {
     let personal = shelf.claude.join("CLAUDE.md").display().to_string();
     let free = contents.skills.iter();
     let free = free.filter(|found| found.skill.auto || found.skill.always);
+    let own = servers::read(&shelf.servers).unwrap_or_default();
+    let any = own.iter().any(|server| server.on);
     Delivery {
         folders,
+        servers: any.then(|| shelf.servers.clone()),
         settings: json!({
             "enabledPlugins": others,
             "skillOverrides": held,

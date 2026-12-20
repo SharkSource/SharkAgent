@@ -9,15 +9,48 @@ use serde_json::Value;
 pub enum Command {
     ListProviders,
     ListConversations,
-    /// Skills e plugins; as skills do projeto dependem da pasta.
+    /// Skills, plugins e servidores MCP; as skills do projeto dependem da pasta.
     ListLibrary {
         work_dir: String,
     },
     /// O que há no Claude Code que ainda não está na biblioteca.
     ListImports,
+    /// Procura skills e plugins em um lugar. `ticket` identifica a adição nas respostas;
+    /// uma nova encerra a anterior.
+    Browse {
+        ticket: u64,
+        source: Source,
+    },
+    /// Baixa o que foi escolhido e mostra o que chegou, ainda fora da biblioteca.
+    Prepare {
+        ticket: u64,
+        picks: Vec<Pick>,
+    },
+    /// Baixa a versão atual de algo que já está na biblioteca: o nome de uma skill ou o
+    /// id de um plugin.
+    PrepareUpdate {
+        ticket: u64,
+        plugin: bool,
+        id: String,
+    },
+    /// Põe na biblioteca o que `Event::Review` mostrou.
+    Install {
+        ticket: u64,
+        work_dir: String,
+    },
+    CancelAdding,
     ChangeLibrary {
         change: LibraryChange,
         /// A pasta de `LibraryChange::Always` e `Trust`, e da lista enviada em resposta.
+        work_dir: String,
+    },
+    ChangeServers {
+        change: ServerChange,
+        work_dir: String,
+    },
+    /// Liga um servidor MCP só para ver se funciona.
+    CheckServer {
+        name: String,
         work_dir: String,
     },
     StartSession {
@@ -57,6 +90,11 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LibraryChange {
+    /// Liga ou desliga uma skill solta da biblioteca.
+    Skill {
+        skill: String,
+        on: bool,
+    },
     /// Liga ou desliga um plugin, em todos os provedores.
     Plugin {
         id: String,
@@ -81,6 +119,74 @@ pub enum LibraryChange {
     },
     RemoveSkill(String),
     RemovePlugin(String),
+}
+
+/// Mudança nos servidores MCP do usuário.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerChange {
+    Switch {
+        name: String,
+        on: bool,
+    },
+    Remove(String),
+    /// A janela gravou o mcp.json, por `agent::servers`.
+    Saved,
+}
+
+/// De onde instalar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// Endereço, como "dono/repositório".
+    GitHub(String),
+    Folder(String),
+}
+
+/// Algo escolhido para instalar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    pub plugin: bool,
+    /// `Offer::path`.
+    pub path: String,
+}
+
+/// Uma skill ou um plugin encontrado em `Source`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub plugin: bool,
+    pub name: String,
+    pub description: String,
+    /// Pasta dentro do lugar; vazia é a raiz.
+    pub path: String,
+    pub files: usize,
+    /// Em bytes.
+    pub size: u64,
+    /// Já há um com este nome na biblioteca.
+    pub present: bool,
+}
+
+/// O que vai entrar na biblioteca, para o usuário conferir.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub plugin: bool,
+    pub name: String,
+    pub description: String,
+    /// Tudo o que pode ser executado, uma frase para cada.
+    pub runs: Vec<String>,
+    /// Quantos arquivos o item tem.
+    pub total: usize,
+    /// Os arquivos; em uma atualização, só os que mudam.
+    pub files: Vec<ReviewFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewFile {
+    pub path: String,
+    pub size: u64,
+    pub added: bool,
+    pub removed: bool,
+    /// Conteúdo antes e depois; ausente se não é texto ou é grande demais.
+    pub old: Option<String>,
+    pub new: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +248,10 @@ pub struct Skill {
     pub always: bool,
     /// Tamanho das instruções, em bytes.
     pub size: usize,
+    /// Está na biblioteca, mas não é usada.
+    pub off: bool,
+    /// De onde veio; vazia se não dá para buscar uma versão nova.
+    pub origin: String,
 }
 
 /// Skills que vêm na pasta de trabalho.
@@ -176,6 +286,19 @@ pub struct Plugin {
     pub agents: usize,
     /// Servidores MCP.
     pub servers: usize,
+    /// Como em `Skill::origin`.
+    pub origin: String,
+}
+
+/// Servidor MCP: do usuário ou de um plugin ligado.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Server {
+    pub name: String,
+    /// Nome do plugin que o traz.
+    pub plugin: Option<String>,
+    pub on: bool,
+    /// Endereço ou programa, sem o que possa ter uma chave.
+    pub address: String,
 }
 
 /// Do agente para a interface.
@@ -192,12 +315,39 @@ pub enum Event {
     Library {
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
+        servers: Vec<Server>,
         project: ProjectSkills,
+    },
+    /// Resposta a `Command::CheckServer`: quantas ferramentas há ou o que deu errado.
+    ServerChecked {
+        name: String,
+        result: Result<usize, String>,
     },
     /// Resposta a `Command::ListImports`.
     Imports {
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
+    },
+    /// Resposta a `Command::Browse`.
+    Offers {
+        ticket: u64,
+        /// O lugar, para mostrar.
+        place: String,
+        items: Vec<Offer>,
+    },
+    /// Resposta a `Command::Prepare` e `PrepareUpdate`. Vazia: não há nada novo.
+    Review {
+        ticket: u64,
+        items: Vec<ReviewItem>,
+    },
+    AddFailed {
+        ticket: u64,
+        message: String,
+    },
+    /// Resposta a `Command::Install`, com o motivo se nem tudo entrou.
+    Installed {
+        ticket: u64,
+        problem: Option<String>,
     },
     /// Conteúdo de uma conversa, em resposta a `Command::OpenConversation`.
     History {

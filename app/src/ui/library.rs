@@ -1,4 +1,4 @@
-//! Páginas de lista: conversas, projetos, skills e plugins.
+//! Páginas de lista: conversas, projetos, skills, plugins e servidores MCP.
 
 use super::sidebar::ago;
 use super::theme::{
@@ -6,8 +6,9 @@ use super::theme::{
     switch as toggle, text, with_fallback,
 };
 use super::{Chat, Message};
-use crate::protocol::{LibraryChange, Plugin, Skill, SkillSource};
-use crate::state::{ImportForm, Page, State, folder_name, size_label};
+use crate::adding::Step;
+use crate::protocol::{LibraryChange, Plugin, Server, Skill, SkillSource};
+use crate::state::{Check, ImportForm, Page, State, folder_name, short_path, size_label};
 use windows_reactor::*;
 
 pub fn search(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
@@ -49,11 +50,7 @@ pub fn projects(state: &State, palette: &Palette, context: &ViewContext<Chat>) -
 pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let mut rows = Vec::new();
     for (index, (origin, skills)) in state.skill_groups().into_iter().enumerate() {
-        let title = group(origin, if index == 0 { 8.0 } else { 24.0 });
-        let title = Border::new()
-            .padding(Thickness::new(8.0, 0.0, 8.0, 4.0))
-            .content(title);
-        rows.push(keyed(format!("group:{origin}"), title));
+        rows.push(heading(origin, index == 0));
         rows.extend(skills.into_iter().map(|skill| {
             let row = skill_row(skill, &state.work_dir, palette, context);
             keyed(skill.name.clone(), row)
@@ -73,16 +70,25 @@ pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
     page(palette, intro, EMPTY, rows)
 }
 
-const EMPTY: &str = "Sua biblioteca está vazia. Importe o que você já tem no Claude Code";
+/// Título de um grupo de linhas.
+fn heading(name: &str, first: bool) -> KeyedView {
+    let title = Border::new()
+        .padding(Thickness::new(8.0, 0.0, 8.0, 4.0))
+        .content(group(name, if first { 8.0 } else { 24.0 }));
+    keyed(format!("group:{name}"), title)
+}
+
+const EMPTY: &str = "Sua biblioteca está vazia. Importe o que você já tem no Claude Code ou adicione do GitHub ou de uma pasta";
 
 /// Clicar começa uma mensagem com a skill; o botão ao lado muda como ela é usada.
 fn skill_row(skill: &Skill, work_dir: &str, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let name = format!("@{}", skill.name);
     let title = line(&name, BODY, palette.primary).font_family(with_fallback(code_family()));
-    let state = match (skill.always, skill.auto) {
-        (true, _) => "Sempre nesta pasta",
-        (false, true) => "Automática",
-        (false, false) => "",
+    let state = match (skill.off, skill.always, skill.auto) {
+        (true, ..) => "Desligada",
+        (_, true, _) => "Sempre nesta pasta",
+        (_, _, true) => "Automática",
+        _ => "",
     };
     let content = Grid::new()
         .height(ROW)
@@ -94,14 +100,27 @@ fn skill_row(skill: &Skill, work_dir: &str, palette: &Palette, context: &ViewCon
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(1),
         ));
-    let open = context.message(Message::UseSkill(skill.name.clone()));
+    // Desligada, ela não pode ser chamada: o clique liga.
+    let open = context.message(if skill.off {
+        Message::Library(LibraryChange::Skill {
+            skill: skill.name.clone(),
+            on: true,
+        })
+    } else {
+        Message::UseSkill(skill.name.clone())
+    });
+    let hint = if skill.off {
+        format!("Clique para ligar. {}", skill.description)
+    } else {
+        skill.description.clone()
+    };
     let more = icon_button(glyph::MORE, &format!("Opções de {name}"), palette.secondary)
         .menu(skill_menu(skill, work_dir, context));
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .column_spacing(4.0)
         .children((
-            row(&name, open, content).tooltip(&skill.description),
+            row(&name, open, content).tooltip(&hint),
             Border::new()
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
@@ -115,15 +134,29 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
     } else {
         "Deixar o agente usar sozinho"
     };
-    let mut items = vec![MenuItem::item("auto", auto)];
+    let mut items = Vec::new();
+    if skill.off {
+        items.push(MenuItem::item("switch", "Ligar"));
+    } else {
+        items.push(MenuItem::item("auto", auto));
+    }
     let folder = folder_name(work_dir);
-    if !folder.is_empty() {
+    if !folder.is_empty() && !skill.off {
         let always = if skill.always {
             format!("Não usar sempre em {folder}")
         } else {
             format!("Usar sempre em {folder} ({})", size_label(skill.size))
         };
         items.push(MenuItem::item("always", always));
+    }
+    if !skill.off && skill.source == SkillSource::User {
+        items.push(MenuItem::item("switch", "Desligar"));
+    }
+    if !skill.origin.is_empty() {
+        items.extend([
+            MenuItem::separator("origin"),
+            MenuItem::item("update", update_label(&skill.origin)),
+        ]);
     }
     let last = match skill.source {
         SkillSource::User => Some(("remove", "Remover")),
@@ -133,7 +166,7 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
     if let Some((key, label)) = last {
         items.extend([MenuItem::separator("separator"), MenuItem::item(key, label)]);
     }
-    let (name, auto, always) = (skill.name.clone(), skill.auto, skill.always);
+    let (name, auto, always, off) = (skill.name.clone(), skill.auto, skill.always, skill.off);
     Menu::new(
         items,
         context.callback(move |key: Key| {
@@ -141,11 +174,21 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
             match key.as_str() {
                 Some("auto") => Message::Library(LibraryChange::Auto { skill, on: !auto }),
                 Some("always") => Message::Library(LibraryChange::Always { skill, on: !always }),
+                Some("switch") => Message::Library(LibraryChange::Skill { skill, on: off }),
+                Some("update") => Message::Add(Step::Update {
+                    plugin: false,
+                    name: skill.clone(),
+                    id: skill,
+                }),
                 Some("distrust") => Message::Library(LibraryChange::Trust(false)),
                 _ => Message::AskRemoveSkill(skill),
             }
         }),
     )
+}
+
+fn update_label(origin: &str) -> String {
+    format!("Buscar atualização em {}", short_path(origin, 48))
 }
 
 /// Pergunta, uma vez por pasta, se as skills que vêm nela podem ser usadas.
@@ -199,9 +242,25 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         let switch = toggle(&plugin.name, plugin.on)
             .on_toggled(context.callback(move |on: bool| Message::SetPlugin(id.clone(), on)));
         let (id, name) = (plugin.id.clone(), plugin.name.clone());
-        let remove = Menu::new(
-            [MenuItem::item("remove", "Remover")],
-            context.callback(move |_: Key| Message::AskRemovePlugin(id.clone(), name.clone())),
+        let mut items = Vec::new();
+        if !plugin.origin.is_empty() {
+            let update = MenuItem::item("update", update_label(&plugin.origin));
+            items.extend([update, MenuItem::separator("separator")]);
+        }
+        items.push(MenuItem::item("remove", "Remover"));
+        let menu = Menu::new(
+            items,
+            context.callback(move |key: Key| {
+                let (id, name) = (id.clone(), name.clone());
+                match key.as_str() {
+                    Some("update") => Message::Add(Step::Update {
+                        plugin: true,
+                        id,
+                        name,
+                    }),
+                    _ => Message::AskRemovePlugin(id, name),
+                }
+            }),
         );
         let more = icon_button(
             glyph::MORE,
@@ -214,7 +273,7 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
             .children((
                 text(parts(plugin), CAPTION, palette.secondary).vertical_alignment(VerticalAlignment::Center),
                 switch,
-                more.menu(remove),
+                more.menu(menu),
             ));
         let title = line(&plugin.name, BODY, palette.primary);
         let content = entry_with(palette, glyph::PLUGIN, title, &plugin.description, control);
@@ -231,11 +290,115 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
     page(palette, intro, EMPTY, rows.collect())
 }
 
+pub fn servers(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let mut rows = Vec::new();
+    for (from_plugin, title) in [(false, "Seus"), (true, "De plugins ligados")] {
+        let group = state.servers.iter();
+        let mut group = group
+            .filter(|server| server.plugin.is_some() == from_plugin)
+            .peekable();
+        if group.peek().is_some() {
+            rows.push(heading(title, rows.is_empty()));
+        }
+        rows.extend(group.map(|server| {
+            let check = state.checks.get(&server.name);
+            keyed(
+                format!("server:{}", server.name),
+                server_row(server, check, palette, context),
+            )
+        }));
+    }
+    let intro = "Programas e serviços que dão ferramentas ao agente, como acesso a um banco de dados. Ligado aqui, um servidor vale em todos os provedores, e cada uso pede a sua permissão";
+    let empty = "Nenhum servidor. Adicione um pelo comando que o inicia ou pelo endereço dele";
+    page(palette, intro, empty, rows)
+}
+
+fn server_row(
+    server: &Server,
+    check: Option<&Check>,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> View {
+    let (status, color) = match check {
+        None => (String::new(), palette.secondary),
+        Some(Check::Running) => ("Testando".to_owned(), palette.secondary),
+        Some(Check::Works(1)) => ("1 ferramenta".to_owned(), palette.secondary),
+        Some(Check::Works(count)) => (format!("{count} ferramentas"), palette.secondary),
+        Some(Check::Failed(_)) => ("Não ligou".to_owned(), palette.removed),
+    };
+    let about = match &server.plugin {
+        Some(plugin) => format!("{plugin}: {}", server.address),
+        None => server.address.clone(),
+    };
+    // O motivo toma o lugar da descrição: é o que o usuário precisa resolver.
+    let about = match check {
+        Some(Check::Failed(reason)) => reason,
+        _ => &about,
+    };
+    let mut items = vec![MenuItem::item("check", "Testar")];
+    if server.plugin.is_none() {
+        items.extend([
+            MenuItem::item("edit", "Editar"),
+            MenuItem::separator("separator"),
+            MenuItem::item("remove", "Remover"),
+        ]);
+    }
+    let name = server.name.clone();
+    let menu = Menu::new(
+        items,
+        context.callback(move |key: Key| match key.as_str() {
+            Some("check") => Message::CheckServer(name.clone()),
+            Some("edit") => Message::EditServer(Some(name.clone())),
+            _ => Message::AskRemoveServer(name.clone()),
+        }),
+    );
+    let mut controls = vec![keyed(
+        "status",
+        text(status, CAPTION, color).vertical_alignment(VerticalAlignment::Center),
+    )];
+    // Os de um plugin ligam e desligam com ele.
+    if server.plugin.is_none() {
+        let name = server.name.clone();
+        let switch = toggle(&server.name, server.on)
+            .on_toggled(context.callback(move |on: bool| Message::SetServer(name.clone(), on)));
+        controls.push(keyed("switch", switch));
+    }
+    let more = icon_button(
+        glyph::MORE,
+        &format!("Opções de {}", server.name),
+        palette.secondary,
+    );
+    controls.push(keyed("more", more.menu(menu)));
+    let controls = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(16.0)
+        .keyed_children(controls);
+    let title = line(&server.name, BODY, palette.primary);
+    Border::new()
+        .height(ROW)
+        .padding(Thickness::new(8.0, 0.0, 0.0, 0.0))
+        .content(entry_with(palette, glyph::SERVER, title, about, controls))
+        .tooltip(about)
+}
+
+pub fn server_actions(context: &ViewContext<Chat>) -> Vec<KeyedView> {
+    let add = Button::new()
+        .style(ButtonStyle::Accent)
+        .automation_name("Adicionar servidor")
+        .content("Adicionar")
+        .on_click(context.message(Message::EditServer(None)));
+    vec![keyed("add-server", add)]
+}
+
 pub fn actions(context: &ViewContext<Chat>) -> Vec<KeyedView> {
     let import = Button::new()
         .content("Importar do Claude Code")
         .on_click(context.message(Message::FindImports));
-    vec![keyed("import", import)]
+    let add = Button::new()
+        .style(ButtonStyle::Accent)
+        .content("Adicionar")
+        .on_click(context.message(Message::Add(Step::Start)));
+    vec![keyed("import", import), keyed("add", add)]
 }
 
 /// Lista do que há no Claude Code, para marcar o que copiar.

@@ -8,6 +8,7 @@ mod collection;
 pub mod config;
 mod generic;
 mod host;
+mod incoming;
 mod kit;
 mod library;
 pub mod log;
@@ -16,7 +17,9 @@ mod models;
 mod paths;
 mod providers;
 mod secrets;
+pub mod servers;
 mod shell;
+mod source;
 mod store;
 #[cfg(test)]
 mod tests;

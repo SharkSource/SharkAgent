@@ -32,7 +32,10 @@ pub fn tag(page: &Page) -> String {
         Page::Projects => "projects".into(),
         Page::Skills => "skills".into(),
         Page::Plugins => "plugins".into(),
+        Page::Servers => "servers".into(),
+        Page::Add => "add".into(),
         Page::Settings => "settings".into(),
+        Page::Providers => "providers".into(),
     }
 }
 
@@ -40,16 +43,9 @@ pub fn page(tag: &str) -> Option<Page> {
     if let Some(id) = tag.strip_prefix(CONVERSATION) {
         return Some(Page::Conversation(id.to_owned()));
     }
-    [
-        Page::New,
-        Page::Search,
-        Page::Projects,
-        Page::Skills,
-        Page::Plugins,
-        Page::Settings,
-    ]
-    .into_iter()
-    .find(|page| self::tag(page) == tag)
+    [Page::New, Page::Search, Page::Projects, Page::Settings]
+        .into_iter()
+        .find(|page| self::tag(page) == tag)
 }
 
 /// Com a lateral recolhida sobram os ícones das páginas.
@@ -62,21 +58,12 @@ pub fn view(
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> NavigationView {
-    let mut items = vec![
-        item(
-            Page::New,
-            glyph::EDIT,
-            "Nova conversa",
-            marked && state.page == Page::New,
-        ),
-        item(Page::Skills, glyph::SKILL, "Skills", state.page == Page::Skills),
-        item(
-            Page::Plugins,
-            glyph::PLUGIN,
-            "Plugins",
-            state.page == Page::Plugins,
-        ),
-    ];
+    let mut items = vec![item(
+        Page::New,
+        glyph::EDIT,
+        "Nova conversa",
+        marked && state.page == Page::New,
+    )];
     if open {
         items.extend(sections(state, marked, palette, context));
     } else {
@@ -97,7 +84,7 @@ pub fn view(
         Page::Settings,
         glyph::SETTINGS,
         "Ajustes",
-        state.page == Page::Settings,
+        state.page.is_section(),
     );
     NavigationView::new()
         .pane_display_mode(if open && !narrow {
@@ -270,8 +257,6 @@ mod tests {
             Page::Conversation("search".into()),
             Page::Search,
             Page::Projects,
-            Page::Skills,
-            Page::Plugins,
             Page::Settings,
         ];
         for expected in pages {

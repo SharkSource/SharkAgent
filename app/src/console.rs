@@ -279,7 +279,12 @@ impl Console {
             }
             Event::Conversations { .. }
             | Event::Library { .. }
+            | Event::ServerChecked { .. }
             | Event::Imports { .. }
+            | Event::Offers { .. }
+            | Event::Review { .. }
+            | Event::AddFailed { .. }
+            | Event::Installed { .. }
             | Event::History { .. }
             | Event::Exited => {}
         }

@@ -1,8 +1,13 @@
 //! Testes do agente inteiro contra um provedor falso, por HTTP de verdade.
 
 use super::config::{self, Paths, ProviderEdit};
+use super::servers::{self, ServerForm};
+use super::source::GitHub;
 use super::{Agent, adapter::uuid, spawn};
-use crate::protocol::{Command, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Skill};
+use crate::protocol::{
+    Command, Event, HistoryEntry, LibraryChange, Offer, Pick, Plugin, ProjectSkills, ReviewItem, Server,
+    ServerChange, Skill, Source,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,11 +32,57 @@ fn text(parts: &[&str]) -> Reply {
     Reply::Text(parts.iter().map(|part| part.to_string()).collect())
 }
 
+/// O repositório "dono/repo" de um GitHub falso: os arquivos dele e os que foram baixados.
+#[derive(Clone, Default)]
+struct Hub(Arc<Mutex<HubFiles>>);
+
+#[derive(Default)]
+struct HubFiles {
+    published: Vec<(String, String)>,
+    downloaded: Vec<String>,
+}
+
+impl Hub {
+    fn publish(&self, files: &[(&str, &str)]) {
+        let files = files.iter().map(|(path, text)| ((*path).into(), (*text).into()));
+        self.0.lock().unwrap().published = files.collect();
+    }
+
+    fn downloaded(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap().downloaded)
+    }
+
+    fn answer(&self, path: &str) -> Option<String> {
+        let mut hub = self.0.lock().unwrap();
+        if path == "/hub/repos/dono/repo/commits/HEAD" {
+            return Some(json!({ "sha": "abc" }).to_string());
+        }
+        if path == "/hub/repos/dono/repo/git/trees/abc?recursive=1" {
+            let files = hub.published.iter().map(|(path, text)| {
+                let mode = if path.ends_with("atalho") {
+                    "120000"
+                } else {
+                    "100644"
+                };
+                json!({ "path": path, "type": "blob", "mode": mode, "size": text.len() })
+            });
+            let tree: Vec<_> = files.collect();
+            return Some(json!({ "tree": tree, "truncated": false }).to_string());
+        }
+        let path = path.strip_prefix("/raw/dono/repo/abc/")?.replace("%20", " ");
+        let text = hub.published.iter().find(|(name, _)| *name == path)?.1.clone();
+        hub.downloaded.push(path);
+        Some(text)
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     work_dir: PathBuf,
     agent: Option<Agent>,
     requests: Arc<Mutex<Vec<Value>>>,
+    hub: Hub,
+    github: GitHub,
     session: String,
     seen: Vec<Event>,
 }
@@ -48,10 +99,17 @@ impl Fixture {
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (handler, log) = (Arc::new(handler), Arc::clone(&requests));
+        let hub = Hub::default();
+        let server = base_url.trim_end_matches("/v1");
+        let github = GitHub {
+            api: format!("{server}/hub"),
+            raw: format!("{server}/raw"),
+        };
+        let files = hub.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
-                std::thread::spawn(move || serve(stream, &*handler, &log));
+                let (handler, log, files) = (Arc::clone(&handler), Arc::clone(&log), files.clone());
+                std::thread::spawn(move || serve(stream, &*handler, &log, &files));
             }
         });
 
@@ -66,8 +124,12 @@ impl Fixture {
             { "id": "claude", "type": "claude-code" },
         ]});
         std::fs::write(root.join("providers.json"), format!("\u{FEFF}{providers}")).unwrap();
-        let agent = Some(spawn(paths(&root)).unwrap());
+        let mut paths = paths(&root);
+        paths.github = github.clone();
+        let agent = Some(spawn(paths).unwrap());
         Self {
+            hub,
+            github,
             root,
             work_dir,
             agent,
@@ -197,7 +259,9 @@ impl Fixture {
     /// Encerra e abre de novo, como quem reinicia o app.
     async fn restart(&mut self) {
         self.close().await;
-        self.agent = Some(spawn(paths(&self.root)).unwrap());
+        let mut paths = paths(&self.root);
+        paths.github = self.github.clone();
+        self.agent = Some(spawn(paths).unwrap());
     }
 
     async fn close(&mut self) {
@@ -255,10 +319,10 @@ fn paths(root: &Path) -> Paths {
     Paths::new(root.join("providers.json"), root.join("claude"))
 }
 
-fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mutex<Vec<Value>>) {
+fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mutex<Vec<Value>>, hub: &Hub) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut out = stream;
-    let (mut first, mut length) = (String::new(), 0);
+    let (mut first, mut length, mut listens) = (String::new(), 0, false);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -272,9 +336,19 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
         {
             length = value.trim().parse().unwrap();
         }
+        listens |= line.contains("text/event-stream");
         if line == "\r\n" {
             break;
         }
+    }
+    if first.starts_with("GET /hub/") || first.starts_with("GET /raw/") {
+        let answer = hub.answer(first.split(' ').nth(1).unwrap());
+        let status = if answer.is_some() { 200 } else { 404 };
+        return respond(&mut out, status, &answer.unwrap_or_default());
+    }
+    if first.starts_with("GET") && listens {
+        // O servidor MCP falso não envia nada por conta própria.
+        return respond(&mut out, 405, "");
     }
     if first.starts_with("GET") {
         let body = json!({
@@ -337,7 +411,7 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
 fn respond(out: &mut TcpStream, status: u16, body: &str) {
     _ = write!(
         out,
-        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
 }
@@ -591,7 +665,10 @@ async fn reading_is_free_inside_the_folder_and_asks_outside() {
 async fn config_is_unreachable_and_the_key_never_leaves() {
     let mut fixture = Fixture::started(read_what_i_say).await;
     let verbatim = format!(r"\\?\{}", fixture.root.join("providers.json").display());
+    let servers = r#"{"mcpServers":{"x":{"command":"x","env":{"SENHA_KEY":"chave-do-servidor"}}}}"#;
+    std::fs::write(fixture.root.join("mcp.json"), servers).unwrap();
     for path in [
+        "../mcp.json",
         "../providers.json",
         "../PROVIDERS.JSON",
         "../providers.json::$DATA",
@@ -851,6 +928,7 @@ impl Fixture {
                 skills,
                 plugins,
                 project,
+                ..
             } => Some((skills.clone(), plugins.clone(), project.clone())),
             _ => None,
         })
@@ -866,12 +944,7 @@ impl Fixture {
     }
 
     fn shelf(&self) -> super::library::Shelf {
-        let paths = paths(&self.root);
-        super::library::Shelf {
-            library: paths.library,
-            claude: paths.claude,
-            work_dir: self.work_dir.clone(),
-        }
+        super::library::Shelf::new(&paths(&self.root), &self.work_dir)
     }
 
     /// O que o modelo recebeu como última mensagem.
@@ -990,6 +1063,344 @@ async fn imports_copies_and_leaves_claude_code_alone() {
     );
 }
 
+impl Fixture {
+    async fn browse(&mut self, source: Source) -> Result<Vec<Offer>, String> {
+        self.send(Command::Browse { ticket: 1, source });
+        self.until(|event| match event {
+            Event::Offers { items, .. } => Some(Ok(items.clone())),
+            Event::AddFailed { message, .. } => Some(Err(message.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn review(&mut self, command: Command) -> Result<Vec<ReviewItem>, String> {
+        self.send(command);
+        self.until(|event| match event {
+            Event::Review { items, .. } => Some(Ok(items.clone())),
+            Event::AddFailed { message, .. } => Some(Err(message.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn prepare(&mut self, picks: &[(bool, &str)]) -> Result<Vec<ReviewItem>, String> {
+        let picks = picks.iter().map(|(plugin, path)| Pick {
+            plugin: *plugin,
+            path: (*path).into(),
+        });
+        let picks = picks.collect();
+        self.review(Command::Prepare { ticket: 1, picks }).await
+    }
+
+    async fn prepare_update(&mut self, plugin: bool, id: &str) -> Result<Vec<ReviewItem>, String> {
+        let id = id.into();
+        self.review(Command::PrepareUpdate {
+            ticket: 1,
+            plugin,
+            id,
+        })
+        .await
+    }
+
+    async fn install(&mut self) -> Option<String> {
+        self.send(Command::Install {
+            ticket: 1,
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.until(|event| match event {
+            Event::Installed { problem, .. } => Some(problem.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn listed(&mut self) -> Library {
+        self.send(Command::ListLibrary {
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.library().await
+    }
+}
+
+fn hub() -> Source {
+    Source::GitHub("https://github.com/dono/repo".into())
+}
+
+const REVISAR: &str = "---\nname: revisar\ndescription: Revisa\nallowed-tools: Bash(*)\n---\nRevise.";
+
+#[tokio::test]
+async fn installs_from_github_what_was_shown() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fixture.hub.publish(&[
+        ("README.md", "# Coleção"),
+        ("skills/revisar/SKILL.md", REVISAR),
+        ("skills/revisar/guia de uso.md", "guia"),
+        ("skills/revisar/medir.py", "print(1)"),
+        ("skills/revisar/atalho", "/etc/passwd"),
+        ("skills/outra/SKILL.md", "---\nname: outra\n---\nOutra."),
+        ("skills/outra/dados.md", "x"),
+        ("docs/pt/skills/revisar/SKILL.md", "Tradução."),
+        (
+            "plugins/kit/.claude-plugin/plugin.json",
+            r#"{"name":"kit","description":"Caixa"}"#,
+        ),
+        ("plugins/kit/skills/medir/SKILL.md", "Meça."),
+        (
+            "plugins/kit/.mcp.json",
+            r#"{"mcpServers":{"base":{"command":"npx","args":["-y","base"]}}}"#,
+        ),
+        (
+            "plugins/kit/hooks/hooks.json",
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"node fim.js"}]}]}}"#,
+        ),
+    ]);
+    let offers = fixture.browse(hub()).await.unwrap();
+    let found: Vec<_> = offers
+        .iter()
+        .map(|o| (o.plugin, o.name.as_str(), o.path.as_str(), o.files))
+        .collect();
+    let expected = [
+        (true, "kit", "plugins/kit", 4),
+        (false, "outra", "skills/outra", 2),
+        (false, "revisar", "skills/revisar", 3),
+    ];
+    assert_eq!(found, expected, "sem a tradução, a skill do plugin e o atalho");
+    assert!(offers.iter().all(|offer| !offer.present));
+
+    fixture.hub.downloaded();
+    let review = fixture
+        .prepare(&[(false, "skills/revisar"), (true, "plugins/kit")])
+        .await
+        .unwrap();
+    assert!(
+        !fixture.hub.downloaded().iter().any(|path| path.contains("outra")),
+        "só vem o que foi escolhido"
+    );
+    let files: Vec<_> = review[0].files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(files, ["SKILL.md", "guia de uso.md", "medir.py"]);
+    assert_eq!(review[0].files[0].new.as_deref(), Some(REVISAR));
+    assert_eq!(
+        review[0].runs,
+        [
+            "SKILL.md libera ferramentas no Claude sem perguntar: Bash(*)",
+            "Programa que o agente pode rodar: medir.py"
+        ]
+    );
+    assert_eq!(
+        review[1].runs,
+        ["Automação Stop: node fim.js", "Servidor MCP base: npx -y base"]
+    );
+    assert_eq!(review[1].description, "Caixa");
+    let library = fixture.root.join("library");
+    assert!(!library.join("skills").exists(), "ainda nada na biblioteca");
+
+    // Uma permissão dada a outra skill de mesmo nome, no passado, não vale para esta.
+    write(
+        library.join("library.json"),
+        r#"{"auto":["revisar"],"plugins":["kit"]}"#,
+    );
+    assert_eq!(fixture.install().await, None);
+    let (skills, plugins, _) = fixture.listed().await;
+    assert_eq!(names(&skills), ["revisar"], "a do plugin desligado não conta");
+    assert!(skills[0].off && !skills[0].auto, "chega desligada");
+    assert_eq!(skills[0].origin, "github.com/dono/repo");
+    assert!(!plugins[0].on);
+    assert!(!library.join("staging").exists());
+    fixture.say("@revisar x");
+    fixture.turn_end().await;
+    assert_eq!(fixture.asked(), "@revisar x");
+    assert!(super::library::delivery(&fixture.shelf()).folders.is_empty());
+
+    let on = LibraryChange::Skill {
+        skill: "revisar".into(),
+        on: true,
+    };
+    assert!(!fixture.change(on).await.0[0].off);
+    fixture.say("@revisar x");
+    fixture.turn_end().await;
+    assert!(fixture.asked().contains("Revise."));
+    let offers = fixture.browse(hub()).await.unwrap();
+    let present: Vec<_> = offers.iter().map(|offer| offer.present).collect();
+    assert_eq!(present, [true, false, true]);
+    let again = fixture.prepare(&[(false, "skills/revisar")]).await;
+    assert!(again.unwrap_err().contains("já está na biblioteca"));
+}
+
+#[tokio::test]
+async fn updates_show_what_changes_and_keep_the_choices() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fixture.hub.publish(&[
+        ("revisar/SKILL.md", REVISAR),
+        ("revisar/velho.md", "velho"),
+        ("revisar/igual.md", "igual"),
+    ]);
+    fixture.browse(hub()).await.unwrap();
+    fixture.prepare(&[(false, "revisar")]).await.unwrap();
+    assert_eq!(fixture.install().await, None);
+    for change in [
+        LibraryChange::Skill {
+            skill: "revisar".into(),
+            on: true,
+        },
+        LibraryChange::Auto {
+            skill: "revisar".into(),
+            on: true,
+        },
+    ] {
+        fixture.change(change).await;
+    }
+    assert_eq!(fixture.prepare_update(false, "revisar").await, Ok(Vec::new()));
+
+    let newer = format!("{REVISAR} Com calma.");
+    fixture.hub.publish(&[
+        ("revisar/SKILL.md", &newer),
+        ("revisar/novo.sh", "echo"),
+        ("revisar/igual.md", "igual"),
+    ]);
+    let review = fixture.prepare_update(false, "revisar").await.unwrap();
+    let files: Vec<_> = review[0]
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.added, file.removed))
+        .collect();
+    let expected = [
+        ("SKILL.md", false, false),
+        ("velho.md", false, true),
+        ("novo.sh", true, false),
+    ];
+    assert_eq!(files, expected);
+    assert_eq!(review[0].files[0].old.as_deref(), Some(REVISAR));
+    let folder = fixture.root.join("library/skills/revisar");
+    assert!(folder.join("velho.md").exists(), "nada muda antes da confirmação");
+    assert_eq!(fixture.install().await, None);
+    assert!(!folder.join("velho.md").exists() && folder.join("novo.sh").exists());
+    let (skills, ..) = fixture.listed().await;
+    assert!(!skills[0].off && skills[0].auto);
+
+    // Com outro nome, ela poderia ficar com as permissões de outra skill.
+    fixture
+        .hub
+        .publish(&[("revisar/SKILL.md", "---\nname: publicar\n---\nPublique.")]);
+    let renamed = fixture.prepare_update(false, "revisar").await;
+    assert!(renamed.unwrap_err().contains("passou a se chamar publicar"));
+    fixture.hub.publish(&[("outra/SKILL.md", "x")]);
+    let gone = fixture.prepare_update(false, "revisar").await;
+    assert!(gone.unwrap_err().contains("não existe mais"));
+    assert!(folder.join("SKILL.md").exists());
+}
+
+#[tokio::test]
+async fn installs_from_a_folder() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let folder = fixture.root.join("minhas");
+    write(folder.join("SKILL.md"), "Faça.");
+    write(folder.join(".git/config"), "x");
+    write(folder.join("imagem.png"), "a\0b");
+    let source = || Source::Folder(folder.display().to_string());
+    let offers = fixture.browse(source()).await.unwrap();
+    assert_eq!((offers[0].name.as_str(), offers[0].files), ("minhas", 2));
+    let review = fixture.prepare(&[(false, "")]).await.unwrap();
+    assert!(review[0].files[1].new.is_none(), "não é texto");
+
+    // Desistir joga fora o que esperava a confirmação.
+    fixture.send(Command::CancelAdding);
+    assert!(fixture.install().await.unwrap().contains("procure de novo"));
+    assert!(!fixture.root.join("library/skills").exists());
+    fixture.browse(source()).await.unwrap();
+    fixture.prepare(&[(false, "")]).await.unwrap();
+    assert_eq!(fixture.install().await, None);
+    assert_eq!(names(&fixture.listed().await.0), ["minhas"]);
+    assert!(!fixture.root.join("library/skills/minhas/.git").exists());
+
+    let empty = Source::Folder(fixture.work_dir.display().to_string());
+    assert!(fixture.browse(empty).await.unwrap_err().contains("não há skills"));
+}
+
+#[tokio::test]
+async fn nothing_from_outside_escapes_the_library() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    for name in ["../../fora.md", "a:b.md", "C:/fora.md", "a\\..\\..\\fora.md"] {
+        fixture
+            .hub
+            .publish(&[("boa/SKILL.md", "x"), (&format!("boa/{name}"), "x")]);
+        fixture.browse(hub()).await.unwrap();
+        let refused = fixture.prepare(&[(false, "boa")]).await.unwrap_err();
+        assert!(refused.contains("não pode ser gravado"), "{name}: {refused}");
+    }
+    for (path, name) in [("hooks/SKILL.md", "hooks"), ("a+b/SKILL.md", "a+b")] {
+        fixture.hub.publish(&[(path, "x")]);
+        fixture.browse(hub()).await.unwrap();
+        assert!(fixture.prepare(&[(false, name)]).await.is_err(), "{name}");
+    }
+    fixture
+        .hub
+        .publish(&[("boa/SKILL.md", "---\nname: kit:medir\n---\nx")]);
+    fixture.browse(hub()).await.unwrap();
+    let refused = fixture.prepare(&[(false, "boa")]).await.unwrap_err();
+    assert!(
+        refused.contains("kit:medir"),
+        "tomaria o lugar da skill do plugin"
+    );
+    fixture
+        .hub
+        .publish(&[("kit/.claude-plugin/plugin.json", r#"{"name":"Shark"}"#)]);
+    fixture.browse(hub()).await.unwrap();
+    let refused = fixture.prepare(&[(true, "kit")]).await.unwrap_err();
+    assert!(refused.contains("Shark"), "teria as permissões das skills soltas");
+    let manifest = r#"{"name":"../fora"}"#;
+    fixture
+        .hub
+        .publish(&[("kit/.claude-plugin/plugin.json", manifest), ("kit/a.md", "x")]);
+    fixture.browse(hub()).await.unwrap();
+    assert!(fixture.prepare(&[(true, "kit")]).await.is_err());
+    assert!(
+        !fixture
+            .root
+            .join("library/staging")
+            .read_dir()
+            .is_ok_and(|mut all| all.next().is_some())
+    );
+
+    let missing = Source::GitHub("dono/nada".into());
+    assert!(
+        fixture
+            .browse(missing)
+            .await
+            .unwrap_err()
+            .contains("não encontrado")
+    );
+}
+
+/// Só lê: não instala nada.
+#[tokio::test]
+#[ignore = "usa a rede"]
+async fn real_github_lists_and_shows() {
+    let mut fixture = Fixture::new(|_| text(&[]));
+    fixture.github = GitHub::default();
+    fixture.restart().await;
+    for (address, plugin) in [
+        ("anthropics/skills", false),
+        ("anthropics/claude-plugins-official", true),
+        ("affaan-m/ecc", false),
+    ] {
+        let start = std::time::Instant::now();
+        let offers = fixture.browse(Source::GitHub(address.into())).await.unwrap();
+        let pick = offers
+            .iter()
+            .find(|offer| offer.plugin == plugin)
+            .unwrap()
+            .clone();
+        println!("{address}: {} itens em {:?}", offers.len(), start.elapsed());
+        let review = fixture.prepare(&[(plugin, &pick.path)]).await.unwrap();
+        println!(
+            "  {} ({} arquivos): {:#?}",
+            pick.name, review[0].total, review[0].runs
+        );
+        assert_eq!(review[0].total, pick.files);
+    }
+}
+
 #[tokio::test]
 async fn a_plugin_name_never_leaves_the_library() {
     let mut fixture = Fixture::started(|_| text(&["ok"])).await;
@@ -1004,7 +1415,7 @@ async fn a_plugin_name_never_leaves_the_library() {
             plugins: vec!["parado@loja".into()],
         };
         assert!(fixture.change(import).await.1.is_empty(), "{name}");
-        assert!(fixture.error().await.contains("nome inválido"), "{name}");
+        assert!(fixture.error().await.contains("não serve como nome"), "{name}");
     }
     assert!(!fixture.root.join("fora").exists());
 }
@@ -1079,7 +1490,7 @@ async fn claude_gets_only_the_library() {
     let mut fixture = Fixture::started(|_| text(&["ok"])).await;
     fill_claude(&fixture);
     let library = fixture.root.join("library");
-    for skill in ["uma", "duas"] {
+    for skill in ["uma", "duas", "parada"] {
         write(library.join(format!("skills/{skill}/SKILL.md")), "Faça.");
     }
     write(library.join("plugins/kit/skills/medir/SKILL.md"), "Meça.");
@@ -1097,12 +1508,22 @@ async fn claude_gets_only_the_library() {
             skill: "uma".into(),
             on: true,
         },
+        LibraryChange::Skill {
+            skill: "parada".into(),
+            on: false,
+        },
     ] {
         fixture.change(change).await;
     }
     let delivery = super::library::delivery(&fixture.shelf());
-    assert_eq!(delivery.folders, [library.clone(), library.join("plugins/kit")]);
-    assert!(library.join(".claude-plugin/plugin.json").is_file());
+    assert_eq!(
+        delivery.folders,
+        [library.join("skills"), library.join("plugins/kit")]
+    );
+    let manifest = std::fs::read(library.join("skills/.claude-plugin/plugin.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let on = json!({ "name": "shark", "skills": ["./duas", "./uma"] });
+    assert_eq!(manifest, on, "a desligada fica de fora");
     assert_eq!(delivery.free, ["kit:medir", "shark:uma"]);
     let settings = delivery.settings;
     let off = json!({ "ferramentas@loja": false, "parado@loja": false });
@@ -1283,6 +1704,7 @@ async fn never_attaches_the_keys_file() {
     assert!(fixture.requests.lock().unwrap().is_empty());
     let check = |file: &Path| super::attach::check(&file.display().to_string(), &config);
     assert!(check(&fixture.work_dir.join("..").join("PROVIDERS.json")).is_err());
+    assert!(check(&fixture.root.join("mcp.json")).is_err());
     assert!(check(&fixture.root.join("nada.txt")).is_err());
     assert!(check(&fixture.work_dir).is_err(), "pasta não é arquivo");
     let image = fixture.root.join("grande.png");
@@ -1431,6 +1853,12 @@ async fn real_claude_uses_only_the_library() {
         fixture.work_dir.join(".claude/skills/intrusa/SKILL.md"),
         "Não use.",
     );
+    write(skills.join("adormecida/SKILL.md"), "Não use.");
+    let off = LibraryChange::Skill {
+        skill: "adormecida".into(),
+        on: false,
+    };
+    fixture.change(off).await;
     let work_dir = fixture.work_dir.display().to_string();
     fixture.send(Command::StartSession {
         provider: "claude".into(),
@@ -1483,6 +1911,7 @@ async fn real_claude_uses_only_the_library() {
     let reply = fixture.texts().concat().to_lowercase();
     println!("{reply}");
     assert!(!reply.contains("intrusa") && !reply.contains("unslop"), "{reply}");
+    assert!(!reply.contains("adormecida"), "{reply}");
     fixture.close().await;
 }
 
@@ -1540,16 +1969,28 @@ async fn plugin_agents_work_in_any_provider() {
 /// Respostas do servidor MCP falso.
 fn mcp(body: &Value) -> Option<Reply> {
     let result = match body["method"].as_str()? {
-        "initialize" => json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+        "initialize" => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "falso", "version": "1" },
+        }),
         "tools/list" => json!({ "tools": [
-            { "name": "somar", "description": "Soma dois números", "inputSchema": { "type": "object" } },
+            { "name": "somar", "description": "Soma dois números", "inputSchema": {
+                "type": "object",
+                "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } },
+            } },
         ]}),
         "tools/call" => {
             let input = &body["params"]["arguments"];
             let sum = input["a"].as_i64().unwrap() + input["b"].as_i64().unwrap();
             json!({ "content": [{ "type": "text", "text": sum.to_string() }] })
         }
-        _ => return Some(Reply::Status(202, json!({}))),
+        _ if body["id"].is_null() => return Some(Reply::Status(202, json!({}))),
+        _ => {
+            let error = json!({ "code": -32601, "message": "não existe" });
+            let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "error": error });
+            return Some(Reply::Status(200, reply));
+        }
     };
     let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
     Some(Reply::Status(200, reply))
@@ -1611,6 +2052,129 @@ async fn plugin_servers_over_http_ask_before_acting() {
     assert_eq!(calls(&fixture), 1);
 }
 
+impl Fixture {
+    async fn change_servers(&mut self, change: ServerChange) -> Vec<Server> {
+        self.send(Command::ChangeServers {
+            change,
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.until(|event| match event {
+            Event::Library { servers, .. } => Some(servers.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn check(&mut self, server: &str) -> Result<usize, String> {
+        self.send(Command::CheckServer {
+            name: server.into(),
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.until(|event| match event {
+            Event::ServerChecked { name, result } if name == server => Some(result.clone()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn the_users_servers_work_in_every_provider_and_hide_their_keys() {
+    let mut fixture = Fixture::new(|body| mcp(body).unwrap_or_else(|| uses_plugin(body)));
+    let providers = config::load(&fixture.root.join("providers.json")).unwrap();
+    let url = providers[0].base_url.clone().unwrap();
+    let file = fixture.root.join("mcp.json");
+    let saved = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let from_plugin = json!({ "mcpServers": { "conta": { "type": "http", "url": url } } });
+    install(&fixture, &[(".mcp.json", &from_plugin.to_string())]);
+
+    let mut form = ServerForm::open(&file, None).unwrap();
+    (form.name, form.remote) = ("conta".into(), true);
+    form.target = format!("{url}?api_key=chave-no-endereco");
+    form.fields = "Authorization: Bearer chave-do-usuario\rX-Modo: simples".into();
+    servers::save(&file, &form).unwrap();
+    let list = fixture.change_servers(ServerChange::Saved).await;
+    let server = |name: &str, plugin: Option<&str>, on| Server {
+        name: name.into(),
+        plugin: plugin.map(str::to_owned),
+        on,
+        address: url.clone(),
+    };
+    let expected = [
+        server("conta", None, true),
+        server("kit-conta", Some("kit"), true),
+    ];
+    assert_eq!(
+        list, expected,
+        "o do plugin cede o nome, e o endereço vem sem a chave"
+    );
+    for name in ["conta", "kit-conta"] {
+        assert_eq!(fixture.check(name).await, Ok(1));
+    }
+    assert!(fixture.check("nenhum").await.is_err());
+    for key in ["chave-no-endereco", "chave-do-usuario"] {
+        assert_eq!(super::secrets::redact(key), "[REDACTED]");
+    }
+
+    fixture.start("local").await;
+    fixture.say("some");
+    fixture.answer(true).await;
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.tool_result(), "5");
+    let delivered = super::library::delivery(&fixture.shelf()).servers;
+    assert_eq!(delivered, Some(file.clone()), "o Claude lê o mesmo arquivo");
+
+    // Editar mostra os nomes, nunca os valores, e mantém os que não foram trocados.
+    let mut form = ServerForm::open(&file, Some("conta")).unwrap();
+    assert_eq!(form.fields, "Authorization:\rX-Modo:");
+    form.name = "caixa".into();
+    form.fields = "Authorization:\rX-Modo: outro".into();
+    servers::save(&file, &form).unwrap();
+    let config = &saved()["mcpServers"]["caixa"];
+    assert_eq!(config["headers"]["Authorization"], "Bearer chave-do-usuario");
+    assert_eq!(
+        (&config["headers"]["X-Modo"], &config["type"]),
+        (&json!("outro"), &json!("http"))
+    );
+    assert!(saved()["mcpServers"]["conta"].is_null());
+
+    let off = ServerChange::Switch {
+        name: "caixa".into(),
+        on: false,
+    };
+    let list = fixture.change_servers(off).await;
+    assert_eq!(
+        list,
+        [server("caixa", None, false), server("conta", Some("kit"), true)]
+    );
+    assert!(saved()["mcpServers"].as_object().unwrap().is_empty());
+    assert_eq!(super::library::delivery(&fixture.shelf()).servers, None);
+    let (_, specs) = super::library::kit(&fixture.shelf());
+    assert_eq!(specs.len(), 1, "o desligado não é oferecido");
+    let form = ServerForm::open(&file, Some("caixa")).unwrap();
+    servers::save(&file, &form).unwrap();
+    assert!(
+        !saved()["disabledMcpServers"]["caixa"].is_null(),
+        "editar não liga"
+    );
+
+    let list = fixture.change_servers(ServerChange::Remove("caixa".into())).await;
+    assert_eq!(list, [server("conta", Some("kit"), true)]);
+    assert!(!format!("{:?}", fixture.seen).contains("chave-do-usuario"));
+
+    std::fs::write(&file, "{ chave-do-usuario").unwrap();
+    let mut form = ServerForm::open(&fixture.root.join("novo.json"), None).unwrap();
+    (form.name, form.target) = ("x".into(), "npx x".into());
+    assert_eq!(form.problem(), None);
+    assert!(
+        servers::save(&file, &form).is_err(),
+        "não sobrescreve um arquivo inválido"
+    );
+    let error = ServerForm::open(&file, None).err().unwrap().to_string();
+    assert!(error.contains("não é um arquivo válido") && !error.contains("chave"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ chave-do-usuario");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn plugin_servers_run_as_processes() {
@@ -1655,6 +2219,43 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         .unwrap();
     let tasks = String::from_utf8_lossy(&tasks.stdout).into_owned();
     assert!(!tasks.contains("powershell"), "o servidor continuou ligado");
+}
+
+/// O Claude recebe o servidor do mcp.json, e usar uma ferramenta dele pede permissão.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_uses_the_users_servers() {
+    let mut fixture = Fixture::new(|body| mcp(body).unwrap_or_else(|| text(&[])));
+    let providers = config::load(&fixture.root.join("providers.json")).unwrap();
+    let file = fixture.root.join("mcp.json");
+    let mut form = ServerForm::open(&file, None).unwrap();
+    (form.name, form.remote) = ("conta".into(), true);
+    form.target = providers[0].base_url.clone().unwrap();
+    servers::save(&file, &form).unwrap();
+    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
+    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
+    fixture.send(Command::StartSession {
+        provider: "claude".into(),
+        model: "haiku".into(),
+        work_dir: fixture.work_dir.display().to_string(),
+    });
+    let started = fixture.until(|event| match event {
+        Event::Session { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    });
+    fixture.session = started.await;
+    fixture.say("Use a ferramenta somar do servidor conta com a=20 e b=22 e diga o resultado.");
+    let (id, tool) = fixture.permission().await;
+    assert_eq!(tool, "mcp__conta__somar");
+    fixture.send(Command::PermissionResponse {
+        session_id: fixture.session.clone(),
+        id,
+        allow: true,
+    });
+    assert!(fixture.turn_end().await);
+    assert!(fixture.texts().concat().contains("42"));
+    fixture.close().await;
 }
 
 /// Só liga os servidores e lista as ferramentas; não chama nenhuma.

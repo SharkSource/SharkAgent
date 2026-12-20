@@ -3,6 +3,7 @@
 //! grava por aqui, sem passar a chave pelos canais de mensagens.
 
 use super::secrets;
+use super::source::GitHub;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -29,6 +30,9 @@ pub struct Paths {
     pub library: PathBuf,
     /// Pasta de configuração do Claude Code, de onde se importam skills e plugins.
     pub claude: PathBuf,
+    pub github: GitHub,
+    /// Servidores MCP do usuário, com as chaves deles; veja `servers`.
+    pub servers: PathBuf,
 }
 
 impl Paths {
@@ -46,12 +50,18 @@ impl Paths {
         let conversations = providers.with_file_name("conversations");
         let library = providers.with_file_name("library");
         Self {
+            servers: servers_file(&providers),
             library,
             providers,
             conversations,
             claude,
+            github: GitHub::default(),
         }
     }
+}
+
+pub fn servers_file(providers: &Path) -> PathBuf {
+    providers.with_file_name("mcp.json")
 }
 
 fn template() -> Value {

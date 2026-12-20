@@ -1,5 +1,5 @@
-//! O que os plugins ligados acrescentam ao agente próprio: agentes e ferramentas de
-//! servidores MCP. As ferramentas não vão todas para o modelo, porque são dezenas e
+//! O que os plugins e os servidores MCP ligados acrescentam ao agente próprio: agentes e
+//! ferramentas. As ferramentas não vão todas para o modelo, porque são dezenas e
 //! lotariam a memória dos menores: ele procura a que precisa e a chama pelo nome.
 
 use super::adapter::BoxFuture;
@@ -125,7 +125,7 @@ impl Kit {
             definitions.push((
                 FIND,
                 format!(
-                    "Procura ferramentas dos plugins ligados ({}) e mostra os parâmetros delas.",
+                    "Procura ferramentas dos servidores ligados ({}) e mostra os parâmetros delas.",
                     names.join(", ")
                 ),
                 schema(

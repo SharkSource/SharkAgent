@@ -107,7 +107,7 @@ fn factory(class: &str, id: &Guid) -> Result<Com, i32> {
     created(|out| unsafe { RoGetActivationFactory(class.0, id, out) })
 }
 
-/// Além da letra, tira a borda de cima da página, que cortaria a aba aberta.
+/// Além da letra, tira a borda de cima e o canto redondo da página, que cortariam a aba aberta.
 fn xaml(family: &str, size: f64) -> String {
     format!(
         r#"<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -115,6 +115,7 @@ fn xaml(family: &str, size: f64) -> String {
     <FontFamily x:Key="ContentControlThemeFontFamily">{family}</FontFamily>
     <x:Double x:Key="ControlContentThemeFontSize">{size}</x:Double>
     <Thickness x:Key="NavigationViewContentGridBorderThickness">1,0,0,0</Thickness>
+    <CornerRadius x:Key="NavigationViewContentGridCornerRadius">0</CornerRadius>
     <Style TargetType="RichTextBlock"><Setter Property="FontFamily" Value="{family}" /></Style>
 </ResourceDictionary>"#
     )

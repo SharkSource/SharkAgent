@@ -2,7 +2,7 @@
 //! qualquer acesso fora da pasta de trabalho, exigem permissão.
 
 use super::adapter::Cancel;
-use super::paths::{Resolved, canonical, key, resolve};
+use super::paths::{Resolved, canonical, key, protected, resolve};
 use super::shell;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ const IGNORED_DIRS: [&str; 7] = [
 
 pub struct Context {
     pub work_dir: PathBuf,
-    /// O providers.json, que nenhuma ferramenta pode abrir.
+    /// O providers.json. Nenhuma ferramenta pode abri-lo, nem o mcp.json ao lado dele.
     pub protected: PathBuf,
 }
 
@@ -240,7 +240,7 @@ impl Tool {
                     needle: if ignore_case { text.to_lowercase() } else { text },
                     ignore_case,
                     base: canonical(&context.work_dir)?,
-                    protected: key(&canonical(&context.protected)?),
+                    protected: protected(&context.protected)?,
                     cancel,
                     matches: Vec::new(),
                 };
@@ -330,7 +330,7 @@ struct Search<'a> {
     ignore_case: bool,
     /// Os resultados são relativos a esta pasta.
     base: PathBuf,
-    protected: String,
+    protected: [String; 2],
     cancel: &'a Cancel,
     matches: Vec<String>,
 }
@@ -375,7 +375,7 @@ impl Search<'_> {
 
     fn file(&mut self, path: &Path) {
         let small = std::fs::metadata(path).is_ok_and(|info| info.len() <= MAX_SEARCH_BYTES);
-        if !small || key(path) == self.protected {
+        if !small || self.protected.contains(&key(path)) {
             return;
         }
         let Ok(bytes) = std::fs::read(path) else { return };

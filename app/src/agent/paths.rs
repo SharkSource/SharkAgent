@@ -1,5 +1,6 @@
 //! Resolve os caminhos pedidos pelo modelo e diz se estão na pasta de trabalho.
 
+use super::config::servers_file;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -11,7 +12,13 @@ pub struct Resolved {
     pub outside: bool,
 }
 
-pub fn resolve(work_dir: &Path, input: &str, protected: &Path) -> Result<Resolved> {
+/// Os arquivos com chaves, na forma de `key`: o providers.json e o mcp.json, ao lado dele.
+pub fn protected(providers: &Path) -> Result<[String; 2]> {
+    let files = [canonical(providers)?, canonical(&servers_file(providers))?];
+    Ok(files.map(|file| key(&file)))
+}
+
+pub fn resolve(work_dir: &Path, input: &str, providers: &Path) -> Result<Resolved> {
     let absolute = std::path::absolute(work_dir.join(input))?;
     let suspicious = absolute.components().any(|part| match part {
         // "arquivo::$DATA" abre o mesmo arquivo por outro nome e burlaria as checagens.
@@ -23,7 +30,7 @@ pub fn resolve(work_dir: &Path, input: &str, protected: &Path) -> Result<Resolve
         bail!("caminho inválido: {input}");
     }
     let path = canonical(&absolute)?;
-    if key(&path) == key(&canonical(protected)?) {
+    if protected(providers)?.contains(&key(&path)) {
         bail!("o arquivo de configuração do SharkAgent contém chaves e não pode ser acessado");
     }
     let (root, target) = (key(&canonical(work_dir)?), key(&path));

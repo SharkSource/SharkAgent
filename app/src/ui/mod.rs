@@ -1,6 +1,7 @@
 //! Interface WinUI 3 com windows-reactor. O que a tela mostra vive em
 //! `crate::state`; aqui ficam só o desenho e a ligação com o agente.
 
+mod adding;
 mod answer;
 mod chat;
 mod library;
@@ -9,10 +10,12 @@ mod sidebar;
 mod tabs;
 mod theme;
 
+use crate::adding::Step;
 use crate::agent::attach;
 use crate::agent::config::{self, Paths};
+use crate::agent::servers::{self, ServerForm};
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event, LibraryChange};
+use crate::protocol::{Command, Event, LibraryChange, ServerChange};
 use crate::settings::{Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Link, Page, Reading, State, Talk};
 use crate::voice::Narrator;
@@ -200,6 +203,20 @@ enum Message {
     AskRemovePlugin(String, String),
     /// Procura o que importar do Claude Code.
     FindImports,
+    Add(Step),
+    /// Nome da seção dos ajustes.
+    Section(Option<String>),
+    /// Servidor MCP e se deve ficar ligado.
+    SetServer(String, bool),
+    CheckServer(String),
+    /// Abre o formulário; sem nome, para um servidor novo.
+    EditServer(Option<String>),
+    AskRemoveServer(String),
+    /// Programa ou endereço, pela posição na lista.
+    ServerKind(Option<usize>),
+    /// Escolhe a pasta de onde adicionar.
+    PickSource,
+    PickSourceOver(isize),
     /// Marca ou desmarca um item a importar: se é plugin, a posição e a escolha.
     ChooseImport(bool, usize, bool),
     Refresh,
@@ -364,6 +381,16 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::Import(form) => return state.change_library(form.change()),
         Dialog::RemoveSkill(name) => return state.change_library(LibraryChange::RemoveSkill(name)),
         Dialog::RemovePlugin { id, .. } => return state.change_library(LibraryChange::RemovePlugin(id)),
+        Dialog::RemoveServer(name) => return state.change_servers(ServerChange::Remove(name)),
+        Dialog::Server(form) => {
+            return match servers::save(&Paths::from_env().servers, &form) {
+                Ok(()) => state.server_saved(form.old, form.name.trim().to_owned()),
+                Err(error) => {
+                    state.error = Some(format!("{error:#}"));
+                    Vec::new()
+                }
+            };
+        }
     };
     let commands = state.refresh_providers();
     state.error = saved.err().map(|error| format!("{error:#}"));
@@ -473,6 +500,7 @@ impl Component for Chat {
             }
             Message::Navigate(tag) => match tag.as_deref().and_then(sidebar::page) {
                 // A seleção também muda quando é o app que troca de página.
+                Some(Page::Settings) if state.page.is_section() => Vec::new(),
                 Some(page) if page != state.page => {
                     self.peeking = false;
                     match page {
@@ -482,6 +510,15 @@ impl Component for Chat {
                 }
                 _ => Vec::new(),
             },
+            Message::Section(name) => {
+                let mut sections = Page::SECTIONS.into_iter();
+                let section = sections.find(|(_, section)| name.as_deref() == Some(*section));
+                // Como na lateral: o aviso pode chegar quando a tela já é outra.
+                match section.filter(|(page, _)| state.page.is_section() && *page != state.page) {
+                    Some((page, _)) => state.show(page),
+                    None => Vec::new(),
+                }
+            }
             Message::Query(text) => {
                 state.query = text;
                 if !state.query.trim().is_empty() && state.page != Page::Search {
@@ -535,8 +572,11 @@ impl Component for Chat {
             Message::Permit(allow) => state.permit(allow),
             Message::Pin(id) => state.toggle_pin(id),
             Message::SetPlugin(plugin, on) => state.set_plugin(plugin, on),
+            Message::SetServer(name, on) => state.set_server(name, on),
+            Message::CheckServer(name) => state.check_server(name),
             Message::Library(change) => state.change_library(change),
             Message::FindImports => vec![Command::ListImports],
+            Message::Add(step) => state.add(step),
             Message::Refresh => state.refresh_providers(),
             Message::DialogClosed(result) => match state.dialog.take() {
                 Some(dialog) if result == ContentDialogResult::Primary => accept(state, dialog),
@@ -635,16 +675,30 @@ impl Component for Chat {
             Page::Projects => library::projects(state, palette, context),
             Page::Skills => library::skills(state, palette, context),
             Page::Plugins => library::plugins(state, palette, context),
+            Page::Servers => library::servers(state, palette, context),
+            Page::Add => match &state.adding {
+                Some(adding) => adding::view(adding, palette, context),
+                None => Grid::new(),
+            },
             Page::Settings => settings::view(state, &self.settings, self.open_fonts, palette, context),
+            Page::Providers => settings::providers(state, palette, context),
         };
+        let sections = state.page.is_section();
+        let sections = sections.then(|| keyed("sections", settings::sections(&state.page, context)));
         let content = Grid::new()
-            .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+            .rows([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+            ])
             .children((
                 self.header(available, context),
-                Grid::new().grid_row(1).keyed_children(self.warning(context)),
+                Grid::new().grid_row(1).keyed_children(sections),
+                Grid::new().grid_row(2).keyed_children(self.warning(context)),
                 // A chave dá a cada página a sua própria posição de rolagem.
                 Grid::new()
-                    .grid_row(2)
+                    .grid_row(3)
                     .keyed_children([keyed(page_key.as_str(), body)]),
             ));
 
@@ -782,11 +836,12 @@ impl Chat {
                 String::new()
             }
         };
+        let adding_title;
         let (title, detail, actions) = match &state.page {
             Page::New => {
                 let settings = Button::new()
-                    .content("Abrir ajustes")
-                    .on_click(context.message(Message::Open(Page::Settings)));
+                    .content("Configurar provedores")
+                    .on_click(context.message(Message::Open(Page::Providers)));
                 let actions = self.lacks_model().then(|| keyed("settings", settings));
                 ("", String::new(), actions.into_iter().collect())
             }
@@ -798,9 +853,22 @@ impl Chat {
             }
             Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
             Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
-            Page::Skills => ("Skills", count(state.skills.len()), library::actions(context)),
-            Page::Plugins => ("Plugins", count(state.plugins.len()), library::actions(context)),
+            Page::Skills | Page::Plugins => ("Ajustes", String::new(), library::actions(context)),
+            Page::Servers => ("Ajustes", String::new(), library::server_actions(context)),
+            Page::Add => match &state.adding {
+                Some(adding) => {
+                    adding_title = adding::title(adding);
+                    let actions = adding::actions(adding, context);
+                    (adding_title.as_str(), String::new(), actions)
+                }
+                None => ("", String::new(), Vec::new()),
+            },
             Page::Settings => ("Ajustes", String::new(), Vec::new()),
+            Page::Providers => (
+                "Ajustes",
+                String::new(),
+                settings::provider_actions(state, palette, context),
+            ),
         };
         if title.is_empty() && actions.is_empty() {
             return Grid::new();
@@ -958,6 +1026,23 @@ impl Chat {
             Message::CloseSkills => state.mention = None,
             Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
             Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
+            Message::AskRemoveServer(name) => state.dialog = Some(Dialog::RemoveServer(name)),
+            Message::EditServer(name) => {
+                match ServerForm::open(&Paths::from_env().servers, name.as_deref()) {
+                    Ok(form) => state.dialog = Some(Dialog::Server(form)),
+                    Err(error) => state.error = Some(format!("{error:#}")),
+                }
+            }
+            Message::ServerKind(Some(kind)) => {
+                if let Some(Dialog::Server(form)) = &mut state.dialog
+                    && form.remote != (kind == 1)
+                {
+                    form.remote = kind == 1;
+                    // O que estava escrito era para o outro tipo.
+                    form.target.clear();
+                    form.fields.clear();
+                }
+            }
             Message::ChooseImport(is_plugin, index, chosen) => {
                 if let Some(Dialog::Import(form)) = &mut state.dialog {
                     let mark = if is_plugin {
@@ -1015,7 +1100,22 @@ impl Chat {
             }
             Message::PickFolderOver(window) => {
                 let start = state.work_dir.clone();
-                _ = context.spawn_background(move |_| Message::Folder(crate::picker::folder(window, &start)));
+                _ = context.spawn_background(move |_| {
+                    Message::Folder(crate::picker::folder(window, &start, "Escolher pasta do projeto"))
+                });
+            }
+            Message::PickSource => {
+                _ = context.run_window(|window| Message::PickSourceOver(window.as_raw() as isize));
+            }
+            Message::PickSourceOver(window) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    let title = "Escolher pasta de skills ou plugins";
+                    match crate::picker::folder(window, &start, title) {
+                        Some(folder) => Message::Add(Step::Folder(folder)),
+                        None => Message::Nothing,
+                    }
+                });
             }
             Message::AskRename(id) => state.ask_rename(id),
             Message::AskDelete(id) => state.ask_delete(id),
@@ -1032,18 +1132,19 @@ impl Chat {
             Message::FormName(text) => match &mut state.dialog {
                 Some(Dialog::Rename { title, .. }) => *title = text,
                 Some(Dialog::Provider(form)) => form.name = text,
+                Some(Dialog::Server(form)) => form.name = text,
                 _ => {}
             },
-            Message::FormUrl(text) => {
-                if let Some(Dialog::Provider(form)) = &mut state.dialog {
-                    form.base_url = text;
-                }
-            }
-            Message::FormKey(text) => {
-                if let Some(Dialog::Provider(form)) = &mut state.dialog {
-                    form.key = text;
-                }
-            }
+            Message::FormUrl(text) => match &mut state.dialog {
+                Some(Dialog::Provider(form)) => form.base_url = text,
+                Some(Dialog::Server(form)) => form.target = text,
+                _ => {}
+            },
+            Message::FormKey(text) => match &mut state.dialog {
+                Some(Dialog::Provider(form)) => form.key = text,
+                Some(Dialog::Server(form)) => form.fields = text,
+                _ => {}
+            },
             Message::Listen(entry) => state.toggle_reading(entry),
             Message::Quiet => state.reading = None,
             Message::Dictate => {

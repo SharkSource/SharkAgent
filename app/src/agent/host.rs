@@ -6,9 +6,9 @@ use super::config::{self, Paths};
 use super::log::log;
 use super::secrets::redact_event;
 use super::store::{Conversation, Store};
-use super::{attach, collection, library, providers};
-use crate::protocol::{Command, ConversationItem, Event, HistoryEntry};
-use anyhow::{Context, Result, bail, ensure};
+use super::{attach, collection, incoming, library, mcp, providers, servers};
+use crate::protocol::{Command, ConversationItem, Event, HistoryEntry, ReviewItem};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -73,6 +73,77 @@ impl Outlet {
     }
 }
 
+/// O que está sendo adicionado à biblioteca. Uma busca nova descarta a anterior.
+type Additions = Arc<Mutex<Option<incoming::Adding>>>;
+
+fn adding(additions: &Additions) -> MutexGuard<'_, Option<incoming::Adding>> {
+    additions.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Busca o que instalar e mostra antes de instalar. Usa a rede, por isso roda fora da
+/// fila; a instalação entra nela.
+#[derive(Clone)]
+struct Finder {
+    paths: Paths,
+    client: Client,
+    outlet: Outlet,
+    additions: Additions,
+}
+
+impl Finder {
+    async fn run(self, command: Command) {
+        let (ticket, result) = match command {
+            Command::Browse { ticket, source } => {
+                let found = incoming::browse(&self.paths, &self.client, source).await;
+                let offers = found.map(|(tree, items)| {
+                    let place = tree.place.label();
+                    *adding(&self.additions) = Some(incoming::Adding {
+                        ticket,
+                        tree: Some(tree),
+                        staged: None,
+                    });
+                    Event::Offers { ticket, place, items }
+                });
+                (ticket, offers)
+            }
+            Command::Prepare { ticket, picks } => {
+                let tree = adding(&self.additions)
+                    .as_ref()
+                    .filter(|adding| adding.ticket == ticket)
+                    .and_then(|adding| adding.tree.clone());
+                let staged = match &tree {
+                    Some(tree) => incoming::prepare(&self.paths, tree, picks).await,
+                    None => Err(anyhow!("a lista não vale mais; procure de novo")),
+                };
+                (ticket, staged.map(|staged| self.review(ticket, tree, staged)))
+            }
+            Command::PrepareUpdate { ticket, plugin, id } => {
+                let staged = incoming::prepare_update(&self.paths, &self.client, plugin, &id).await;
+                (ticket, staged.map(|staged| self.review(ticket, None, staged)))
+            }
+            _ => return,
+        };
+        self.outlet.send(result.unwrap_or_else(|error| Event::AddFailed {
+            ticket,
+            message: format!("{error:#}"),
+        }));
+    }
+
+    fn review(
+        &self,
+        ticket: u64,
+        tree: Option<Arc<super::source::Tree>>,
+        (staged, items): (incoming::Staged, Vec<ReviewItem>),
+    ) -> Event {
+        *adding(&self.additions) = Some(incoming::Adding {
+            ticket,
+            tree,
+            staged: Some(staged),
+        });
+        Event::Review { ticket, items }
+    }
+}
+
 enum Job {
     Command(Command),
     AfterTurn(Arc<Session>),
@@ -90,6 +161,15 @@ pub async fn serve(
 ) {
     let outlet = Outlet(events);
     let live = Live::default();
+    let finder = Finder {
+        paths: paths.clone(),
+        client: client.clone(),
+        outlet: outlet.clone(),
+        additions: Additions::default(),
+    };
+    let mut finding: Option<tokio::task::JoinHandle<()>> = None;
+    let mut checking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    incoming::clean(&paths);
     let (jobs, queue) = mpsc::unbounded_channel();
     let host = Host {
         outlet: outlet.clone(),
@@ -97,6 +177,7 @@ pub async fn serve(
         client: client.clone(),
         store: Store::new(paths.conversations.clone()),
         live: Arc::clone(&live),
+        additions: Arc::clone(&finder.additions),
         active: String::new(),
         jobs: jobs.clone(),
     };
@@ -124,6 +205,29 @@ pub async fn serve(
                     outlet.send(Event::Imports { skills, plugins });
                 });
             }
+            Some(
+                command @ (Command::Browse { .. } | Command::Prepare { .. } | Command::PrepareUpdate { .. }),
+            ) => {
+                if let Some(finding) = finding.replace(tokio::spawn(finder.clone().run(command))) {
+                    finding.abort();
+                }
+            }
+            Some(Command::CancelAdding) => {
+                if let Some(finding) = finding.take() {
+                    finding.abort();
+                }
+                *adding(&finder.additions) = None;
+                let paths = paths.clone();
+                tokio::task::spawn_blocking(move || incoming::clean(&paths));
+            }
+            Some(Command::CheckServer { name, work_dir }) => {
+                let shelf = library::Shelf::new(&paths, Path::new(&work_dir));
+                let check = check_server(shelf, name.clone(), client.clone(), outlet.clone());
+                // Só o teste mais recente vale: o servidor pode ter acabado de mudar.
+                if let Some(check) = checking.insert(name, tokio::spawn(check)) {
+                    check.abort();
+                }
+            }
             Some(Command::PermissionResponse {
                 session_id,
                 id,
@@ -141,18 +245,36 @@ pub async fn serve(
             Some(command) => _ = jobs.send(Job::Command(command)),
         }
     }
+    for check in checking.values() {
+        check.abort();
+    }
     // Entra no fim da fila, para não perder o salvamento do último turno.
     _ = jobs.send(Job::Shutdown);
     _ = worker.await;
 }
 
 fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
-    let (skills, plugins, project) = library::list(&paths.library, Path::new(work_dir));
+    let listing = library::list(&library::Shelf::new(paths, Path::new(work_dir)));
     outlet.send(Event::Library {
-        skills,
-        plugins,
-        project,
+        skills: listing.skills,
+        plugins: listing.plugins,
+        servers: listing.servers,
+        project: listing.project,
     });
+}
+
+async fn check_server(mut shelf: library::Shelf, name: String, client: Client, outlet: Outlet) {
+    if !shelf.work_dir.is_dir() {
+        shelf.work_dir = std::env::temp_dir();
+    }
+    let check = async {
+        let spec = library::server(&shelf, &name).context("este servidor não existe mais")?;
+        let server = mcp::Server::connect(&spec, &shelf.work_dir, &client).await?;
+        server.stop().await;
+        anyhow::Ok(server.tools.len())
+    };
+    let result = check.await.map_err(|error| format!("{error:#}"));
+    outlet.send(Event::ServerChecked { name, result });
 }
 
 async fn list_providers(paths: Paths, client: Client, outlet: Outlet) {
@@ -177,6 +299,7 @@ struct Host {
     client: Client,
     store: Store,
     live: Live,
+    additions: Additions,
     /// Conversa aberta na interface. Ociosa, só ela mantém o agente.
     active: String,
     jobs: mpsc::UnboundedSender<Job>,
@@ -218,20 +341,29 @@ impl Host {
         match command {
             Command::ListConversations => self.list(),
             Command::ChangeLibrary { change, work_dir } => {
-                // As ociosas reabrem na próxima mensagem, já com a escolha nova. Fechadas
-                // antes, também soltam os arquivos de um plugin que vai ser removido.
-                for id in self.idle(|conversation| !conversation.entries.is_empty()) {
-                    self.close(&id).await;
-                }
-                for session in self.live().values() {
-                    session.stale.store(true, SeqCst);
-                }
-                let (paths, folder) = (self.paths.clone(), PathBuf::from(&work_dir));
-                let work = move || collection::change(&paths, &folder, change);
-                let saved = tokio::task::spawn_blocking(work).await;
-                // Mesmo com erro: a tela volta a mostrar o que está valendo.
-                list_library(&self.paths, &work_dir, &self.outlet);
-                saved?
+                let folder = PathBuf::from(&work_dir);
+                let work = move |paths: &Paths| collection::change(paths, &folder, change);
+                self.change_library(&work_dir, work).await
+            }
+            Command::ChangeServers { change, work_dir } => {
+                let work = move |paths: &Paths| servers::change(&paths.servers, change);
+                self.change_library(&work_dir, work).await
+            }
+            Command::Install { ticket, work_dir } => {
+                let staged = adding(&self.additions)
+                    .as_mut()
+                    .filter(|adding| adding.ticket == ticket)
+                    .and_then(|adding| adding.staged.take());
+                let installed = match staged {
+                    Some(staged) => {
+                        let work = move |paths: &Paths| incoming::install(paths, &staged);
+                        self.change_library(&work_dir, work).await
+                    }
+                    None => Err(anyhow!("o que foi mostrado não está mais aqui; procure de novo")),
+                };
+                let problem = installed.err().map(|error| format!("{error:#}"));
+                self.outlet.send(Event::Installed { ticket, problem });
+                Ok(())
             }
             Command::StartSession {
                 provider,
@@ -282,9 +414,34 @@ impl Host {
             Command::ListProviders
             | Command::ListLibrary { .. }
             | Command::ListImports
+            | Command::Browse { .. }
+            | Command::Prepare { .. }
+            | Command::PrepareUpdate { .. }
+            | Command::CancelAdding
+            | Command::CheckServer { .. }
             | Command::PermissionResponse { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
         }
+    }
+
+    async fn change_library(
+        &mut self,
+        work_dir: &str,
+        work: impl FnOnce(&Paths) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        // As ociosas reabrem na próxima mensagem, já com a escolha nova. Fechadas antes,
+        // também soltam os arquivos de um plugin que vai ser removido ou trocado.
+        for id in self.idle(|conversation| !conversation.entries.is_empty()) {
+            self.close(&id).await;
+        }
+        for session in self.live().values() {
+            session.stale.store(true, SeqCst);
+        }
+        let paths = self.paths.clone();
+        let saved = tokio::task::spawn_blocking(move || work(&paths)).await;
+        // Mesmo com erro: a tela volta a mostrar o que está valendo.
+        list_library(&self.paths, work_dir, &self.outlet);
+        saved?
     }
 
     fn change_item(&mut self, id: &str, change: impl FnOnce(&mut ConversationItem)) -> Result<()> {

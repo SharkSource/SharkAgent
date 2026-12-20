@@ -51,11 +51,7 @@ impl Generic {
                 serde_json::from_value(saved).context("o histórico salvo desta conversa não pôde ser lido")?
             }
         };
-        let shelf = Shelf {
-            library: config.paths.library,
-            claude: config.paths.claude,
-            work_dir: config.work_dir.clone(),
-        };
+        let shelf = Shelf::new(&config.paths, &config.work_dir);
         let (helpers, servers) = library::kit(&shelf);
         emit(AgentEvent::Session { model: config.model });
         Ok(Arc::new(Self {

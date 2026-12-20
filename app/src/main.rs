@@ -3,6 +3,7 @@
 #![allow(non_snake_case)] // o executável se chama SharkAgent
 
 mod action;
+mod adding;
 mod agent;
 #[cfg(windows)]
 mod caret;

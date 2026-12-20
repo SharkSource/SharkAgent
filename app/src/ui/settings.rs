@@ -1,13 +1,14 @@
-//! Ajustes: aparência e provedores.
+//! Ajustes: a barra de seções, as seções geral e de provedores e os diálogos da janela.
 
 use super::theme::{
     BODY, CAPTION, CODE_FONTS, CORNER, FONTS, MARGIN, PAGE, Palette, card, code_family, face, family, glyph,
     group, icon, icon_button, line, switch, text, with_fallback,
 };
 use super::{Chat, Message};
+use crate::agent::servers::ServerForm;
 use crate::protocol::Provider;
 use crate::settings::{Settings, Theme};
-use crate::state::{Dialog, ProviderForm, State};
+use crate::state::{Dialog, Page, ProviderForm, State};
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -49,13 +50,14 @@ pub fn edit_provider(provider: &Provider) -> ProviderForm {
     }
 }
 
-/// Ações do grupo: verificar os provedores e adicionar um.
-fn actions(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Vec<KeyedView> {
+/// Ações da seção: verificar os provedores e adicionar um.
+pub fn provider_actions(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Vec<KeyedView> {
     let templates = TEMPLATES
         .iter()
         .enumerate()
         .map(|(index, (name, ..))| MenuItem::item(index.to_string(), *name));
     let add = Button::new()
+        .style(ButtonStyle::Accent)
         .automation_name("Adicionar provedor")
         .content("Adicionar")
         .menu(Menu::new(
@@ -79,8 +81,28 @@ fn actions(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Vec
                 .on_click(context.message(Message::Refresh))
                 .tooltip("Verificar de novo"),
         ),
-        keyed("add", add),
+        keyed("add-provider", add),
     ]
+}
+
+/// Leva às seções dos ajustes; as de skills, plugins e servidores estão em `library`.
+pub fn sections(page: &Page, context: &ViewContext<Chat>) -> Border {
+    let items = Page::SECTIONS.iter().map(|(section, name)| {
+        let item = SelectorBarItem::new().text(name).is_selected(section == page);
+        keyed(*name, item)
+    });
+    let choose = |name: Option<Rc<str>>| Message::Section(name.map(|name| name.to_string()));
+    let bar = SelectorBar::new()
+        .automation_name("Seções dos ajustes")
+        .horizontal_alignment(HorizontalAlignment::Left)
+        // O texto da primeira alinha com o título da página.
+        .margin(Thickness::new(-12.0, 0.0, 0.0, 0.0))
+        .keyed_items(items)
+        .on_selected_text_changed(context.callback(choose));
+    Border::new()
+        .max_width(PAGE)
+        .margin(Thickness::new(MARGIN, 0.0, MARGIN, 12.0))
+        .content(bar)
 }
 
 /// Quanto a voz pode falar mais rápido, em porcentagem.
@@ -142,37 +164,6 @@ pub fn view(
             |index| context.message(Message::CodeFont(index)),
         ),
     ));
-    rows.push(keyed(
-        "providers",
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(16.0)
-            .margin(Thickness::new(0.0, 24.0, 0.0, 4.0))
-            .children((
-                StackPanel::new().children((
-                    group("Provedores", 0.0),
-                    text(
-                        "As chaves ficam só neste computador e nunca aparecem em conversas ou logs",
-                        CAPTION,
-                        palette.secondary,
-                    )
-                    .text_wrapping(TextWrapping::Wrap),
-                )),
-                StackPanel::new()
-                    .grid_column(1)
-                    .orientation(Orientation::Horizontal)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .spacing(8.0)
-                    .keyed_children(actions(state, palette, context)),
-            )),
-    ));
-    let providers = state.providers.iter();
-    rows.extend(providers.map(|provider| {
-        keyed(
-            format!("provider:{}", provider.id),
-            provider_card(provider, palette, context),
-        )
-    }));
     rows.push(keyed("voice", group("Voz", 24.0)));
     let read_aloud = switch("Ler respostas em voz alta", state.read_aloud)
         .is_enabled(state.has_voice)
@@ -206,6 +197,30 @@ pub fn view(
             speedup,
         ),
     ));
+    cards(rows)
+}
+
+/// A seção dos provedores.
+pub fn providers(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let intro = "Serviços e programas que respondem às conversas. As chaves ficam só neste computador e nunca aparecem em conversas ou logs";
+    let intro = text(intro, BODY, palette.secondary)
+        .text_wrapping(TextWrapping::Wrap)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 12.0));
+    let mut rows = vec![keyed("intro", intro)];
+    rows.extend(state.providers.iter().map(|provider| {
+        keyed(
+            format!("provider:{}", provider.id),
+            provider_card(provider, palette, context),
+        )
+    }));
+    if state.providers.is_empty() && !state.loading_providers {
+        let empty = "Nenhum provedor. Adicione um para começar a conversar";
+        rows.push(keyed("empty", text(empty, BODY, palette.secondary)));
+    }
+    cards(rows)
+}
+
+fn cards(rows: Vec<KeyedView>) -> Grid {
     Grid::new().children((ScrollView::new().content(
         StackPanel::new()
             .spacing(4.0)
@@ -409,6 +424,23 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
             .content(explain(format!(
                 "A cópia de \"{name}\" na biblioteca do SharkAgent será apagada, com as skills, os agentes e os servidores dele. O original no Claude Code não muda."
             ))),
+        Some(Dialog::RemoveServer(name)) => base
+            .title("Remover servidor?")
+            .primary_button_text("Remover")
+            .is_primary_button_enabled(true)
+            .content(explain(format!(
+                "\"{name}\" e as chaves salvas com ele serão removidos do SharkAgent."
+            ))),
+        Some(Dialog::Server(form)) => {
+            let title = match &form.old {
+                Some(name) => format!("Editar {name}"),
+                None => "Adicionar servidor MCP".to_owned(),
+            };
+            base.title(title)
+                .primary_button_text("Salvar")
+                .is_primary_button_enabled(form.problem().is_none())
+                .content(server_form(form, palette, context))
+        }
         Some(Dialog::Rename { title, .. }) => base
             .title("Renomear conversa")
             .primary_button_text("Salvar")
@@ -431,6 +463,88 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
                 .content(provider_form(form, palette, context))
         }
     }
+}
+
+fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {
+    let mut rows = Vec::new();
+    // Trocar o tipo de um que já existe seria criar outro.
+    if form.old.is_none() {
+        let kind = ComboBox::new()
+            .automation_name("Tipo de servidor")
+            .header("Tipo")
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .items_source(["Programa neste computador", "Endereço na internet"])
+            .selected_index(Some(usize::from(form.remote)))
+            .on_selection_changed(context.callback(Message::ServerKind));
+        rows.push(keyed("kind", kind));
+    }
+    rows.push(keyed(
+        "name",
+        TextBox::new()
+            .automation_name("Nome do servidor")
+            .header("Nome")
+            .placeholder_text("github")
+            .text(&form.name)
+            .on_text_changed(context.callback(|text: Rc<str>| Message::FormName(text.to_string()))),
+    ));
+    let (target, example, fields, each, field, about) = if form.remote {
+        (
+            "Endereço do servidor",
+            "https://servidor/mcp",
+            "Cabeçalhos",
+            "um",
+            "Authorization: Bearer sua-chave",
+            "O servidor recebe o que o agente enviar a ele",
+        )
+    } else {
+        (
+            "Comando",
+            "npx -y @modelcontextprotocol/server-memory",
+            "Variáveis de ambiente",
+            "uma",
+            "API_KEY=sua-chave",
+            "O programa roda com os seus privilégios",
+        )
+    };
+    // O tipo entra na chave: cada um tem os seus campos.
+    rows.push(keyed(
+        target,
+        TextBox::new()
+            .automation_name(target)
+            .header(target)
+            .placeholder_text(example)
+            .text(&form.target)
+            .on_text_changed(context.callback(|text: Rc<str>| Message::FormUrl(text.to_string()))),
+    ));
+    rows.push(keyed(
+        fields,
+        TextBox::new()
+            .automation_name(fields)
+            .header(format!("{fields} ({each} por linha, opcional)"))
+            .placeholder_text(field)
+            .accepts_return(true)
+            .min_height(88.0)
+            .max_height(160.0)
+            .text(&form.fields)
+            .on_text_changed(context.callback(|text: Rc<str>| Message::FormKey(text.to_string()))),
+    ));
+    let saved = if form.old.is_some() {
+        " Os valores já salvos não aparecem; deixe o nome sozinho para manter o valor."
+    } else {
+        ""
+    };
+    let hint = format!("{about}: use só um em que confia. As chaves ficam só neste computador.{saved}");
+    rows.push(keyed(
+        "hint",
+        text(hint, CAPTION, palette.secondary).text_wrapping(TextWrapping::Wrap),
+    ));
+    // Com os campos ainda vazios, apontar o que falta seria cedo demais.
+    let started = !form.name.trim().is_empty() && !form.target.trim().is_empty();
+    if let Some(problem) = form.problem().filter(|_| started) {
+        let problem = text(problem, CAPTION, palette.removed).text_wrapping(TextWrapping::Wrap);
+        rows.push(keyed("problem", problem));
+    }
+    StackPanel::new().spacing(16.0).width(440.0).keyed_children(rows)
 }
 
 fn provider_form(form: &ProviderForm, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {

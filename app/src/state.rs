@@ -1,10 +1,12 @@
 //! Estado da interface, sem nada de WinUI: recebe eventos do agente e ações do
 //! usuário e devolve os comandos a enviar.
 
+use crate::adding::Adding;
 use crate::agent::config::{ProviderEdit, is_valid_url};
+use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Provider, Skill,
-    SkillSource,
+    Command, ConversationItem, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Provider, Server,
+    ServerChange, Skill, SkillSource,
 };
 use crate::voice::script::{self, Part};
 use serde_json::Value;
@@ -21,7 +23,28 @@ pub enum Page {
     Projects,
     Skills,
     Plugins,
+    /// Servidores MCP.
+    Servers,
+    /// Adicionar à biblioteca; veja `crate::adding`.
+    Add,
+    /// A seção geral dos ajustes.
     Settings,
+    Providers,
+}
+
+impl Page {
+    /// As seções dos ajustes, na ordem em que aparecem.
+    pub const SECTIONS: [(Self, &'static str); 5] = [
+        (Self::Settings, "Geral"),
+        (Self::Providers, "Provedores"),
+        (Self::Skills, "Skills"),
+        (Self::Plugins, "Plugins"),
+        (Self::Servers, "MCP"),
+    ];
+
+    pub fn is_section(&self) -> bool {
+        Self::SECTIONS.iter().any(|(page, _)| page == self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -189,6 +212,15 @@ impl ImportForm {
     }
 }
 
+/// Teste de um servidor MCP.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Check {
+    Running,
+    /// Ligou e tem estas ferramentas.
+    Works(usize),
+    Failed(String),
+}
+
 /// Custo aproximado de manter as instruções na conversa, a quatro bytes por token.
 pub fn size_label(bytes: usize) -> String {
     match (bytes / 4 + 500) / 1000 {
@@ -208,6 +240,8 @@ pub enum Dialog {
     Import(ImportForm),
     RemoveSkill(String),
     RemovePlugin { id: String, name: String },
+    Server(ServerForm),
+    RemoveServer(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -231,8 +265,15 @@ pub struct State {
     pub open: HashMap<String, Conversation>,
     pub skills: Vec<Skill>,
     pub plugins: Vec<Plugin>,
+    pub servers: Vec<Server>,
+    /// Último teste de cada servidor, pelo nome.
+    pub checks: HashMap<String, Check>,
     /// Skills que vêm na pasta das próximas conversas.
     pub project: ProjectSkills,
+    /// Adição em andamento, mesmo com outra página na tela.
+    pub adding: Option<Adding>,
+    /// Número da última adição pedida ao agente.
+    pub tickets: u64,
     /// Pasta das próximas conversas.
     pub work_dir: String,
     /// Mensagem da conversa nova.
@@ -316,7 +357,11 @@ impl State {
             open: HashMap::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
+            servers: Vec::new(),
+            checks: HashMap::new(),
             project: ProjectSkills::default(),
+            adding: None,
+            tickets: 0,
             work_dir,
             draft: Draft::default(),
             mention: None,
@@ -356,7 +401,7 @@ impl State {
         Some((provider, provider.models.get(self.model?)?))
     }
 
-    /// As skills que podem ser usadas, por origem: as do usuário, as do projeto e as de cada
+    /// As skills, por origem: as do usuário, as do projeto e as de cada
     /// plugin, com o nome dele.
     pub fn skill_groups(&self) -> Vec<(&str, Vec<&Skill>)> {
         let mut groups: Vec<(&str, Vec<&Skill>)> = vec![("Suas", Vec::new()), ("Do projeto", Vec::new())];
@@ -395,6 +440,44 @@ impl State {
         };
         plugin.on = on;
         self.change_library(LibraryChange::Plugin { id, on })
+    }
+
+    pub fn change_servers(&mut self, change: ServerChange) -> Commands {
+        if let ServerChange::Remove(name) = &change {
+            self.checks.remove(name);
+        }
+        vec![Command::ChangeServers {
+            change,
+            work_dir: self.work_dir.clone(),
+        }]
+    }
+
+    pub fn set_server(&mut self, name: String, on: bool) -> Commands {
+        let server = self.servers.iter_mut().find(|server| server.name == name);
+        // Como em `set_plugin`, o botão avisa também das mudanças do app.
+        let Some(server) = server.filter(|server| server.on != on) else {
+            return Vec::new();
+        };
+        server.on = on;
+        self.change_servers(ServerChange::Switch { name, on })
+    }
+
+    pub fn check_server(&mut self, name: String) -> Commands {
+        self.checks.insert(name.clone(), Check::Running);
+        vec![Command::CheckServer {
+            name,
+            work_dir: self.work_dir.clone(),
+        }]
+    }
+
+    /// Depois de gravar um servidor: atualiza a lista e mostra se ele funciona.
+    pub fn server_saved(&mut self, old: Option<String>, name: String) -> Commands {
+        if let Some(old) = old {
+            self.checks.remove(&old);
+        }
+        let mut commands = self.change_servers(ServerChange::Saved);
+        commands.extend(self.check_server(name));
+        commands
     }
 
     /// Skills da pasta de trabalho à espera de uma resposta: usar ou não.
@@ -497,11 +580,11 @@ impl State {
                     session_id: session_id.clone(),
                 }]
             }
-            Page::Skills | Page::Plugins => vec![Command::ListLibrary {
+            Page::Skills | Page::Plugins | Page::Servers => vec![Command::ListLibrary {
                 work_dir: self.work_dir.clone(),
             }],
-            Page::Settings => self.refresh_providers(),
-            Page::New | Page::Search | Page::Projects => Vec::new(),
+            Page::Providers => self.refresh_providers(),
+            Page::New | Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
         }
     }
 
@@ -621,7 +704,7 @@ impl State {
         let mut found: Vec<_> = self
             .skills
             .iter()
-            .filter(|skill| skill.name.to_lowercase().contains(&typed))
+            .filter(|skill| !skill.off && skill.name.to_lowercase().contains(&typed))
             .collect();
         found.sort_by_key(|skill| !skill.name.to_lowercase().starts_with(&typed));
         found
@@ -983,8 +1066,16 @@ impl State {
             Event::Library {
                 skills,
                 plugins,
+                servers,
                 project,
-            } => (self.skills, self.plugins, self.project) = (skills, plugins, project),
+            } => {
+                (self.skills, self.plugins) = (skills, plugins);
+                (self.servers, self.project) = (servers, project);
+            }
+            Event::ServerChecked { name, result } => {
+                let check = result.map_or_else(Check::Failed, Check::Works);
+                self.checks.insert(name, check);
+            }
             // Quem já saiu da página não quer mais a resposta.
             Event::Imports { skills, plugins } if matches!(self.page, Page::Skills | Page::Plugins) => {
                 self.dialog = Some(Dialog::Import(ImportForm {
@@ -996,6 +1087,10 @@ impl State {
                 }));
             }
             Event::Imports { .. } => {}
+            event @ (Event::Offers { .. }
+            | Event::Review { .. }
+            | Event::AddFailed { .. }
+            | Event::Installed { .. }) => return self.adding_event(event),
             Event::History { item, busy, entries } => self.set_history(item, busy, entries),
             Event::Session {
                 session_id,
@@ -1638,6 +1733,7 @@ mod tests {
         state.event(Event::Library {
             skills: ["kit:revisar", "medir", "revisar"].map(skill).into(),
             plugins: Vec::new(),
+            servers: Vec::new(),
             project: ProjectSkills::default(),
         });
         state
@@ -1689,6 +1785,7 @@ mod tests {
             skills: 1,
             agents: 0,
             servers: 0,
+            origin: String::new(),
         }
     }
 
@@ -1703,6 +1800,7 @@ mod tests {
         state.event(Event::Library {
             skills: vec![skill("kit:medir", Some("kit")), skill("minha", None)],
             plugins: vec![plugin("kit", true)],
+            servers: Vec::new(),
             project: ProjectSkills::default(),
         });
         let groups = state.skill_groups().into_iter();
@@ -1721,11 +1819,48 @@ mod tests {
     }
 
     #[test]
+    fn servers_are_checked_when_saved() {
+        let mut state = ready();
+        let list = |on| Event::Library {
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            servers: vec![Server {
+                name: "conta".into(),
+                plugin: None,
+                on,
+                address: "npx conta".into(),
+            }],
+            project: ProjectSkills::default(),
+        };
+        state.event(list(true));
+        assert_eq!(state.set_server("conta".into(), false).len(), 1);
+        assert!(
+            state.set_server("conta".into(), false).is_empty(),
+            "o aviso do próprio botão não repete o pedido"
+        );
+        state.checks.insert("antigo".into(), Check::Works(1));
+        let commands = state.server_saved(Some("antigo".into()), "conta".into());
+        assert!(matches!(
+            &commands[..],
+            [Command::ChangeServers { change: ServerChange::Saved, .. }, Command::CheckServer { name, .. }] if name == "conta"
+        ));
+        assert_eq!(state.checks, HashMap::from([("conta".into(), Check::Running)]));
+        state.event(Event::ServerChecked {
+            name: "conta".into(),
+            result: Ok(2),
+        });
+        assert_eq!(state.checks["conta"], Check::Works(2));
+        state.change_servers(ServerChange::Remove("conta".into()));
+        assert!(state.checks.is_empty());
+    }
+
+    #[test]
     fn folder_skills_wait_for_an_answer() {
         let mut state = ready();
         let project = |allowed| Event::Library {
             skills: Vec::new(),
             plugins: Vec::new(),
+            servers: Vec::new(),
             project: ProjectSkills {
                 names: vec!["local".into()],
                 allowed,

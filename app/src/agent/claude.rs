@@ -90,11 +90,7 @@ impl Claude {
         if config.model != "default" {
             command.arg(format!("--model={}", config.model));
         }
-        let shelf = Shelf {
-            library: config.paths.library,
-            claude: config.paths.claude,
-            work_dir: config.work_dir,
-        };
+        let shelf = Shelf::new(&config.paths, &config.work_dir);
         // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
         let delivery = library::delivery(&shelf);
         command
@@ -103,9 +99,12 @@ impl Claude {
             // Senão, a conversa retomada repetiria as instruções da primeira mensagem, e
             // ativar uma skill no projeto só valeria nas conversas novas.
             .arg("--system-prompt-snapshot=off");
-        for folder in &delivery.folders {
-            let mut option = std::ffi::OsString::from("--plugin-dir=");
-            option.push(folder);
+        let folders = delivery.folders.iter().map(|folder| ("--plugin-dir=", folder));
+        // Pelo arquivo: na linha de comando, as chaves ficariam à vista de outros programas.
+        let servers = delivery.servers.iter().map(|file| ("--mcp-config=", file));
+        for (name, path) in folders.chain(servers) {
+            let mut option = std::ffi::OsString::from(name);
+            option.push(path);
             command.arg(option);
         }
         let session_id = saved.clone().unwrap_or_else(uuid);

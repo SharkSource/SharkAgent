@@ -1,5 +1,5 @@
-//! Cliente do Model Context Protocol: fala com os servidores que os plugins trazem,
-//! por um processo local ou por HTTP, e usa as ferramentas deles.
+//! Cliente do Model Context Protocol: fala com os servidores do usuário e dos plugins, por
+//! um processo local ou por HTTP, e usa as ferramentas deles.
 
 use super::models::{Events, http_error, network_error};
 use super::secrets;
@@ -22,11 +22,11 @@ const VERSION: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Como o plugin declara o servidor.
+/// Como o servidor foi declarado.
 pub struct Spec {
     pub name: String,
     pub config: Value,
-    /// Pasta do plugin.
+    /// Pasta do plugin; vazia em um servidor do usuário.
     pub root: PathBuf,
 }
 
@@ -164,10 +164,7 @@ fn open(spec: &Spec, work_dir: &Path, client: &Client) -> Result<Wire> {
         let fields = config[field].as_object().into_iter().flatten();
         let fields = fields.map(|(name, value)| {
             let value = fill(value)?;
-            secrets::register(&value);
-            if let Some((_, token)) = value.split_once(' ') {
-                secrets::register(token);
-            }
+            secrets::register_field(name, &value);
             Ok((name.clone(), value))
         });
         fields.collect()
