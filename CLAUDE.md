@@ -25,6 +25,7 @@ cargo test -- --ignored --nocapture real_comparison  # texto falado x texto ente
 cargo build --release                          # target\release\SharkAgent.exe
 ```
 
+- **Versão para outras máquinas:** uma tag `v…` igual à `version` do `Cargo.toml` roda `.github/workflows/publish.yml`, que empacota (`tools/package.ps1`), testa a instalação em máquinas limpas e publica. `SHARKAGENT_PACKAGE` faz o `build.rs` levar o Windows App Runtime junto; sem ela, o app usa o instalado. Os modelos de voz e de ditado não vão no pacote: o instalador (`installer/sharkagent.iss`) os baixa, presos a uma revisão e a uma soma. Trocar um modelo exige mudar a lista lá e no README.
 - O build de release falha enquanto o `SharkAgent.exe` gerado estiver aberto. Ao abrir uma versão nova, feche antes a janela anterior.
 - Para testar sem tocar nos dados reais, aponte `SHARKAGENT_CONFIG` para outro `providers.json`: as conversas, o `settings.json`, o log, a biblioteca (`library`) e as pastas `voice` e `dictation` (modelos) ficam ao lado dele. `CLAUDE_CONFIG_DIR` muda a pasta de onde se importam skills e plugins.
 - Em debug, `SHARKAGENT_MICROPHONE` põe um arquivo (16 bits, 16 kHz, sem cabeçalho) no lugar do microfone da conversa por voz, para testar a janela.

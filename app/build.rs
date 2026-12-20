@@ -1,5 +1,6 @@
-//! Embute `assets/shark.ico` no executável. O arquivo .res é montado aqui, para
-//! não depender do `rc.exe` nem de outro crate.
+//! Embute `assets/shark.ico` no executável. O arquivo .res é montado aqui, para não
+//! depender do `rc.exe` nem de outro crate. Ao empacotar (`tools/package.ps1`), põe também o
+//! Windows App Runtime ao lado do executável, para ele não precisar estar instalado.
 
 use std::{env, fs, path::Path};
 
@@ -13,6 +14,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/shark.ico");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
+    }
+    println!("cargo:rerun-if-env-changed=SHARKAGENT_PACKAGE");
+    if env::var_os("SHARKAGENT_PACKAGE").is_some() {
+        windows_reactor_setup::as_self_contained();
     }
     let icon = fs::read("assets/shark.ico").expect("assets/shark.ico");
     let file = Path::new(&env::var("OUT_DIR").expect("OUT_DIR")).join("shark.res");

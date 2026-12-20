@@ -3,6 +3,19 @@
 Cliente desktop de IA para programação, para uso pessoal, com vários provedores:
 Claude, OpenAI, Gemini e modelos locais (Ollama, LM Studio etc.).
 
+## Instalação
+
+Baixe o `sharkagent-…-instalador.exe` na [página de versões](https://github.com/SharkSource/SharkAgent/releases)
+e abra-o. Serve para Windows 10 (1809) ou 11 de 64 bits, não pede administrador e não precisa de
+nada instalado antes. A opção **Voz e ditado** baixa os modelos do Hugging Face (1,5 GB); para
+incluí-los depois, abra o instalador de novo. O `.zip` é o mesmo app, sem instalação nem voz.
+
+O programa não tem assinatura digital, então o Windows pode exibir um aviso na primeira vez. Para usar
+o Claude, instale também o Claude Code. Atualizar é abrir o instalador da versão nova; desinstalar
+mantém as conversas e as configurações, a não ser que você peça para apagá-las.
+
+## Código
+
 Tudo em Rust, em um só executável:
 
 ```
@@ -51,9 +64,9 @@ app/src/
 └── terminal.rs       abre um console quando o .exe não tem um
 ```
 
-## Requisitos
+## Para desenvolver
 
-- Windows 11 com o Windows App Runtime 2.x
+- Windows com o Windows App Runtime 2.x, que só a versão empacotada leva junto
 - Rust com a toolchain MSVC
 - Para o Claude: Claude Code instalado, com login feito ou `apiKey` no `providers.json`
 
@@ -68,9 +81,20 @@ cargo run -- --console --provider ollama --model qwen3 C:\caminho\do\projeto
 
 Sem a pasta, a janela usa a da última conversa, e o modo console, a atual. No console, `/ajuda` lista os comandos.
 
-Para distribuir, bastam o `SharkAgent.exe` e o `DirectML.dll` gerados por `cargo build --release`,
-na mesma pasta. Nesse modo,
-o diagnóstico vai para `%APPDATA%\SharkAgent\sharkagent.log`, refeito a cada execução.
+Em um `cargo build --release`, o diagnóstico vai para `%APPDATA%\SharkAgent\sharkagent.log`, refeito a cada execução.
+
+### Publicar uma versão
+
+Mude a `version` no `app/Cargo.toml`, faça o commit e envie uma tag com o mesmo número:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+O GitHub testa o código, gera o zip e o instalador (`tools/package.ps1` e `installer/sharkagent.iss`), instala,
+abre, atualiza e desinstala em duas máquinas limpas (`tools/test-installer.ps1`) e só então publica.
+Iniciado à mão, o fluxo **Publicar** faz tudo, menos publicar.
 
 ## Configuração
 
@@ -149,8 +173,8 @@ Tudo roda neste computador: o texto em códigos de fala no processador, o som na
 vídeo, por DirectML. O modelo ocupa 800 MB em disco e cerca de 1,2 GB de memória. Ele abre
 junto com o app, para a primeira leitura não esperar, e sai da memória após meia hora sem uso. Um programa pesado aberto, como um jogo, atrasa a voz.
 
-Sem os arquivos do modelo em `%APPDATA%\SharkAgent\voice`, o botão não aparece. Eles são o
-Chatterbox multilíngue v3 em ONNX:
+O instalador baixa os arquivos do modelo para `%APPDATA%\SharkAgent\voice`; sem eles, o botão não
+aparece. Eles são o Chatterbox multilíngue v3 em ONNX:
 
 | Origem, no Hugging Face | Arquivos |
 | --- | --- |
@@ -163,7 +187,8 @@ O microfone da caixa de mensagem, ou `Ctrl+R`, começa a ouvir. `Enter` ou o mes
 termina, e o texto, já pontuado, aparece na caixa para revisar e enviar; `Esc` descarta. A
 gravação para sozinha em cinco minutos. O áudio não é salvo nem sai deste computador.
 
-Sem os arquivos em `%APPDATA%\SharkAgent\dictation` (670 MB), o botão não aparece. Eles vêm de
+O instalador baixa os arquivos para `%APPDATA%\SharkAgent\dictation` (670 MB); sem eles, o botão não
+aparece. Eles vêm de
 `istupakov/parakeet-tdt-0.6b-v3-onnx`, no Hugging Face: `vocab.txt`, `nemo128.onnx`,
 `encoder-model.int8.onnx` e `decoder_joint-model.int8.onnx`. O modelo é o Parakeet TDT 0.6B v3,
 da NVIDIA (CC BY 4.0), e roda em processadores de qualquer marca.

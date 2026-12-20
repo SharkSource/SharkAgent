@@ -171,7 +171,7 @@ pub fn view(
     let about = if state.has_voice {
         "Lê cada resposta enquanto ela é escrita, menos os trechos de código. O texto não sai deste computador"
     } else {
-        "O modelo de voz não está na pasta voice, ao lado do providers.json"
+        "O modelo não está neste computador. Para baixá-lo, abra o instalador de novo e marque \"Voz e ditado\""
     };
     rows.push(keyed(
         "read-aloud",
