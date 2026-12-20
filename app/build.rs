@@ -19,6 +19,10 @@ fn main() {
     if env::var_os("SHARKAGENT_PACKAGE").is_some() {
         windows_reactor_setup::as_self_contained();
     }
+    // O windows-reactor usa esta biblioteca, que só existe no Windows 11, para achar o App Runtime
+    // instalado. Carregada só na hora do uso, ela não impede o app empacotado de abrir no 10.
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:api-ms-win-appmodel-runtime-l1-1-5.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     let icon = fs::read("assets/shark.ico").expect("assets/shark.ico");
     let file = Path::new(&env::var("OUT_DIR").expect("OUT_DIR")).join("shark.res");
     fs::write(&file, resources(&icon)).expect("shark.res");

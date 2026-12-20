@@ -43,8 +43,7 @@ function Open-App([string] $picture) {
     $window = Start-Process $program -PassThru
     $opened = Wait-Until 90 { $window.Refresh(); $window.HasExited -or $window.MainWindowHandle -ne 0 }
     if ($window.HasExited) { Get-Content "$data\sharkagent.log" -ErrorAction SilentlyContinue | Write-Host }
-    Confirm-That 'a janela abriu' ($opened -and -not $window.HasExited)
-    Start-Sleep -Seconds 5
+    if ($opened) { Start-Sleep -Seconds 5 }
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     try {
         $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -52,6 +51,8 @@ function Open-App([string] $picture) {
         [Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
         $image.Save((Join-Path $PWD $picture))
     } catch { Write-Host "sem captura: $_" }
+    # Depois da captura, que mostra o aviso do Windows quando ele se recusa a abrir o programa.
+    Confirm-That 'a janela abriu' ($opened -and -not $window.HasExited)
     $window.Refresh()
     Confirm-That 'continua aberta' (-not $window.HasExited)
     $window
