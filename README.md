@@ -1,4 +1,9 @@
-# SharkAgent
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="app/assets/shark-nome-escuro.svg">
+    <img src="app/assets/shark-nome.svg" width="473" alt="SharkAgent">
+  </picture>
+</h1>
 
 Cliente desktop de IA para programação, para uso pessoal, com vários provedores:
 Claude, OpenAI, Gemini e modelos locais (Ollama, LM Studio etc.).
@@ -315,3 +320,8 @@ cargo test -- --ignored real_preparation   # gera uma frase com o modelo de voz,
 cargo test -- --ignored real_transcription # o ditado transcreve a voz do app, sem som
 cargo clippy --all-targets
 ```
+
+## Licença
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): uso, cópia e mudanças livres para fins não comerciais. As bibliotecas usadas
+e os modelos de voz têm as próprias licenças. O SharkAgent não tem vínculo com os provedores de IA citados.
