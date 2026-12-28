@@ -45,10 +45,18 @@ Name: "area"; Description: "Criar um atalho na área de trabalho"; Flags: unchec
 [Files]
 Source: "{#Packages}\x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; Até a 0.1.1, o atalho ficava fora da pasta SharkApps.
+[InstallDelete]
+Type: files; Name: "{userprograms}\SharkAgent.lnk"
+
 ; Sem uma conversa anterior, o app começa na pasta de onde foi aberto.
 [Icons]
-Name: "{userprograms}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"
+Name: "{userprograms}\SharkApps\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"
 Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Tasks: area
+
+; Fica quando ainda há outro app nela.
+[UninstallDelete]
+Type: dirifempty; Name: "{userprograms}\SharkApps"
 
 [Run]
 Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent

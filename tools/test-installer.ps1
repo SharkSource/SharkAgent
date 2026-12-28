@@ -14,7 +14,9 @@ if (-not $env:CI) { throw 'Este teste desinstala o SharkAgent. Para rodá-lo mes
 $app = "$env:LOCALAPPDATA\Programs\SharkAgent"
 $data = "$env:APPDATA\SharkAgent"
 $program = "$app\SharkAgent.exe"
-$shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\SharkAgent.lnk"
+$programs = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+$shortcut = "$programs\SharkApps\SharkAgent.lnk"
+$oldShortcut = "$programs\SharkAgent.lnk" # onde ficava até a 0.1.1
 $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 if ((Test-Path $app) -or (Test-Path $data)) { throw 'O SharkAgent já foi usado nesta máquina.' }
 
@@ -71,10 +73,12 @@ if ($Voice) {
     New-Item -ItemType Directory $data | Out-Null
     '{"read_aloud": true}' | Set-Content "$data\settings.json"
 }
+New-Item -ItemType File -Force $oldShortcut | Out-Null
 Install-App ($Voice ? 'voz' : '')
 Confirm-That 'o executável é o do pacote' ((Get-FileHash $program).Hash -eq (Get-FileHash "$temporary\SharkAgent.exe").Hash)
 Confirm-That 'licenças instaladas' (Test-Path "$app\LICENCAS-DE-TERCEIROS.txt")
-Confirm-That 'atalho no Menu Iniciar' (Test-Path $shortcut)
+Confirm-That 'atalho no Menu Iniciar, na pasta SharkApps' (Test-Path $shortcut)
+Confirm-That 'o atalho antigo saiu' (-not (Test-Path $oldShortcut))
 
 $window = Open-App 'janela.png'
 # O que não é do Windows tem de vir da pasta do app, e não de algo que só esta máquina tenha.
@@ -103,7 +107,7 @@ $before = @(Get-ChildItem $data -Recurse -File).Count
 $process = Start-Process "$app\unins000.exe" -ArgumentList $silent -PassThru -Wait
 Confirm-That "desinstalação terminou com código $($process.ExitCode)" ($process.ExitCode -eq 0)
 Confirm-That 'o programa foi fechado e removido' (Wait-Until 30 { $window.HasExited -and -not (Test-Path $app) })
-Confirm-That 'atalho removido' (Wait-Until 10 { -not (Test-Path $shortcut) })
+Confirm-That 'atalho e pasta removidos' (Wait-Until 10 { -not (Test-Path (Split-Path $shortcut)) })
 Confirm-That 'os dados do usuário ficaram' (@(Get-ChildItem $data -Recurse -File).Count -ge $before)
 
 Remove-Item $temporary -Recurse -Force
