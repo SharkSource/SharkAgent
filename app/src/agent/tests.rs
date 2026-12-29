@@ -494,6 +494,27 @@ async fn settings_change_only_what_was_edited() {
     assert_eq!(ids, ["open-ai", "open-ai-2"]);
     assert_eq!(saved[5].api_key.as_deref(), Some("sk-outra-chave-secreta"));
 
+    #[cfg(windows)]
+    {
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !file.contains("sk-outra") && !file.contains(API_KEY),
+            "chave sem cifra"
+        );
+        // Colada à mão, vale na hora e é cifrada na primeira leitura.
+        let mut json: Value = serde_json::from_str(&file).unwrap();
+        json["providers"][0]["apiKey"] = "sk-colada-no-arquivo".into();
+        // A de outro computador não abre: é como não ter chave.
+        json["providers"][1]["apiKey"] = "dpapi:00ff".into();
+        std::fs::write(&path, json.to_string()).unwrap();
+        for _ in 0..2 {
+            let saved = config::load(&path).unwrap();
+            assert_eq!(saved[0].api_key.as_deref(), Some("sk-colada-no-arquivo"));
+            assert_eq!(saved[1].api_key, None);
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-colada"));
+        }
+    }
+
     config::remove(&path, "open-ai-2").unwrap();
     fixture.send(Command::ListProviders);
     let items = fixture

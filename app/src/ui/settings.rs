@@ -206,10 +206,12 @@ pub fn view(
     )
     .is_enabled(update::is_installed())
     .on_toggled(context.callback(Message::AutoUpdate));
-    rows.push(keyed(
-        "auto-update",
-        setting(palette, "Atualizar sozinho", update::explanation(), alone),
-    ));
+    if !update::is_from_store() {
+        rows.push(keyed(
+            "auto-update",
+            setting(palette, "Atualizar sozinho", update::explanation(), alone),
+        ));
+    }
     let check = Button::new()
         .is_enabled(!news.is_busy())
         .on_click(context.message(Message::Update))

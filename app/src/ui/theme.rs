@@ -184,6 +184,7 @@ pub mod glyph {
     pub const SEND: &str = "\u{E724}";
     pub const STOP: &str = "\u{E71A}";
     pub const LISTEN: &str = "\u{E767}";
+    pub const REPORT: &str = "\u{E7C1}";
     pub const MICROPHONE: &str = "\u{E720}";
     pub const TALK: &str = "\u{E95B}";
     pub const READ: &str = "\u{E8A5}";
