@@ -18,6 +18,7 @@ use crate::dictation::{Control, Heard, Listener};
 use crate::protocol::{Command, Event, LibraryChange, ServerChange};
 use crate::settings::{Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Link, Page, Reading, State, Talk};
+use crate::update;
 use crate::voice::Narrator;
 use crate::voice::script::Part;
 use std::rc::Rc;
@@ -85,6 +86,7 @@ struct Chat {
     hovered_tab: Option<Page>,
     /// Modelos de letra e de letra do código à mostra nos ajustes.
     open_fonts: [bool; 2],
+    update: update::State,
     /// Identificador da janela no Windows; zero até ela existir.
     window: isize,
     refs: chat::Refs,
@@ -195,6 +197,10 @@ enum Message {
     ReadAloud(bool),
     /// Posição em `settings::SPEEDUPS`.
     VoiceSpeedup(Option<usize>),
+    AutoUpdate(bool),
+    /// O botão da atualização, que procura, baixa ou abre a página.
+    Update,
+    Updated(update::State),
     Library(LibraryChange),
     /// Plugin e se deve ficar ligado.
     SetPlugin(String, bool),
@@ -439,6 +445,7 @@ impl Component for Chat {
             tab_timer: None,
             hovered_tab: None,
             open_fonts: [false; 2],
+            update: update::State::default(),
             window: 0,
             scroll_timer: None,
             refs: chat::Refs {
@@ -680,7 +687,14 @@ impl Component for Chat {
                 Some(adding) => adding::view(adding, palette, context),
                 None => Grid::new(),
             },
-            Page::Settings => settings::view(state, &self.settings, self.open_fonts, palette, context),
+            Page::Settings => settings::view(
+                state,
+                &self.settings,
+                self.open_fonts,
+                &self.update,
+                palette,
+                context,
+            ),
             Page::Providers => settings::providers(state, palette, context),
         };
         let sections = state.page.is_section();
@@ -1200,6 +1214,14 @@ impl Chat {
                 let speedup = settings::SPEEDUPS[index.min(settings::SPEEDUPS.len() - 1)];
                 self.change_settings(|settings| settings.voice_speedup = speedup);
             }
+            Message::AutoUpdate(on) => self.change_settings(|settings| settings.updates_off = !on),
+            Message::Update => {
+                let news = context.completion();
+                self.update = self
+                    .update
+                    .act(move |state| _ = news.clone().complete(Message::Updated(state)));
+            }
+            Message::Updated(state) => self.update = state,
             Message::Theme(Some(index)) => {
                 let theme = [Theme::System, Theme::Light, Theme::Dark][index.min(2)];
                 self.change_settings(|settings| settings.theme = theme);

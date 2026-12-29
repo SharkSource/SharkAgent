@@ -33,6 +33,8 @@ pub struct Settings {
     pub read_aloud: bool,
     /// Quanto a voz fala mais rápido que o normal, em porcentagem.
     pub voice_speedup: u32,
+    /// O usuário não quer que o app se atualize sozinho.
+    pub updates_off: bool,
 }
 
 fn path() -> PathBuf {

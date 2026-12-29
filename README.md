@@ -16,8 +16,11 @@ nada instalado antes. A opção **Voz e ditado** baixa os modelos do Hugging Fac
 incluí-los depois, abra o instalador de novo. O `.zip` é o mesmo app, sem instalação nem voz.
 
 O programa não tem assinatura digital, então o Windows pode exibir um aviso na primeira vez. Para usar
-o Claude, instale também o Claude Code. Atualizar é abrir o instalador da versão nova; desinstalar
-mantém as conversas e as configurações, a não ser que você peça para apagá-las.
+o Claude, instale também o Claude Code. Desinstalar mantém as conversas e as configurações, a não ser que
+você peça para apagá-las.
+
+O app se atualiza sozinho: procura a versão nova no GitHub uma vez por dia, confere a soma do que baixou
+e instala quando está fechado. Dá para desligar nos **Ajustes**. A cópia do `.zip` não se atualiza sozinha.
 
 ## Código
 
@@ -59,6 +62,7 @@ app/src/
 ├── action.rs         traduz chamadas de ferramenta: verbo, alvo, alteração
 ├── diff.rs           comparação linha a linha
 ├── markdown.rs       leitura das respostas
+├── update.rs         atualização do app pelo GitHub
 ├── settings.rs       tema, letras, lateral, abas, voz e últimas escolhas
 ├── picker.rs         seletor de pastas e arquivos do Windows
 ├── caret.rs          cursor do campo de texto
@@ -221,7 +225,7 @@ Plugins dos **Ajustes**:
   página, inclusive o de uma pasta dentro dele) ou em uma pasta do computador. Você marca o que quer,
   confere os arquivos e o que eles podem executar, e só então instala. Tudo chega desligado.
 
-Nada se atualiza sozinho. No menu do item, **Buscar atualização** traz a versão nova da mesma origem
+Nenhuma skill ou plugin se atualiza sozinho. No menu do item, **Buscar atualização** traz a versão nova da mesma origem
 e mostra o que muda antes de trocar; suas escolhas continuam. O que você alterou à mão nos arquivos da
 biblioteca aparece como diferença e se perde se você confirmar.
 

@@ -9,6 +9,7 @@ use crate::agent::servers::ServerForm;
 use crate::protocol::Provider;
 use crate::settings::{Settings, Theme};
 use crate::state::{Dialog, Page, ProviderForm, State};
+use crate::update;
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -113,6 +114,7 @@ pub fn view(
     state: &State,
     settings: &Settings,
     open_fonts: [bool; 2],
+    news: &update::State,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Grid {
@@ -196,6 +198,28 @@ pub fn view(
             "Vale a partir da próxima leitura",
             speedup,
         ),
+    ));
+    rows.push(keyed("version", group("Versão", 24.0)));
+    let alone = switch(
+        "Atualizar sozinho",
+        !settings.updates_off && update::is_installed(),
+    )
+    .is_enabled(update::is_installed())
+    .on_toggled(context.callback(Message::AutoUpdate));
+    rows.push(keyed(
+        "auto-update",
+        setting(palette, "Atualizar sozinho", update::explanation(), alone),
+    ));
+    let check = Button::new()
+        .is_enabled(!news.is_busy())
+        .on_click(context.message(Message::Update))
+        .content(news.button());
+    let about = news
+        .text()
+        .unwrap_or_else(|| "Instalada neste computador".to_owned());
+    rows.push(keyed(
+        "update",
+        setting(palette, &format!("SharkAgent {}", update::CURRENT), &about, check),
     ));
     cards(rows)
 }

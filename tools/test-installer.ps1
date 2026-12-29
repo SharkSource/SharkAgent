@@ -103,12 +103,15 @@ Confirm-That "a atualização fechou a janela e levou $([int] $clock.Elapsed.Tot
 $window = Open-App 'janela-atualizada.png'
 
 # Continua aberta de propósito: o desinstalador precisa fechá-la.
-$before = @(Get-ChildItem $data -Recurse -File).Count
+# O que a atualização baixou não conta: sai junto com o programa.
+$count = { @(Get-ChildItem $data -Recurse -File | Where-Object FullName -NotLike "$data\update\*").Count }
+$before = & $count
 $process = Start-Process "$app\unins000.exe" -ArgumentList $silent -PassThru -Wait
 Confirm-That "desinstalação terminou com código $($process.ExitCode)" ($process.ExitCode -eq 0)
 Confirm-That 'o programa foi fechado e removido' (Wait-Until 30 { $window.HasExited -and -not (Test-Path $app) })
 Confirm-That 'atalho e pasta removidos' (Wait-Until 10 { -not (Test-Path (Split-Path $shortcut)) })
-Confirm-That 'os dados do usuário ficaram' (@(Get-ChildItem $data -Recurse -File).Count -ge $before)
+Confirm-That 'os dados do usuário ficaram' ((& $count) -ge $before)
+Confirm-That 'o instalador baixado saiu' (-not (Test-Path "$data\update"))
 
 Remove-Item $temporary -Recurse -Force
 Write-Host 'instalador aprovado'

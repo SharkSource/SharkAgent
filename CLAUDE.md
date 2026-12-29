@@ -51,6 +51,7 @@ console.rs ◀───────────────Event──── (Ou
 - **`dictation.rs` grava e transcreve**; o texto vai para o rascunho de onde o ditado começou. Os modelos dos dois abrem por `onnx.rs`, que guarda duas armadilhas: o ONNX Runtime só aceita um ambiente por processo, e sem `with_precise_qmm` um modelo de 8 bits devolve lixo em processadores sem VNNI, como o desta máquina. Som e microfone rodam sempre em thread própria: as do `spawn_background` podem ter o COM em um modo que o `cpal` não aceita.
 - **A conversa por voz junta os dois:** `Listener::converse` mantém o microfone aberto, `hearing.rs` decide pelo volume quando há fala (e desconta o eco da voz do app), e `State::said` envia o texto, interrompendo o agente se preciso. Enquanto alguém fala a leitura fica em pausa (`Narrator::pause`), e retoma se não eram palavras. A voz nunca concede permissões.
 - **`state.rs` é a interface sem WinUI:** métodos recebem eventos ou ações e devolvem os `Commands` a enviar. Lógica nova de tela entra ali, onde dá para testar; `ui/` só desenha e encaminha. Cores, medidas e peças comuns ficam em `ui/theme.rs`.
+- **`update.rs` atualiza o app.** Uma vez por dia o app abre outro processo dele mesmo (`--atualizar`), sem janela, que baixa o instalador do GitHub, confere a soma e espera todos os SharkAgent fecharem para instalar. O instalador e o app conversam por arquivos na pasta `update` (`instalando`, `reabrir`). O desenho é o mesmo dos outros SharkApps.
 
 ## Regras que o código precisa manter
 

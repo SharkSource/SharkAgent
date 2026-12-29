@@ -34,6 +34,8 @@ mod terminal;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod voice;
 
 use anyhow::{Context, Result, bail};
@@ -74,6 +76,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if update::start() {
+        return Ok(());
+    }
     let args = parse_args(std::env::args().skip(1));
     let console = cfg!(not(windows)) || args.as_ref().map_or(true, |a| a.console || a.help);
     #[cfg(windows)]
@@ -112,6 +118,8 @@ fn main() -> Result<()> {
         };
         runtime.block_on(console::run(agent.tx, agent.rx, options));
     } else {
+        #[cfg(windows)]
+        update::watch();
         #[cfg(windows)]
         ui::run(agent.tx, agent.rx, work_dir, settings)?;
     }

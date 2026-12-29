@@ -57,9 +57,12 @@ Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: 
 ; Fica quando ainda há outro app nela.
 [UninstallDelete]
 Type: dirifempty; Name: "{userprograms}\SharkApps"
+; O instalador que a atualização baixou.
+Type: filesandordirs; Name: "{userappdata}\SharkAgent\update"
 
 [Run]
 Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SharkAgent.exe"; Parameters: "{code:OQueAbrir}"; WorkingDir: "{userdocs}"; Flags: nowait skipifnotsilent; Check: PediuParaAbrir
 
 [Code]
 const
@@ -124,6 +127,42 @@ begin
   Baixar(Ditado, 'dictation', 'encoder-model.int8.onnx', 'e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642');
 end;
 
+{ O app aberto no meio da troca vê o aviso "instalando", deixa em "reabrir" o que era para abrir e sai;
+  veja app\src\update.rs. }
+function Atualizacao(Nome: String): String;
+begin
+  Result := ExpandConstant('{userappdata}\SharkAgent\update\') + Nome;
+end;
+
+function PediuParaAbrir: Boolean;
+begin
+  DeleteFile(Atualizacao('instalando'));
+  Result := (ExpandConstant('{param:ABRIR|0}') = '1') or FileExists(Atualizacao('reabrir'));
+end;
+
+function OQueAbrir(Parametro: String): String;
+var
+  Texto: AnsiString;
+begin
+  Result := '';
+  if LoadStringFromFile(Atualizacao('reabrir'), Texto) then
+    Result := UTF8Decode(Texto);
+  DeleteFile(Atualizacao('reabrir'));
+end;
+
+procedure DeinitializeSetup;
+begin
+  DeleteFile(Atualizacao('instalando'));
+  DeleteFile(Atualizacao('reabrir'));
+end;
+
+procedure AvisarOApp;
+begin
+  DeleteFile(Atualizacao('reabrir'));
+  ForceDirectories(Atualizacao(''));
+  SaveStringToFile(Atualizacao('instalando'), '', False);
+end;
+
 { Sem os modelos o app funciona, só que calado: a falha não precisa impedir a instalação. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -131,7 +170,10 @@ var
 begin
   Result := '';
   if not WizardIsTaskSelected('voz') then
+  begin
+    AvisarOApp;
     Exit;
+  end;
   Motivo := '';
   Pagina.Show;
   try
@@ -144,10 +186,15 @@ begin
     Pagina.Hide;
   end;
   if Motivo = '' then
+  begin
+    AvisarOApp;
     Exit;
+  end;
   Log('Modelos: ' + Motivo);
   if SuppressibleMsgBox('A voz e o ditado não foram baixados por inteiro: ' + Motivo + #13#10#13#10 + 'Instalar o SharkAgent sem eles? Para tentar de novo depois, abra este instalador outra vez; o que já foi baixado é aproveitado.', mbConfirmation, MB_YESNO, IDNO) <> IDYES then
-    Result := 'Os modelos de voz não foram baixados. Tente de novo ou volte e desmarque "Voz e ditado".';
+    Result := 'Os modelos de voz não foram baixados. Tente de novo ou volte e desmarque "Voz e ditado".'
+  else
+    AvisarOApp;
 end;
 
 { Primeiro pede para a janela fechar, para o app gravar o que falta; depois encerra. }
