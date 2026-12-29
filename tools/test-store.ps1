@@ -61,6 +61,8 @@ $botoes = [Windows.Automation.PropertyCondition]::new(
 $achados = Esperar 20 { $b = $janela.FindAll('Descendants', $botoes); if ($b.Count -gt 3) { $b } }
 Conferir "a interface apareceu, com $($achados.Count) botões" $achados
 Start-Sleep 3
+$textos = $janela.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
+Conferir 'a pasta de trabalho não é a do Windows' (-not ($textos -match 'system32'))
 $tela = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 $foto = [Drawing.Bitmap]::new($tela.Width, $tela.Height)
 [Drawing.Graphics]::FromImage($foto).CopyFromScreen($tela.Location, [Drawing.Point]::Empty, $tela.Size)

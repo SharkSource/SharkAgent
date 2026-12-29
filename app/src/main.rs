@@ -39,7 +39,7 @@ mod update;
 mod voice;
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
 Uso: SharkAgent [--console] [--provider ID] [--model MODELO] [PASTA]
@@ -75,6 +75,29 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     Ok(parsed)
 }
 
+/// O Windows abre o app pelo menu Iniciar na pasta do sistema (versão da loja) ou na do próprio programa.
+/// Nenhuma das duas é lugar de trabalhar: nesses casos, começa na pasta do usuário.
+fn first_folder(current: PathBuf, console: bool) -> PathBuf {
+    let env = |name| std::env::var_os(name).map(PathBuf::from);
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let foreign = [env("SystemRoot"), program]
+        .into_iter()
+        .flatten()
+        .any(|f| is_inside(&current, &f));
+    match env("USERPROFILE") {
+        Some(home) if !console && foreign && home.is_dir() => home,
+        _ => current,
+    }
+}
+
+/// Compara sem diferenciar maiúsculas, como o Windows.
+fn is_inside(folder: &Path, parent: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(folder).starts_with(lower(parent))
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     if update::start() {
@@ -96,7 +119,7 @@ fn main() -> Result<()> {
     let last = Some(PathBuf::from(&settings.work_dir)).filter(|folder| !console && folder.is_dir());
     let work_dir = match args.work_dir.or(last) {
         Some(folder) => folder,
-        None => std::env::current_dir()?,
+        None => first_folder(std::env::current_dir()?, console),
     };
     let work_dir = std::path::absolute(work_dir)?.to_string_lossy().into_owned();
 
@@ -141,6 +164,19 @@ mod tests {
         assert!(args.console);
         assert_eq!(args.provider.as_deref(), Some("ollama"));
         assert_eq!(args.work_dir, Some(PathBuf::from(r"C:\x")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn starts_in_the_user_folder_when_windows_picks_the_system_one() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("SYSTEM32");
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert_eq!(first_folder(system.clone(), false), home);
+        assert_eq!(first_folder(system.clone(), true), system);
+        let program = std::env::current_exe().unwrap().parent().unwrap().to_owned();
+        assert_eq!(first_folder(program, false), home);
+        let project = PathBuf::from(r"C:\WindowsApp");
+        assert_eq!(first_folder(project.clone(), false), project);
     }
 
     #[test]
