@@ -68,6 +68,8 @@ O usuário ainda pode trocar a letra do texto e a do código.
 | **Raciocínio** | `Expander` | Fechado por padrão, em texto secundário |
 | **Menu de comandos** | A lista de `@` atual | Nome, descrição em uma linha e origem à direita |
 | **Painel lateral** | Coluna à direita | Título, botão de fechar e conteúdo com rolagem própria |
+| **Visor** | `WebView2` no painel lateral | Em cima: nome ou endereço, ocupar a janela, abrir fora e fechar. `Esc` fecha |
+| **Cartão de arquivo** | `Border` com cor de cartão | Ícone do tipo, ou miniatura; nome e tamanho em uma linha |
 | **Lista de arquivos alterados** | `ListView` | Nome, pasta em texto secundário, linhas a mais e a menos |
 | **Item de verificação** | Linha do Primeiro uso | Ícone de situação, frase e um botão |
 | **Linha de extensão** | A linha atual das listas dos Ajustes | Nome, origem (pessoal, projeto, plugin), botão de ligar e menu `…` |

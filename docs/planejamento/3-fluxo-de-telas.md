@@ -10,6 +10,7 @@
 | **Alterações** | Painel à direita da Conversa | F9 | Nova |
 | **Tarefas** | Painel à direita da Conversa | F12 | Nova |
 | **Contexto** | Painel à direita da Conversa | F11 | Nova |
+| **Visor** | Painel à direita da Conversa, com botão de ocupar a janela | F24 | Nova |
 | **Procurar** | Página | F8 | Muda |
 | **Projetos** | Página | F8 | Igual |
 | **Ajustes › Geral** | Seção | F18, F20 | Muda |
@@ -37,6 +38,7 @@ flowchart TD
     F --> G[Alterações]
     F --> H[Tarefas]
     F --> I[Contexto]
+    F --> N[Visor]
     F --> J[Terminal]
     J -->|voltar| F
     D --> K[Procurar]
@@ -93,6 +95,23 @@ Um cartão com até quatro perguntas, uma por vez, com as opções e um campo li
 
 O plano formatado fica na conversa. No lugar da caixa, um cartão pergunta se é para segui-lo: **Aprovar e aceitar edições**, **Aprovar e pedir cada uma**, **Pedir mudanças**.
 
+### Conteúdo
+
+| Conteúdo | Na conversa | Ao clicar |
+|---|---|---|
+| Texto | Títulos, listas, tarefas, citações, negrito, itálico e riscado | Seleciona |
+| Código | Cartão com a linguagem e **Copiar**; longo, começa recolhido | Visor, com cores e números de linha |
+| Tabela | Tabela, com rolagem para o lado se for larga | Seleciona |
+| Imagem anexada, lida ou criada | Miniatura | Visor, com zoom |
+| Vídeo e áudio | Cartão com nome, tamanho e botão de tocar | Toca no Visor |
+| PDF e página HTML | Cartão com nome e tamanho | Visor |
+| Diagrama e fórmula | O código, com **Ver desenho** | Visor |
+| Link | Texto do link e o site de destino | Visor, com **Abrir no navegador** |
+| Imagem da internet | Cartão com o site e **Carregar imagem** | Visor |
+| Arquivo de texto do projeto | Nome clicável | Visor, só leitura |
+| Word, Excel, PowerPoint, compactado | Cartão com nome e tamanho | **Abrir no Windows** ou **Mostrar na pasta** |
+| Programa ou script | Cartão com nome e tamanho | O script abre como texto; o programa só tem **Mostrar na pasta** |
+
 ### Voltar até aqui
 
 Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e conversa**, **Só a conversa**, **Só os arquivos**. Alterações feitas por comandos do terminal não são desfeitas, e a janela diz isso.
@@ -107,6 +126,7 @@ Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e c
 | **Alterações** | "Nada mudou nesta conversa" | Barra fina no topo | Pasta sem git: mostra só as edições da conversa | Arquivo ilegível: diz qual |
 | **Tarefas** | "Nenhuma tarefa em segundo plano" | Situação de cada uma | Tarefa com falha fica na lista, com o motivo | Não se aplica |
 | **Contexto** | Antes da primeira resposta: "Ainda sem dados" | Barra fina | "Não foi possível medir" | Não se aplica |
+| **Visor** | Não se aplica | Barra fina no topo | Arquivo apagado ou formato desconhecido: diz qual e oferece "Mostrar na pasta" | Fora da rede: "Sem conexão" |
 | **Procurar** | "Nenhuma conversa encontrada" | Lista cresce enquanto chega | Sessão ilegível: aparece, sem abrir | Não se aplica |
 | **Projetos** | "Nenhum projeto ainda" | Igual a Procurar | Pasta ausente: marcada | Não se aplica |
 | **Ajustes › Conta** | "Nenhuma conta conectada" e "Entrar" | Situação "verificando" | Motivo do Claude Code | Não se aplica |

@@ -26,6 +26,7 @@ flowchart LR
 | Motor | Claude Code instalado, por `pathToClaudeCodeExecutable` | Usa o mesmo programa, login e versão do terminal |
 | Linguagem da ponte | TypeScript executado direto pelo Node 24 | Dispensa etapa de compilação e empacotador |
 | Dados do app | Arquivos JSON | Padrão atual; o volume é pequeno |
+| Visor | WebView2, o componente do Edge, por `windows-webview` 0.101 (aprovado em 30/12/2026) | É do mesmo autor do `windows-reactor`, que já traz o controle. Mostra vídeo, áudio, PDF e HTML sem outro programa |
 
 ### Alternativas descartadas
 
@@ -124,6 +125,15 @@ app/src/agent/
 - Descrições de plugins, nomes de servidores e textos de ferramentas são dados de fora: nunca viram comando nem formatação ativa.
 - O pacote do SDK só é usado se a soma conferir com a que está no app.
 
+### Visor
+
+- Um arquivo local chega por um endereço interno, que só alcança o que foi aberto. Nada de `file://`.
+- Conteúdo local (HTML do Claude, diagrama, PDF) abre sem rede: todo pedido para fora é recusado. Uma página não consegue mandar o que leu.
+- Imagem da internet nunca carrega sozinha: o endereço pode levar dados da conversa, e baixá-la avisa ao site. O cartão tem **Carregar imagem**.
+- Link abre em um perfil só do Visor, sem as contas do navegador. O endereço inteiro fica à vista. Downloads, janelas novas, câmera, microfone e localização são recusados.
+- Só um Visor vivo por vez, criado no primeiro uso e encerrado ao fechar o painel.
+- Caminho de rede (`\\servidor\…`) não é aberto nem consultado: a regra de `paths::is_remote` vale aqui.
+
 ## Versões
 
 - O SDK e o Claude Code são publicados em par: o SDK 0.3.358 declara o Claude Code 2.1.358.
@@ -166,6 +176,20 @@ app/src/agent/
 - O Claude Code anota cada processo aberto em `~/.claude/sessions/<pid>.json`. Isso não tem documentação: se mudar, o app só deixa de ver os terminais que não abriu.
 - `permissions.ask` não aceita uma skill só: enquanto houver na biblioteca uma skill não liberada, o Claude Code pergunta por todas. Acaba na etapa 8, com a biblioteca.
 
+## Descobertas para o Visor (30/12/2026)
+
+Testado em um programa à parte, com três visores na mesma janela:
+
+- MP4, PDF e HTML abriram dentro da janela do WinUI. O primeiro ficou pronto em 0,9 s, e as páginas em cerca de 3 s, na versão de depuração e com o perfil vazio.
+- Com a rede recusada, a imagem e o `fetch` da página não chegaram ao servidor de teste.
+- Os três juntos usaram 353 MB em 11 processos, que se encerraram com a janela. Por isso só um fica vivo por vez.
+- O `RichTextBlock` do `windows-reactor` 0.101 só dá negrito e itálico a um trecho, sem cor nem letra própria. O código colorido usa o WinUI direto, por `winrt.rs`, e foi provado: o `TextBlock` tem `TextHighlighters`, que pintam trechos sem mudar o texto.
+  - Caminho: o aviso de foco (como em `menus.rs`) dá um elemento; dele saem o `XamlRoot` e o conteúdo da janela, e o `VisualTreeHelper` acha o `TextBlock` pelo texto.
+  - Posições: `ITextBlock.TextHighlighters` 62, `ITextHighlighter.Ranges` 6, `put_Foreground` 8, `put_Background` 10, `Append` 13. Os trechos contam em UTF-16.
+  - O fundo precisa ser posto como transparente.
+  - 1.800 trechos em 1.200 linhas levaram 0,12 s na versão de depuração. Falta escolher como separar as palavras de cada linguagem, sem crate novo.
+- Diagramas e fórmulas precisam de duas bibliotecas de JavaScript no pacote (Mermaid e KaTeX), aprovadas em 30/12/2026.
+
 ## Riscos
 
 | Risco | O que fazer |
@@ -175,4 +199,5 @@ app/src/agent/
 | Queda da ponte afeta todas as conversas | Religar sozinha e retomar cada uma por `resume` |
 | Conversa aberta no app e no terminal ao mesmo tempo | O app fecha a dele antes de abrir o terminal (F19) |
 | O app estragar um `settings.json` do Claude Code | Ler de novo antes de gravar, manter campos desconhecidos, recusar arquivo inválido e guardar uma cópia da versão anterior |
+| Windows 10 sem o WebView2 | O Visor diz o que falta, e os arquivos abrem pelo programa do Windows. A máquina windows-2022 do teste confere |
 | Reforma longa sem versão utilizável | Cada etapa do `6-plano.md` termina com o app funcionando |

@@ -68,6 +68,15 @@ Regras para todas as etapas:
 - **Conferir:** pedir dois subagentes e um comando em segundo plano. Interromper a resposta e ver que continuam. Parar um só.
 - **Pronto:** uma conversa longa do terminal, aberta no app, mostra tudo na ordem certa e rola sem travar.
 
+## Etapa 6B — Visor
+
+- **O quê:** o painel Visor, miniaturas, cartões de arquivo, código recolhido, links e o que falta no Markdown (itálico, riscado, tarefas, endereços soltos).
+- **Atende:** F24.
+- **Depende de:** etapas 5 e 6.
+- **Escolhas do usuário (30/12/2026):** painel ao lado da conversa, com botão para ocupar a janela; miniaturas e cartões baixos na conversa; código com linhas que quebram, recolhido quando longo, e números de linha só no Visor. O crate `windows-webview`, o Mermaid e o KaTeX estão aprovados.
+- **Conferir:** abrir cada tipo da tabela Conteúdo. Uma página de teste não alcança a rede. Um link não vê as contas do navegador. Fechar o Visor encerra os processos dele. Repetir na máquina windows-2022.
+- **Pronto:** nada que a conversa mostra exige outro programa, menos os tipos listados em F24.
+
 ## Etapa 7 — Alterações e pontos
 
 - **O quê:** painel Alterações, "Voltar até aqui", painel Contexto, Limites e cópia separada do projeto.
@@ -122,7 +131,8 @@ Regras para todas as etapas:
 flowchart LR
     E0[0] --> E1[1] --> E2[2] --> E3[3]
     E3 --> E4[4] --> E6[6] --> E7[7]
-    E3 --> E5[5]
+    E3 --> E5[5] --> E6B[6B]
+    E6 --> E6B --> E12
     E3 --> E8[8] --> E9[9]
     E4 --> E9
     E8 --> E10[10] --> E11[11]

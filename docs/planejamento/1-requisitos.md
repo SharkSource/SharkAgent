@@ -60,11 +60,12 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 | F21 | **Levar os dados antigos** | 1 | Conversas do Claude aparecem uma só vez, com nome, seção e fixação. As de outros provedores ficam legíveis. Skills, plugins e servidores da biblioteca antiga podem ser copiados para o Claude Code. Nada antigo é apagado. |
 | F22 | **Instalador e atualização** | 1 | Em um Windows 10 ou 11 limpo, o app instala sem administrador e sem Node instalado, e atualiza a partir da 1.1.0. |
 | F23 | **Confiança na pasta** | 1 | Na primeira vez em uma pasta, o app mostra o que ela pode executar (hooks, servidores, skills) e pergunta. Sem o sim, nada disso é carregado. |
+| F24 | **Ver tudo no app** | 1 | Texto, código, imagem, vídeo, áudio, PDF, página HTML, diagrama e link abrem dentro do app, no **Visor**. Só o que ele não sabe mostrar (Word, Excel, PowerPoint, arquivo compactado) abre no programa do Windows, por um botão. Um programa ou script nunca é executado por um clique: o app só mostra onde ele está. |
 
 ## Fora do escopo
 
 - **Outros provedores** (OpenAI, Gemini, modelos locais). Saem agora e podem voltar depois; o código fica guardado em uma marca do git.
-- Terminal, navegador e editor de código dentro da janela.
+- Terminal e editor de código dentro da janela. O Visor mostra arquivos e páginas, mas não os edita e não substitui o navegador: não tem favoritos, senhas nem as contas do usuário.
 - Sessões na nuvem e controle pelo celular dentro da janela. Continuam pelo grupo C.
 - Mac, Linux e celular.
 - Conta, servidor ou telemetria próprios.
@@ -72,6 +73,7 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 ## Decisões confirmadas em 2026-12-30
 
 - **S1.** O app usa a configuração real do Claude Code (`~/.claude`): skills, plugins, servidores, hooks e `CLAUDE.md`. Isso substitui a biblioteca própria, decidida em 2026-12-19.
+- **F24.** Tudo o que aparece em uma conversa pode ser visto dentro do app; só arquivos específicos abrem fora.
 - **S5.** O trabalho que estava sem commit é salvo e juntado à 1.1.0 publicada, antes da reforma.
 
 ## Suposições
@@ -82,6 +84,7 @@ Não foram confirmadas. Corrija o que estiver errado.
 - **S3.** Voz, ditado e conversa por voz continuam.
 - **S4.** O app continua público, em português e gratuito.
 - **S6.** A versão reformulada será a 2.0.0.
+- **S8.** "Arquivos específicos" são os que o app não sabe mostrar, listados em F24. Links também abrem no Visor, com um botão para o navegador.
 - **S7.** "Sem perguntas" (`bypassPermissions`) fica escondido até ser ligado nos Ajustes, com um aviso.
 
 ## Perguntas abertas
