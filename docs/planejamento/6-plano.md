@@ -41,6 +41,7 @@ Regras para todas as etapas:
 - **Depende de:** etapa 2.
 - **Conferir:** criar uma sessão no terminal e continuá-la no app, e o contrário. Abrir uma pasta com um hook de teste sem confiar: o hook não roda.
 - **Pronto:** a mesma pergunta usa as mesmas skills e o mesmo `CLAUDE.md` no app e no terminal.
+- **Situação:** feita em 30/12/2026. Todas as conversas deste computador abrem. Em uma mesma pasta, app e terminal carregam as mesmas skills, plugins, servidores e agentes. A biblioteca do app soma-se ao que é do Claude Code até a etapa 8.
 
 ## Etapa 4 — Decisões
 

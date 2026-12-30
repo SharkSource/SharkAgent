@@ -1,7 +1,56 @@
 // Um Agent SDK de mentira, para testar a ponte e o app sem Claude Code nem cota. Cada mensagem do
-// usuário começa com uma palavra que diz o que fazer.
+// usuário começa com uma palavra que diz o que fazer. As conversas ficam na pasta `sessions`, ao lado
+// deste arquivo: uma por arquivo, com o que a lista mostra (`info`) e as mensagens.
+
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 const wait = (time) => new Promise((done) => setTimeout(done, time));
+
+const folder = new URL('./sessions/', import.meta.url);
+const file = (id) => new URL(`${id}.json`, folder);
+
+function read(id) {
+  try {
+    return JSON.parse(readFileSync(file(id), 'utf8'));
+  } catch {
+    throw new Error(`Session ${id} not found`);
+  }
+}
+
+function write(id, session) {
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(file(id), JSON.stringify(session));
+}
+
+function change(id, act) {
+  const session = read(id);
+  act(session);
+  write(id, session);
+}
+
+export async function listSessions({ includeProgrammatic = true } = {}) {
+  mkdirSync(folder, { recursive: true });
+  const ids = readdirSync(folder).map((name) => name.replace('.json', ''));
+  const sessions = ids.map((id) => read(id).info);
+  const shown = sessions.filter((info) => includeProgrammatic || !info.programmatic);
+  return shown.map(({ programmatic, ...info }) => ({ ...info, summary: info.customTitle ?? info.firstPrompt }));
+}
+
+export const getSessionMessages = async (id) => read(id).messages;
+export const renameSession = async (id, title) => change(id, ({ info }) => (info.customTitle = title));
+export const archiveSession = async (id) => change(id, ({ info }) => (info.archived = true));
+export const unarchiveSession = async (id) => change(id, ({ info }) => (info.archived = false));
+export async function deleteSession(id) {
+  read(id);
+  rmSync(file(id));
+}
+export async function forkSession(id, { title } = {}) {
+  const { info, messages } = read(id);
+  const sessionId = randomUUID();
+  write(sessionId, { info: { ...info, sessionId, customTitle: title }, messages });
+  return { sessionId };
+}
 
 export function query({ prompt, options }) {
   const session_id = options.resume ?? options.sessionId;
@@ -11,26 +60,47 @@ export function query({ prompt, options }) {
   const closing = new Promise((done) => (stop = done)).then(() => (closed = true));
   let interrupt = () => {};
 
+  function save(type, content) {
+    const message = { role: type, content, ...(type === 'assistant' && { model: state.model }) };
+    change(session_id, (session) => {
+      session.info.lastModified = Date.now();
+      session.messages.push({ type, uuid: randomUUID(), session_id, message, parent_tool_use_id: null });
+    });
+  }
+
   async function* text(...parts) {
     for (const text of parts) {
+      save('assistant', [{ type: 'text', text }]);
       const event = { type: 'content_block_delta', delta: { type: 'text_delta', text } };
       yield { type: 'stream_event', event, parent_tool_use_id: null, session_id };
     }
   }
 
   async function* tool(name, input) {
+    const id = randomUUID();
+    save('assistant', [{ type: 'tool_use', id, name, input }]);
     yield { type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] }, session_id };
     const abort = new AbortController();
     const asked = options.canUseTool(name, input, { signal: abort.signal, toolUseID: 't1' });
     if (input.withdrawn) abort.abort(); // Logo em seguida, que é o caso mais difícil.
     const answer = await asked;
-    yield* text(answer.behavior === 'allow' ? 'permitido' : `negado: ${answer.message}`);
+    const denied = answer.behavior !== 'allow';
+    const content = denied ? answer.message : 'feito';
+    save('user', [{ type: 'tool_result', tool_use_id: id, content, is_error: denied }]);
+    yield* text(!denied ? 'permitido' : `negado: ${answer.message}`);
   }
 
   async function* turn(content) {
     const message = typeof content === 'string' ? content : content.at(-1).text;
     const [, word, said] = message.match(/^(\S*)\s?([^]*)$/);
     let result = { subtype: 'success', is_error: false, result: '' };
+    try {
+      read(session_id);
+    } catch {
+      const info = { sessionId: session_id, firstPrompt: message, cwd: options.cwd, programmatic: true };
+      write(session_id, { info, messages: [] });
+    }
+    save('user', content);
     yield { type: 'system', subtype: 'init', model: state.model, session_id };
     let stopped = false;
     const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
@@ -71,6 +141,7 @@ export function query({ prompt, options }) {
     }
   }
 
+  if (options.resume) read(options.resume);
   const models = [
     { value: 'default', resolvedModel: 'fake-a', displayName: 'Default', description: 'Falso A · x', supportsEffort: true },
     { value: 'fake-a', resolvedModel: 'fake-a', displayName: 'Falso A', description: '', supportsEffort: true },

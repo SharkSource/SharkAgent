@@ -2,14 +2,23 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { test } from 'node:test';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const path = (name: string) => fileURLToPath(new URL(name, import.meta.url));
 
+// Copiado, porque ele guarda as conversas ao lado dele.
+const folder = mkdtempSync(join(tmpdir(), 'sharkagent-ponte-'));
+const sdk = join(folder, 'sdk.mjs');
+copyFileSync(path('fake-sdk.mjs'), sdk);
+after(() => rmSync(folder, { recursive: true }));
+
 /** A ponte aberta, com o que ela já disse. */
 class Bridge {
-  child = spawn(process.execPath, [path('../main.mts'), path('fake-sdk.mjs')], {
+  child = spawn(process.execPath, [path('../main.mts'), sdk], {
     stdio: ['pipe', 'pipe', 'inherit'],
     timeout: 9000, // Um teste que falha não deixa a ponte aberta.
   });
@@ -67,6 +76,9 @@ const limit = { timeout: 10_000 };
 test('duas conversas não se misturam', limit, async () => {
   const bridge = new Bridge();
   await bridge.next((m) => m.type === 'ready');
+  await bridge.start('velha');
+  bridge.tell({ type: 'send', chat: 'velha', content: 'eco oi' });
+  await bridge.text('velha');
   const [a] = await Promise.all([bridge.start('a'), bridge.start('b', { resume: 'velha' })]);
   assert.equal(a.result.models.length, 3);
   bridge.tell({ type: 'send', chat: 'b', content: 'quem' });
@@ -108,6 +120,21 @@ test('só chama o que está na lista', limit, async () => {
   assert.equal((await call('settings')).result.applied.effort, 'high');
   for (const name of ['close', 'constructor', 'toString']) assert.match((await call(name)).error, /não tem/);
   assert.match((await bridge.request({ type: 'call', chat: 'x', method: 'settings' })).error, /terminou/);
+  await bridge.leave();
+});
+
+test('lista e muda as conversas guardadas', limit, async () => {
+  const bridge = new Bridge();
+  const call = async (method: string, ...args: unknown[]) => bridge.request({ type: 'sessions', method, args });
+  await bridge.start('guardada', { cwd: 'C:/projeto' });
+  bridge.tell({ type: 'send', chat: 'guardada', content: 'eco oi' });
+  await bridge.text('guardada');
+  await call('renameSession', 'guardada', 'nome');
+  const { result } = await call('listSessions', { includeProgrammatic: true });
+  const found = result.find((info: any) => info.sessionId === 'guardada');
+  assert.deepEqual([found.summary, found.cwd], ['nome', 'C:/projeto']);
+  assert.equal((await call('getSessionMessages', 'guardada')).result.length, 2);
+  for (const name of ['query', 'constructor', 'default']) assert.match((await call(name)).error, /não tem/);
   await bridge.leave();
 });
 

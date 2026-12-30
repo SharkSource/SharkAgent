@@ -3,6 +3,7 @@
 
 use super::paths::resolve;
 use super::secrets::redact;
+use super::sessions::ATTACHED;
 use super::shell::base64;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -87,10 +88,7 @@ pub fn load(files: &[String], protected: &Path) -> Result<Attachments> {
         });
     }
     if !parts.is_empty() {
-        loaded.text = format!(
-            "Arquivos anexados pelo usuário (abra com as ferramentas os que vierem sem conteúdo):\n\n{}",
-            parts.join("\n\n")
-        );
+        loaded.text = format!("{ATTACHED}\n\n{}", parts.join("\n\n"));
     }
     Ok(loaded)
 }

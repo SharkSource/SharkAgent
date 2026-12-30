@@ -1,4 +1,5 @@
-//! Conversas salvas, um arquivo JSON por conversa.
+//! Conversas das versões 1.x, um arquivo JSON por conversa. As de hoje são do Claude Code; veja
+//! `sessions`.
 
 use super::disk;
 use super::log::log;
@@ -19,16 +20,28 @@ pub struct Conversation {
     #[serde(flatten)]
     pub item: ConversationItem,
     pub entries: Vec<HistoryEntry>,
-    /// O que é preciso para retomar; veja `Claude::snapshot`.
+    /// O que é preciso para retomar: a conversa do Claude Code em `sessionId`.
     #[serde(default)]
     pub state: Value,
     #[serde(default)]
     pub status: Status,
 }
 
+impl Conversation {
+    /// A conversa do Claude Code que esta continua, se alguma.
+    pub fn session(&self) -> Option<&str> {
+        self.state["sessionId"].as_str()
+    }
+}
+
+struct Saved {
+    item: ConversationItem,
+    session: Option<String>,
+}
+
 pub struct Store {
     folder: PathBuf,
-    index: Option<HashMap<String, ConversationItem>>,
+    index: Option<HashMap<String, Saved>>,
 }
 
 impl Store {
@@ -40,11 +53,16 @@ impl Store {
         self.folder.join(format!("{id}.json"))
     }
 
-    /// Da mais recente para a mais antiga.
-    pub fn list(&mut self) -> Result<Vec<ConversationItem>> {
-        let mut items: Vec<_> = self.index()?.values().cloned().collect();
-        items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
-        Ok(items)
+    /// As conversas e, de cada uma, a do Claude Code que ela continua.
+    pub fn list(&mut self) -> Result<Vec<(ConversationItem, Option<String>)>> {
+        let saved = self.index()?.values();
+        Ok(saved
+            .map(|saved| (saved.item.clone(), saved.session.clone()))
+            .collect())
+    }
+
+    pub fn has(&mut self, id: &str) -> bool {
+        self.index().is_ok_and(|index| index.contains_key(id))
     }
 
     pub fn read(&self, id: &str) -> Result<Conversation> {
@@ -54,19 +72,18 @@ impl Store {
             .context("esta conversa não existe mais ou está corrompida")?;
         // O nome do arquivo é quem manda: é com ele que a conversa será gravada.
         conversation.item.session_id = id.to_owned();
-        // Os outros provedores da versão 1.x guardavam aqui a lista de mensagens.
-        conversation.item.old = match &conversation.state {
-            Value::Array(_) => true,
-            Value::Null => conversation.item.provider != CLAUDE,
-            _ => false,
-        };
+        // Se o Claude Code ainda a tiver, é a dele que aparece; veja `Host::adopt`.
+        conversation.item.old = true;
         Ok(conversation)
     }
 
     pub fn save(&mut self, conversation: &Conversation) -> Result<()> {
         let id = &conversation.item.session_id;
-        let item = conversation.item.clone();
-        self.index()?.insert(id.clone(), item);
+        let saved = Saved {
+            item: conversation.item.clone(),
+            session: conversation.session().map(str::to_owned),
+        };
+        self.index()?.insert(id.clone(), saved);
         disk::replace(&self.file(id), redact(&serde_json::to_string(conversation)?))
             .context("não foi possível salvar a conversa")
     }
@@ -81,17 +98,23 @@ impl Store {
         }
     }
 
-    fn index(&mut self) -> Result<&mut HashMap<String, ConversationItem>> {
+    fn index(&mut self) -> Result<&mut HashMap<String, Saved>> {
         if self.index.is_none() {
-            std::fs::create_dir_all(&self.folder).context("não foi possível criar a pasta de conversas")?;
             let mut index = HashMap::new();
-            for entry in std::fs::read_dir(&self.folder)? {
+            let entries = match std::fs::read_dir(&self.folder) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("não foi possível ler a pasta de conversas"),
+            };
+            for entry in entries.into_iter().flatten() {
                 let path = entry?.path();
                 let id = path.file_stem().and_then(|stem| stem.to_str());
                 if let (Some(id), Some("json")) = (id, path.extension().and_then(|e| e.to_str()))
                     && let Ok(conversation) = self.read(id)
                 {
-                    index.insert(id.to_owned(), conversation.item);
+                    let session = conversation.session().map(str::to_owned);
+                    let item = conversation.item;
+                    index.insert(id.to_owned(), Saved { item, session });
                 }
             }
             self.index = Some(index);

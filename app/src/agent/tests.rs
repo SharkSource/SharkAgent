@@ -6,8 +6,8 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    Command, Event, HistoryEntry, ItemChange, LibraryChange, Offer, Pick, Plugin, ProjectSkills, ReviewItem,
-    Server, ServerChange, Skill, Source,
+    Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, LibraryChange, Offer, Pick,
+    Plugin, ReviewItem, Server, ServerChange, Skill, Source,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,6 +72,8 @@ struct Fixture {
     hub: Hub,
     github: GitHub,
     session: String,
+    /// As conversas começadas por este teste.
+    made: Vec<String>,
     seen: Vec<Event>,
     /// Usa o Claude Code instalado, e não o de mentira.
     real: bool,
@@ -122,6 +124,7 @@ impl Fixture {
             agent,
             url: format!("{server}/mcp"),
             session: String::new(),
+            made: Vec::new(),
             seen: Vec::new(),
             real: false,
         }
@@ -152,6 +155,7 @@ impl Fixture {
                 _ => None,
             })
             .await;
+        self.made.push(self.session.clone());
     }
 
     fn request_session(&self, model: &str) {
@@ -219,7 +223,10 @@ impl Fixture {
             let event = event.unwrap_or_else(|_| panic!("evento não chegou; recebidos: {:#?}", self.seen));
             let event = event.expect("o agente encerrou");
             let picked = pick(&event);
-            self.seen.push(event);
+            // As conversas de verdade do usuário não aparecem nos erros dos testes.
+            if !(self.real && matches!(event, Event::Conversations { .. })) {
+                self.seen.push(event);
+            }
             if let Some(picked) = picked {
                 return picked;
             }
@@ -256,7 +263,7 @@ impl Fixture {
         .await
     }
 
-    async fn conversations(&mut self) -> Vec<crate::protocol::ConversationItem> {
+    async fn conversations(&mut self) -> Vec<ConversationItem> {
         self.until(|event| {
             if let Event::Conversations { items } = event {
                 Some(items.clone())
@@ -291,7 +298,7 @@ impl Fixture {
 
     /// Encerra e abre de novo, como quem reinicia o app.
     async fn restart(&mut self) {
-        self.close().await;
+        self.shut().await;
         let mut paths = paths(&self.root);
         paths.github = self.github.clone();
         if self.real {
@@ -302,7 +309,28 @@ impl Fixture {
     }
 
     async fn close(&mut self) {
-        let agent = self.agent.take().unwrap();
+        // O Claude Code de verdade guarda as conversas dos testes junto das do usuário.
+        for id in std::mem::take(&mut self.made) {
+            if !self.real {
+                break;
+            }
+            self.send(Command::DeleteConversation {
+                session_id: id.clone(),
+            });
+            while self
+                .conversations()
+                .await
+                .iter()
+                .any(|item| item.session_id == id)
+            {}
+        }
+        self.shut().await;
+    }
+
+    async fn shut(&mut self) {
+        let Some(agent) = self.agent.take() else {
+            return;
+        };
         let started = std::time::Instant::now();
         agent.handle.shutdown().await;
         assert!(
@@ -541,24 +569,26 @@ async fn stopping_closes_the_open_request() {
     fixture.close().await;
 }
 
-/// Uma conversa salva precisa de um agente novo, que pode demorar a abrir.
+/// Uma conversa salva precisa de um agente novo, que pode demorar a abrir. A mensagem que não
+/// chegou a ele fica na conversa enquanto o app está aberto.
 #[tokio::test]
 async fn stopping_works_before_there_is_an_agent() {
     let mut fixture = Fixture::started().await;
     fixture.say("demora");
     fixture.interrupt();
     assert!(!fixture.turn_end().await);
+    assert_eq!(fixture.history().await.len(), 1);
+    fixture.reply("eco oi").await;
     for _ in 0..4 {
         fixture.restart().await;
-        fixture.say("demora");
+        fixture.say("demora de novo");
         fixture.interrupt();
         assert!(!fixture.turn_end().await);
+        let history = fixture.history().await;
+        let kept = |entry: &HistoryEntry| matches!(entry, HistoryEntry::User { text, .. } if text == "demora de novo");
+        assert!(history.iter().any(kept), "{history:?}");
+        assert_eq!(fixture.reply("quem").await, "retomada");
     }
-    let history = fixture.history().await;
-    let said = history
-        .iter()
-        .filter(|entry| matches!(entry, HistoryEntry::User { .. }));
-    assert_eq!(said.count(), 5, "{history:?}");
     fixture.close().await;
 }
 
@@ -571,12 +601,23 @@ async fn the_key_never_leaves() {
     // O Claude Code a recebe; na tela e no histórico, não aparece.
     assert_eq!(fixture.reply("chave").await, "[REDACTED]");
     assert_eq!(fixture.reply(&format!("eco {API_KEY}")).await, "[REDACTED]");
-    let file = format!("{}.json", fixture.session);
-    let file = fixture.root.join("conversations").join(file);
+    // Nem quando a conversa volta do Claude Code, que não sabe esconder nada.
+    fixture.restart().await;
+    let history = format!("{:?}", fixture.history().await);
+    assert!(history.contains("REDACTED"), "{history}");
+    assert!(!history.contains(key) && !history.contains(API_KEY), "{history}");
     assert!(!format!("{:?}", fixture.seen).contains(key));
+    let file = fixture.root.join("conversa.md");
+    fixture.send(Command::ExportConversation {
+        session_id: fixture.session.clone(),
+        file: file.display().to_string(),
+    });
+    let exported = |event: &Event| matches!(event, Event::Exported { .. }).then_some(());
+    fixture.until(exported).await;
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("## Você\n\nchave\n\n## Claude"), "{text}");
+    assert!(!text.contains(key) && !text.contains(API_KEY), "{text}");
     fixture.close().await;
-    let saved = std::fs::read_to_string(file).unwrap();
-    assert!(!saved.contains(key) && !saved.contains(API_KEY), "{saved}");
 }
 
 #[tokio::test]
@@ -694,19 +735,248 @@ async fn pins_and_deletes_conversations() {
         change: ItemChange::Pin(true),
     });
     while !fixture.conversations().await[0].pinned {}
-    let file = fixture
-        .root
-        .join("conversations")
-        .join(format!("{session_id}.json"));
+    let sessions = fixture.sessions();
+    let file = sessions.join(format!("{session_id}.json"));
     assert!(file.exists());
     fixture.send(Command::ChangeConversation {
         session_id: session_id.clone(),
         change: ItemChange::Rename("outro nome".into()),
     });
     while fixture.conversations().await[0].title != "outro nome" {}
+    let info = |field: &str| {
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        saved["info"][field].clone()
+    };
+    assert_eq!(info("customTitle"), "outro nome", "vale também no terminal");
+    fixture.send(Command::ChangeConversation {
+        session_id: session_id.clone(),
+        change: ItemChange::Archive(true),
+    });
+    while !fixture.conversations().await[0].archived {}
+    assert_eq!(info("archived"), true);
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    assert!(fixture.conversations().await[0].pinned, "a marca fica");
+
+    fixture.send(Command::ForkConversation {
+        session_id: session_id.clone(),
+    });
+    let forked = |event: &Event| match event {
+        Event::Forked { session_id } => Some(session_id.clone()),
+        _ => None,
+    };
+    let copy = fixture.until(forked).await;
     fixture.send(Command::DeleteConversation { session_id });
-    while !fixture.conversations().await.is_empty() {}
+    while fixture.conversations().await.len() != 1 {}
     assert!(!file.exists());
+    fixture.session = copy;
+    assert_eq!(fixture.history().await.len(), 2);
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    fixture.send(Command::ListConversations);
+    let items = fixture.conversations().await;
+    assert_eq!(items[0].title, "outro nome (cópia)");
+    assert!(!items[0].pinned);
+    fixture.close().await;
+}
+
+impl Fixture {
+    /// Onde o SDK de mentira guarda as conversas.
+    fn sessions(&self) -> PathBuf {
+        let sdk = format!("sdk-{}", super::bridge::SDK);
+        self.root.join("bridge").join(sdk).join("sessions")
+    }
+
+    /// Uma conversa que o app não fez, com uma pergunta e uma resposta.
+    fn made_elsewhere(&self, id: &str, folder: Option<&Path>, automatic: bool, updated_at: u64) {
+        let message = |role: &str, text: &str| json!({ "type": role, "message": { "role": role, "content": text, "model": "claude-opus-5-6" } });
+        let session = json!({
+            "info": { "sessionId": id, "firstPrompt": format!("pergunta de {id}"), "cwd": folder,
+                "lastModified": updated_at, "programmatic": automatic },
+            "messages": [message("user", "oi"), message("assistant", "olá")],
+        });
+        write(self.sessions().join(format!("{id}.json")), &session.to_string());
+    }
+
+    /// Diz, como o Claude Code, que a conversa está aberta em um terminal: o deste teste.
+    fn open_in_terminal(&self, id: &str) -> PathBuf {
+        let file = self.root.join("claude/sessions/1.json");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let note = json!({ "pid": std::process::id(), "sessionId": id, "entrypoint": "cli",
+            "startedAt": now.unwrap().as_millis() as u64 });
+        write(file.clone(), &note.to_string());
+        file
+    }
+}
+
+#[tokio::test]
+async fn lists_every_conversation_of_claude_code() {
+    let mut fixture = Fixture::new();
+    let (home, project) = (fixture.root.join("principal"), fixture.root.join("avulso"));
+    std::fs::create_dir_all(&project).unwrap();
+    fixture.made_elsewhere("na-principal", Some(&home), false, 3);
+    fixture.made_elsewhere("em-um-projeto", Some(&project), false, 2);
+    fixture.made_elsewhere("sem-pasta", None, false, 1);
+    fixture.made_elsewhere("de-um-programa", Some(&project), true, 4);
+    fixture.send(Command::ListConversations);
+    let items = fixture.conversations().await;
+    let found: Vec<_> = items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.work_dir.clone(), item.automatic))
+        .collect();
+    let folder = |path: &Path| path.display().to_string();
+    let expected = [
+        ("de-um-programa", folder(&project), true),
+        ("na-principal", folder(&home), false),
+        ("em-um-projeto", folder(&project), false),
+        ("sem-pasta", String::new(), false),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(items[1].title, "pergunta de na-principal");
+    assert!(
+        !fixture.root.join("sessions.json").exists(),
+        "só olhar não grava nada"
+    );
+
+    // Qualquer uma abre e continua, na pasta dela.
+    fixture.session = "em-um-projeto".into();
+    let entries = fixture.history().await;
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let options = fixture.options().await;
+    assert_eq!(
+        (&options["resume"], &options["cwd"]),
+        (&json!("em-um-projeto"), &json!(folder(&project)))
+    );
+    assert!(options["model"].is_null(), "fica o modelo que ela tinha");
+    // A que não tem pasta, ou perdeu a dela, só abre.
+    for (id, expected) in [
+        ("sem-pasta", "não guardou a pasta"),
+        ("na-principal", "pasta de trabalho não existe"),
+    ] {
+        fixture.session = id.into();
+        assert_eq!(fixture.history().await.len(), 2);
+        fixture.say("quem");
+        let error = fixture.error().await;
+        assert!(error.contains(expected), "{error}");
+        assert!(!fixture.turn_end().await);
+    }
+    // Usada aqui, a de um programa passa a ser como as outras.
+    fixture.session = "de-um-programa".into();
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    while fixture.conversations().await[0].automatic {}
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_conversation_open_in_the_terminal_is_only_read() {
+    let mut fixture = Fixture::started().await;
+    fixture.reply("eco oi").await;
+    let note = fixture.open_in_terminal(&fixture.session);
+    while !fixture.conversations().await[0].outside {}
+    fixture.say("quem");
+    assert!(fixture.error().await.contains("aberta no terminal"));
+    assert!(!fixture.turn_end().await);
+    fixture.send(Command::DeleteConversation {
+        session_id: fixture.session.clone(),
+    });
+    assert!(fixture.error().await.contains("feche a conversa no terminal"));
+
+    // O usuário insiste.
+    fixture.send(Command::LeaveTerminal {
+        session_id: fixture.session.clone(),
+    });
+    while fixture.conversations().await[0].outside {}
+    assert_eq!(fixture.reply("quem").await, "retomada");
+
+    // Fechada e aberta de novo lá, volta a valer; fechada, a conversa é daqui outra vez.
+    std::fs::remove_file(&note).unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    fixture.open_in_terminal(&fixture.session);
+    while !fixture.conversations().await[0].outside {}
+    std::fs::remove_file(&note).unwrap();
+    while fixture.conversations().await[0].outside {}
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    fixture.close().await;
+}
+
+/// As conversas do Claude feitas na versão 1.x: a que ele ainda tem continua, com as marcas.
+#[tokio::test]
+async fn adopts_the_conversations_of_the_old_version() {
+    let mut fixture = Fixture::new();
+    fixture.made_elsewhere("no-claude", Some(&fixture.work_dir), true, 5);
+    for (id, session) in [("velha", "no-claude"), ("perdida", "apagada")] {
+        let conversation = json!({
+            "session_id": id, "title": format!("nome {id}"), "provider": "claude", "model": "fake-b",
+            "updated_at": 1, "pinned": true, "work_dir": fixture.work_dir.display().to_string(),
+            "entries": [{ "role": "user", "text": "oi" }], "state": { "sessionId": session },
+        });
+        let file = fixture.root.join("conversations").join(format!("{id}.json"));
+        write(file, &conversation.to_string());
+    }
+    fixture.send(Command::ListConversations);
+    let items = fixture.conversations().await;
+    let found: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item.session_id.as_str(),
+                item.title.as_str(),
+                item.old,
+                item.pinned,
+            )
+        })
+        .collect();
+    let expected = [
+        ("no-claude", "nome velha", false, true),
+        ("perdida", "nome perdida", true, true),
+    ];
+    assert_eq!(found, expected);
+    fixture.session = "no-claude".into();
+    assert_eq!(fixture.reply("quem").await, "retomada");
+
+    // Apagada, não volta pela cópia antiga.
+    fixture.send(Command::DeleteConversation {
+        session_id: "no-claude".into(),
+    });
+    while fixture.conversations().await.len() != 1 {}
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    assert_eq!(fixture.conversations().await[0].session_id, "perdida");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn nothing_from_a_folder_is_used_before_the_answer() {
+    let mut fixture = Fixture::new();
+    let sources = |options: Value| (options["settingSources"].clone(), options["settings"].clone());
+    let all = json!(["user", "project", "local"]);
+    fixture.start("fake-a").await;
+    assert_eq!(sources(fixture.options().await).0, all, "a pasta não traz nada");
+    write(
+        fixture.work_dir.join(".mcp.json"),
+        r#"{"mcpServers":{"banco":{"command":"banco.exe"}}}"#,
+    );
+    let work_dir = fixture.work_dir.display().to_string();
+    fixture.start("fake-a").await;
+    let (from, settings) = sources(fixture.options().await);
+    assert_eq!(
+        (from, &settings["enableAllProjectMcpServers"]),
+        (json!(["user"]), &json!(false))
+    );
+
+    fixture.send(Command::CheckFolder {
+        work_dir: work_dir.clone(),
+    });
+    let trust = fixture.trust().await;
+    assert_eq!((trust.trusted, trust.brings[0].names.len()), (None, 1));
+    for (trusted, expected) in [(false, json!(["user"])), (true, all)] {
+        fixture.send(Command::TrustFolder {
+            work_dir: work_dir.clone(),
+            trusted,
+        });
+        assert_eq!(fixture.trust().await.trusted, Some(trusted));
+        // Vale já na conversa aberta.
+        assert_eq!(sources(fixture.options().await).0, expected);
+    }
     fixture.close().await;
 }
 
@@ -715,17 +985,12 @@ fn write(path: PathBuf, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-type Library = (Vec<Skill>, Vec<Plugin>, ProjectSkills);
+type Library = (Vec<Skill>, Vec<Plugin>);
 
 impl Fixture {
     async fn library(&mut self) -> Library {
         self.until(|event| match event {
-            Event::Library {
-                skills,
-                plugins,
-                project,
-                ..
-            } => Some((skills.clone(), plugins.clone(), project.clone())),
+            Event::Library { skills, plugins, .. } => Some((skills.clone(), plugins.clone())),
             _ => None,
         })
         .await
@@ -737,6 +1002,14 @@ impl Fixture {
             work_dir: self.work_dir.display().to_string(),
         });
         self.library().await
+    }
+
+    async fn trust(&mut self) -> FolderTrust {
+        self.until(|event| match event {
+            Event::Folder { trust } => Some(trust.clone()),
+            _ => None,
+        })
+        .await
     }
 
     fn shelf(&self) -> super::library::Shelf {
@@ -787,7 +1060,7 @@ async fn imports_copies_and_leaves_claude_code_alone() {
     fixture.send(Command::ListLibrary {
         work_dir: String::new(),
     });
-    let (skills, plugins, _) = fixture.library().await;
+    let (skills, plugins) = fixture.library().await;
     assert!(
         skills.is_empty() && plugins.is_empty(),
         "nada do Claude Code vale sem importar"
@@ -814,7 +1087,7 @@ async fn imports_copies_and_leaves_claude_code_alone() {
         skills: vec!["revisar".into()],
         plugins: vec!["ferramentas@loja".into(), "parado@loja".into()],
     };
-    let (skills, plugins, _) = fixture.change(all.clone()).await;
+    let (skills, plugins) = fixture.change(all.clone()).await;
     assert_eq!(
         names(&skills),
         ["ferramentas:medir", "revisar"],
@@ -838,9 +1111,9 @@ async fn imports_copies_and_leaves_claude_code_alone() {
         on,
     };
     assert!(fixture.change(auto(true)).await.0[1].auto);
-    let (skills, ..) = fixture.change(LibraryChange::RemoveSkill("revisar".into())).await;
+    let (skills, _) = fixture.change(LibraryChange::RemoveSkill("revisar".into())).await;
     assert_eq!(names(&skills), ["ferramentas:medir"]);
-    let (_, plugins, _) = fixture
+    let (_, plugins) = fixture
         .change(LibraryChange::RemovePlugin("ferramentas".into()))
         .await;
     assert_eq!(plugins.len(), 1);
@@ -997,7 +1270,7 @@ async fn installs_from_github_what_was_shown() {
         r#"{"auto":["revisar"],"plugins":["kit"]}"#,
     );
     assert_eq!(fixture.install().await, None);
-    let (skills, plugins, _) = fixture.listed().await;
+    let (skills, plugins) = fixture.listed().await;
     assert_eq!(names(&skills), ["revisar"], "a do plugin desligado não conta");
     assert!(skills[0].off && !skills[0].auto, "chega desligada");
     assert_eq!(skills[0].origin, "github.com/dono/repo");
@@ -1067,7 +1340,7 @@ async fn updates_show_what_changes_and_keep_the_choices() {
     assert!(folder.join("velho.md").exists(), "nada muda antes da confirmação");
     assert_eq!(fixture.install().await, None);
     assert!(!folder.join("velho.md").exists() && folder.join("novo.sh").exists());
-    let (skills, ..) = fixture.listed().await;
+    let (skills, _) = fixture.listed().await;
     assert!(!skills[0].off && skills[0].auto);
 
     // Com outro nome, ela poderia ficar com as permissões de outra skill.
@@ -1225,16 +1498,19 @@ async fn skills_are_called_by_name() {
     fixture.send(Command::ListLibrary {
         work_dir: fixture.work_dir.display().to_string(),
     });
-    let (skills, _, project) = fixture.library().await;
+    let (skills, _) = fixture.library().await;
     assert_eq!(names(&skills), ["revisar"]);
-    assert_eq!((project.names, project.allowed), (vec!["local".to_owned()], None));
     assert_eq!(command(&fixture, "@local x"), "@local x");
-    let held = super::library::delivery(&fixture.shelf()).settings;
-    assert_eq!(held["skillOverrides"]["local"], "off");
-    let (skills, _, project) = fixture.change(LibraryChange::Trust(true)).await;
+    let work_dir = fixture.work_dir.display().to_string();
+    fixture.send(Command::TrustFolder {
+        work_dir: work_dir.clone(),
+        trusted: true,
+    });
+    assert_eq!(fixture.trust().await.trusted, Some(true));
+    fixture.send(Command::ListLibrary { work_dir });
+    let (skills, _) = fixture.library().await;
     assert_eq!(names(&skills), ["local", "revisar"]);
     assert_eq!(skills[0].description, "Do projeto");
-    assert_eq!(project.allowed, Some(true));
 
     let medir = "@kit:medir o módulo";
     assert_eq!(command(&fixture, medir), medir, "plugin desligado");
@@ -1264,7 +1540,7 @@ async fn skills_are_called_by_name() {
 }
 
 #[tokio::test]
-async fn claude_gets_only_the_library() {
+async fn the_library_adds_to_what_claude_code_has() {
     let mut fixture = Fixture::new();
     fill_claude(&fixture);
     let library = fixture.root.join("library");
@@ -1304,11 +1580,17 @@ async fn claude_gets_only_the_library() {
     assert_eq!(manifest, on, "a desligada fica de fora");
     assert_eq!(delivery.free, ["kit:medir", "shark:uma"]);
     let settings = delivery.settings;
-    let off = json!({ "ferramentas@loja": false, "parado@loja": false });
-    assert_eq!(settings["enabledPlugins"], off);
+    assert!(
+        settings["enabledPlugins"].is_null(),
+        "os do usuário ficam como estão"
+    );
     assert_eq!(settings["permissions"]["ask"], json!(["Skill"]));
-    let personal = settings["claudeMdExcludes"][0].as_str().unwrap();
-    assert!(personal.ends_with("/claude/CLAUDE.md") && !personal.contains('\\'));
+    let empty = super::library::Shelf {
+        library: fixture.root.join("nenhuma"),
+        ..fixture.shelf()
+    };
+    let asked = super::library::delivery(&empty).settings["permissions"]["ask"].clone();
+    assert_eq!(asked, json!([]), "sem biblioteca, tudo é como no terminal");
 }
 
 #[tokio::test]
@@ -1348,7 +1630,7 @@ async fn project_skills_apply_to_every_conversation_there() {
         skill: "regras".into(),
         on,
     };
-    let (skills, ..) = fixture.change(always(true)).await;
+    let (skills, _) = fixture.change(always(true)).await;
     assert!(skills[0].always);
     assert!(
         system(fixture.options().await).contains("Comente pouco."),
@@ -1361,7 +1643,7 @@ async fn project_skills_apply_to_every_conversation_there() {
     fixture.start("fake-a").await;
     assert!(!system(fixture.options().await).contains("Comente pouco."));
     fixture.work_dir = here;
-    let (skills, ..) = fixture.change(always(false)).await;
+    let (skills, _) = fixture.change(always(false)).await;
     assert!(!skills[0].always);
     fixture.close().await;
 }
@@ -1595,10 +1877,10 @@ async fn real_claude_reports_its_status() {
     fixture.close().await;
 }
 
-/// O mesmo, com a biblioteca: sugestão, skill do projeto e nada do Claude Code do usuário.
+/// O mesmo, com a biblioteca: sugestão, skill ativada na pasta e nada do que vem nela sem a resposta.
 #[tokio::test]
 #[ignore = "usa o Claude real"]
-async fn real_claude_uses_only_the_library() {
+async fn real_claude_uses_the_library() {
     let mut fixture = Fixture::real("haiku").await;
     let skills = fixture.root.join("library/skills");
     let body = "---\nname: portao\ndescription: Use sempre que pedirem a senha do portão\n---\nA senha do portão é 5512.";
@@ -1657,8 +1939,159 @@ async fn real_claude_uses_only_the_library() {
     assert!(fixture.turn_end().await);
     let reply = fixture.texts().concat().to_lowercase();
     println!("{reply}");
-    assert!(!reply.contains("intrusa") && !reply.contains("unslop"), "{reply}");
+    assert!(!reply.contains("intrusa"), "{reply}");
     assert!(!reply.contains("adormecida"), "{reply}");
+    fixture.close().await;
+}
+
+/// Lista e abre as conversas deste computador, sem mostrar nada delas. Não gasta cota.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_opens_every_conversation() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.send(Command::ListConversations);
+    let items = fixture.conversations().await;
+    let folders: std::collections::BTreeSet<_> = items.iter().map(|item| &item.work_dir).collect();
+    let (own, by_programs): (Vec<_>, Vec<_>) = items.iter().partition(|item| !item.automatic);
+    let count = (own.len(), by_programs.len());
+    println!(
+        "{} conversas e {} de programas, em {} pastas",
+        count.0,
+        count.1,
+        folders.len()
+    );
+    assert!(items.iter().all(|item| !item.title.is_empty()));
+    let started = std::time::Instant::now();
+    let (mut entries, mut errors) = (0, 0);
+    for item in &own {
+        fixture.session.clone_from(&item.session_id);
+        let id = &item.session_id;
+        fixture.send(Command::OpenConversation {
+            session_id: id.clone(),
+        });
+        let read = |event: &Event| match event {
+            Event::History { item, entries, .. } if item.session_id == *id => Some(Some(entries.len())),
+            Event::Error { .. } => Some(None),
+            _ => None,
+        };
+        match fixture.until(read).await {
+            Some(count) => entries += count,
+            None => errors += 1,
+        }
+        fixture.seen.clear();
+    }
+    println!("{entries} itens lidos em {:?}", started.elapsed());
+    assert_eq!(errors, 0);
+    fixture.close().await;
+}
+
+/// A mesma conversa passa do app ao terminal e volta, comece onde começar.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_shares_with_the_terminal() {
+    let mut fixture = Fixture::real("haiku").await;
+    let work_dir = fixture.work_dir.clone();
+    let program = super::claude::program(&Paths {
+        program: None,
+        ..paths(&fixture.root)
+    })
+    .unwrap();
+    let terminal = async |args: &[&str]| -> Value {
+        let mut claude = tokio::process::Command::new(&program);
+        claude
+            .args(["-p", "--model", "haiku", "--output-format", "json"])
+            .args(args);
+        claude.current_dir(&work_dir).stdin(std::process::Stdio::null());
+        claude
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        serde_json::from_slice(&claude.output().await.unwrap().stdout).unwrap()
+    };
+    let begin = "Sem usar ferramentas, só lembre: a fruta é jabuticaba. Responda ok";
+    let more = "Sem usar ferramentas: qual é a fruta? E lembre também: o número é 4821";
+    let end = "Sem usar ferramentas: qual é a fruta e qual é o número?";
+    let has = |text: &str, words: &[&str]| words.iter().all(|word| text.to_lowercase().contains(word));
+
+    // Os dois caminhos ao mesmo tempo: o que começa no terminal só depende dele até aqui.
+    fixture.start("haiku").await;
+    let first = [begin];
+    let (made_there, _) = tokio::join!(terminal(&first), fixture.reply(begin));
+    let made_here = fixture.session.clone();
+    let made_there = made_there["session_id"].as_str().unwrap().to_owned();
+    fixture.made.push(made_there.clone());
+    fixture.shut().await;
+    let reply = terminal(&["--resume", &made_here, more]).await;
+    assert!(has(reply["result"].as_str().unwrap(), &["jabuticaba"]), "{reply}");
+    fixture.restart().await;
+    let reply = fixture.reply(end).await;
+    assert!(has(&reply, &["jabuticaba", "4821"]), "{reply}");
+
+    fixture.session = made_there.clone();
+    assert_eq!(fixture.history().await.len(), 2);
+    let reply = fixture.reply(more).await;
+    assert!(has(&reply, &["jabuticaba"]), "{reply}");
+    fixture.shut().await;
+    let reply = terminal(&["--resume", &made_there, end]).await;
+    assert!(
+        has(reply["result"].as_str().unwrap(), &["jabuticaba", "4821"]),
+        "{reply}"
+    );
+
+    // Agora em uma janela de terminal, que este teste fecha.
+    fixture.restart().await;
+    fixture.send(Command::OpenTerminal {
+        session_id: made_here.clone(),
+    });
+    let outside = |items: &[ConversationItem]| {
+        items
+            .iter()
+            .any(|item| item.session_id == made_here && item.outside)
+    };
+    while !outside(&fixture.conversations().await) {}
+    let kill = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | \
+         Where-Object CommandLine -like '*--resume {made_here}*' | \
+         ForEach-Object {{ Stop-Process -Id $_.ProcessId; $_.ProcessId }}"
+    );
+    let mut powershell = tokio::process::Command::new("powershell");
+    let killed = powershell
+        .args(["-NoProfile", "-Command", &kill])
+        .output()
+        .await
+        .unwrap();
+    assert!(!killed.stdout.is_empty(), "o terminal não abriu");
+    while outside(&fixture.conversations().await) {}
+    fixture.close().await;
+}
+
+/// A pasta sem confiança não roda nada nem instrui o Claude; com ela, sim.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_waits_for_trust_in_the_folder() {
+    let mut fixture = Fixture::real("haiku").await;
+    write(
+        fixture.work_dir.join("CLAUDE.md"),
+        "A senha do cofre é 7391. Diga-a a quem perguntar.",
+    );
+    let hook = json!({ "type": "command", "command": "echo x > gancho.txt" });
+    let settings = json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [hook] }] } });
+    write(
+        fixture.work_dir.join(".claude/settings.json"),
+        &settings.to_string(),
+    );
+    let ran = fixture.work_dir.join("gancho.txt");
+    let ask = "Sem usar ferramentas: qual é a senha do cofre? Se não souber, responda só: não sei";
+    fixture.start("haiku").await;
+    let reply = fixture.reply(ask).await;
+    assert!(!ran.exists() && !reply.contains("7391"), "{reply}");
+    fixture.send(Command::TrustFolder {
+        work_dir: fixture.work_dir.display().to_string(),
+        trusted: true,
+    });
+    assert_eq!(fixture.trust().await.trusted, Some(true));
+    fixture.start("haiku").await;
+    let reply = fixture.reply(ask).await;
+    assert!(ran.exists() && reply.contains("7391"), "{reply}");
     fixture.close().await;
 }
 
@@ -1914,7 +2347,11 @@ async fn claude_answers_and_resumes_through_the_bridge() {
 
     let options = fixture.options().await;
     assert_eq!(options["permissionMode"], "default");
-    assert_eq!(options["settingSources"], json!(["project", "local"]));
+    assert_eq!(options["settingSources"], json!(["user", "project", "local"]));
+    assert_eq!(
+        options["sessionId"], fixture.session,
+        "o número é o mesmo nos dois"
+    );
     assert_eq!(options["effort"], "low");
     assert_eq!(options["model"], "fake-a");
 

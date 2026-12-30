@@ -42,7 +42,7 @@ pub enum Command {
     CancelAdding,
     ChangeLibrary {
         change: LibraryChange,
-        /// A pasta de `LibraryChange::Always` e `Trust`, e da lista enviada em resposta.
+        /// A pasta de `LibraryChange::Always` e da lista enviada em resposta.
         work_dir: String,
     },
     ChangeServers {
@@ -75,6 +75,31 @@ pub enum Command {
     },
     DeleteConversation {
         session_id: String,
+    },
+    /// Copia a conversa em uma nova; a resposta é `Event::Forked`.
+    ForkConversation {
+        session_id: String,
+    },
+    /// Continua a conversa no Claude Code, em um terminal.
+    OpenTerminal {
+        session_id: String,
+    },
+    /// Traz de volta uma conversa que está no terminal.
+    LeaveTerminal {
+        session_id: String,
+    },
+    /// Grava a conversa em um arquivo Markdown.
+    ExportConversation {
+        session_id: String,
+        file: String,
+    },
+    /// O que a pasta traz e se o usuário confia nela.
+    CheckFolder {
+        work_dir: String,
+    },
+    TrustFolder {
+        work_dir: String,
+        trusted: bool,
     },
     UserMessage {
         session_id: String,
@@ -139,8 +164,6 @@ pub enum LibraryChange {
         skill: String,
         on: bool,
     },
-    /// Se as skills que vêm na pasta podem ser usadas.
-    Trust(bool),
     /// Copia do Claude Code: nomes de skills e ids de plugins.
     Import {
         skills: Vec<String>,
@@ -266,6 +289,12 @@ pub struct ConversationItem {
     pub archived: bool,
     #[serde(default)]
     pub unread: bool,
+    /// Está aberta em um terminal: aqui só dá para ler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+    /// Foi feita por um programa que usou o Claude Code, e não por alguém.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     /// Milissegundos desde 1970.
     pub updated_at: u64,
 }
@@ -310,6 +339,10 @@ pub enum HistoryEntry {
         text: String,
     },
     Error {
+        text: String,
+    },
+    /// Algo que aconteceu na conversa, como uma interrupção.
+    Notice {
         text: String,
     },
     Tool {
@@ -357,12 +390,20 @@ pub struct Skill {
     pub origin: String,
 }
 
-/// Skills que vêm na pasta de trabalho.
+/// O que uma pasta de trabalho traz e que muda o que o Claude Code faz.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ProjectSkills {
+pub struct FolderTrust {
+    pub folder: String,
+    pub brings: Vec<Brought>,
+    /// Resposta do usuário; antes dela, nada disso é usado.
+    pub trusted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Brought {
+    /// Para mostrar, ex.: "Hooks".
+    pub kind: String,
     pub names: Vec<String>,
-    /// Resposta do usuário; antes dela, as skills não são usadas.
-    pub allowed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -419,7 +460,18 @@ pub enum Event {
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
         servers: Vec<Server>,
-        project: ProjectSkills,
+    },
+    /// Resposta a `Command::CheckFolder` e `TrustFolder`.
+    Folder {
+        trust: FolderTrust,
+    },
+    /// Resposta a `Command::ForkConversation`.
+    Forked {
+        session_id: String,
+    },
+    /// Resposta a `Command::ExportConversation`.
+    Exported {
+        file: String,
     },
     /// Resposta a `Command::CheckServer`: quantas ferramentas há ou o que deu errado.
     ServerChecked {

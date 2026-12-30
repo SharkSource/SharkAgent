@@ -7,7 +7,7 @@
 
 Uma janela do Windows para o [Claude Code](https://code.claude.com/docs), para uso pessoal: conversas em abas,
 projetos, permissões com a alteração na tela, voz e ditado. O trabalho é feito pelo Claude Code
-instalado no seu computador, com a sua conta.
+instalado no seu computador, com a sua conta, as suas configurações e as conversas que você já tem.
 
 > **Este código é a versão 2.0, em construção.** Ela troca os vários provedores da 1.x só pelo Claude,
 > e ainda não tem instalador. A versão publicada é a 1.1.0, que segue no ramo `main`. O que falta está
@@ -42,7 +42,11 @@ app/src/
 │   ├── claude.rs     uma conversa com o Claude, os modelos e os limites
 │   ├── bridge.rs     abre a ponte em Node (pasta bridge/) e baixa o Agent SDK
 │   ├── events.rs     o que uma conversa emite e os pedidos de permissão
-│   ├── store.rs      conversas salvas em disco
+│   ├── sessions.rs   as conversas do Claude Code e as marcas do app (sessions.json)
+│   ├── terminal.rs   conversas abertas em um terminal
+│   ├── trust.rs      confiança em uma pasta (trust.json)
+│   ├── export.rs     conversa em Markdown
+│   ├── store.rs      conversas das versões 1.x, só para ler
 │   ├── library.rs    skills e plugins: leitura e entrega ao Claude
 │   ├── collection.rs biblioteca em disco: importar, remover e escolhas
 │   ├── source.rs     o que há em uma pasta ou em um repositório do GitHub
@@ -121,7 +125,8 @@ Claude Code e uma chave de API, que é opcional: sem ela, vale a conta com que v
 com ela, o uso é cobrado pela chave, e não pelo plano.
 
 Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, abas, voz e
-últimas escolhas), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `providers.json` (a chave
+últimas escolhas), `sessions.json` (conversas fixadas, seções e outras marcas), `trust.json` (as pastas em
+que você confia), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `providers.json` (a chave
 de API). O último tem este formato, para quem quiser editar:
 
 ```json
@@ -137,13 +142,14 @@ colada no arquivo vale na hora, e o app a troca pela forma cifrada (`dpapi:…`)
 só abre na mesma conta do mesmo computador: em outro, cole a chave de novo.
 
 **Quem vem da 1.x:** os outros provedores que estiverem no arquivo ficam como estão e não são usados. As
-conversas feitas com eles podem ser lidas e copiadas, mas não continuadas.
+conversas feitas com o Claude continuam, com o nome, a seção e a fixação. As dos outros provedores, em
+`%APPDATA%\SharkAgent\conversations`, podem ser lidas e copiadas, mas não continuadas.
 
 ## Conversas
 
-Cada conversa é um arquivo JSON em `%APPDATA%\SharkAgent\conversations`, salvo ao fim de
-cada resposta. Ao reabrir uma, a próxima mensagem continua com o contexto anterior. Uma
-conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
+As conversas são as do Claude Code, e o app mostra todas as deste computador, de qualquer pasta, inclusive
+as que você começou no terminal. O nome, o arquivamento e a exclusão valem nos dois. As feitas por programas,
+como as do `claude -p`, ficam só em **Procurar**, no fim, até você usar uma delas. Uma conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
 lado do título, na navegação, fica cheio quando ela espera uma decisão sua.
 
 Embaixo da caixa de mensagem ficam a pasta do projeto, o modelo, o esforço e os limites. O esforço
@@ -166,9 +172,13 @@ conversa da lateral, ou o botão direito nela, permite:
 - **Mover para projeto**: o agente passa a trabalhar na pasta escolhida, a partir da próxima
   mensagem. Nenhum arquivo é movido.
 - **Mover para a seção**: agrupa conversas na lateral com um nome seu.
+- **Ramificar**: cria uma cópia, para seguir por outro caminho sem mudar a original.
+- **Abrir no terminal**: continua a conversa no Claude Code. Enquanto ela estiver lá, o app só a mostra,
+  porque escrever nos dois lugares a dividiria em duas. Ao fechar o terminal, ela volta a ser daqui.
+- **Exportar**: grava a conversa em Markdown.
 - **Arquivar**: tira da lateral. As arquivadas ficam no fim de **Procurar**, e enviar uma
   mensagem a uma delas a traz de volta.
-- **Apagar**: do computador, sem volta.
+- **Apagar**: do computador e do Claude Code, sem volta.
 
 Os projetos têm um menu parecido. O nome que você der a um projeto só vale no app: a pasta
 não é renomeada. Arquivar ou apagar um projeto faz o mesmo com as conversas dele, e nunca
@@ -178,8 +188,9 @@ Clicar em um projeto da lateral começa uma conversa na pasta dele. O botão de 
 barra de título, recolhe a lateral aos ícones; em janelas estreitas ela já começa
 recolhida e, quando aberta, fica por cima da página.
 
-O contexto fica no histórico do próprio Claude Code: se ele for apagado, a
-conversa ainda pode ser lida, mas não continuada.
+O `/resume` do terminal só lista as conversas que começaram nele. Para abrir lá uma que começou aqui, use
+**Abrir no terminal**. O Claude Code apaga sozinho as conversas antigas (veja `cleanupPeriodDays` na
+documentação dele).
 
 ## Anexos
 
@@ -235,8 +246,8 @@ fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e
 
 ## Skills e plugins
 
-O SharkAgent tem a sua própria biblioteca, em `%APPDATA%\SharkAgent\library`, e só o que está
-nela vale nas conversas. Há duas formas de trazer itens, nas seções Skills e
+Valem nas conversas as skills e os plugins do seu Claude Code. O SharkAgent soma a eles uma biblioteca
+própria, em `%APPDATA%\SharkAgent\library`. Há duas formas de trazer itens, nas seções Skills e
 Plugins dos **Ajustes**:
 
 - **Importar do Claude Code** copia o que você marcar; o original não muda, e cada plugin chega
@@ -256,18 +267,16 @@ podem pedir que o agente rode comandos. Instale só de quem você confia.
 
 - **Chamada por você:** digite `@` em qualquer ponto da mensagem e escolha; as setas movem,
   `Enter` ou `Tab` completa e `Esc` fecha a lista. Dá para chamar mais de uma.
-- **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega.
+- **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega. Enquanto houver na
+  biblioteca uma skill assim, ele também pergunta pelas do Claude Code.
 - **Automática:** no menu da skill, "Deixar o agente usar sozinho" dispensa a pergunta.
 - **Sempre, em um projeto:** no mesmo menu, "Usar sempre em" põe as instruções em toda conversa
   daquela pasta. Elas ocupam a memória do modelo; o menu mostra quanto.
 
-As skills que vêm em `.claude/skills` na pasta do projeto só são usadas depois que você permite. O app
-pergunta uma vez por pasta.
-
 **Plugins** são pacotes de skills, agentes e servidores MCP, que o Claude Code usa por inteiro, inclusive as
 automações (hooks) e o suporte a linguagens (LSP). Um botão liga cada um.
 
-> A biblioteca própria sai na 2.0: o app passará a usar as skills e os plugins do Claude Code.
+> A biblioteca própria sai na 2.0: ficarão só as skills e os plugins do Claude Code.
 
 ## Servidores MCP
 
@@ -288,15 +297,18 @@ valores aceitam `${VARIAVEL}`, trocada pela variável de ambiente do Windows.
 
 ## Configurações do Claude Code
 
-Para valer só a biblioteca, o Claude roda no app sem as suas configurações pessoais do Claude Code:
-plugins, skills, agentes, hooks, permissões já liberadas e o `CLAUDE.md` global. Continuam valendo o
-`CLAUDE.md` e as configurações do projeto, as skills que já vêm no Claude Code e os conectores da sua
-conta. Dos servidores MCP, ele recebe os do app. Fora dele, nada muda.
+O Claude trabalha no app como no terminal: com os seus plugins, skills, agentes, hooks, permissões, servidores
+MCP e o seu `CLAUDE.md`. Os servidores e a biblioteca do app somam-se a isso. O app não muda essas
+configurações.
+
+O que vem **dentro de uma pasta** pede antes a sua confiança, porque pode rodar programas: hooks, servidores,
+comandos, permissões, skills e o `CLAUDE.md` dela. Na primeira vez, um cartão mostra o que ela traz, com
+**Confiar** e **Abrir sem isto**. Sem a sua resposta, nada disso é carregado. Se os hooks, os servidores ou a
+lista de skills mudarem, o app pergunta de novo.
 
 ## Permissões e segurança
 
-- Valem as regras do Claude Code e as configurações do projeto aberto, que podem conter hooks. Abra só pastas
-  em que confia.
+- Valem as suas regras do Claude Code e, nas pastas em que você confia, as da pasta.
 - O que ele pede para fazer aparece na tela, com a alteração, e só acontece se você permitir.
 - **Servidores MCP:** um servidor local é um programa e roda com os seus privilégios. As chaves dos que
   vêm em plugins saem das variáveis de ambiente; as dos seus ficam no `mcp.json`.

@@ -489,7 +489,6 @@ mod tests {
             skills: vec![skill("revisar", false), skill("rever", true)],
             plugins: Vec::new(),
             servers: Vec::new(),
-            project: Default::default(),
         });
         state.show(Page::New);
         state.set_draft("@re".into());

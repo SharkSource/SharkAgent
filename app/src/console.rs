@@ -267,6 +267,9 @@ impl Console {
             | Event::History { .. }
             | Event::Status { .. }
             | Event::Limits { .. }
+            | Event::Folder { .. }
+            | Event::Forked { .. }
+            | Event::Exported { .. }
             | Event::Exited => {}
         }
     }

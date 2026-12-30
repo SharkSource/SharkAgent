@@ -26,10 +26,15 @@ pub struct Account {
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub providers: PathBuf,
+    /// Conversas das versões 1.x, só para ler.
     pub conversations: PathBuf,
+    /// Marcas das conversas do Claude Code; veja `sessions`.
+    pub sessions: PathBuf,
+    /// As pastas em que o usuário confia; veja `trust`.
+    pub trust: PathBuf,
     /// Skills e plugins do SharkAgent; veja `collection`.
     pub library: PathBuf,
-    /// Pasta de configuração do Claude Code, de onde se importam skills e plugins.
+    /// Pasta de configuração do Claude Code.
     pub claude: PathBuf,
     pub github: GitHub,
     /// Servidores MCP do usuário, com as chaves deles; veja `servers`.
@@ -40,10 +45,15 @@ pub struct Paths {
     pub program: Option<PathBuf>,
 }
 
+/// A pasta do usuário.
+pub fn home() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    home.map(PathBuf::from).unwrap_or_default()
+}
+
 impl Paths {
     pub fn from_env() -> Self {
         let var = |name| std::env::var_os(name).map(PathBuf::from);
-        let home = || var("USERPROFILE").or_else(|| var("HOME")).unwrap_or_default();
         let app_data = || var("APPDATA").unwrap_or_else(|| home().join(".config"));
         Self::new(
             var("SHARKAGENT_CONFIG").unwrap_or_else(|| app_data().join("SharkAgent").join("providers.json")),
@@ -52,15 +62,16 @@ impl Paths {
     }
 
     pub fn new(providers: PathBuf, claude: PathBuf) -> Self {
-        let conversations = providers.with_file_name("conversations");
         let library = providers.with_file_name("library");
         Self {
             servers: servers_file(&providers),
             bridge: providers.with_file_name("bridge"),
             program: None,
             library,
+            conversations: providers.with_file_name("conversations"),
+            sessions: providers.with_file_name("sessions.json"),
+            trust: providers.with_file_name("trust.json"),
             providers,
-            conversations,
             claude,
             github: GitHub::default(),
         }

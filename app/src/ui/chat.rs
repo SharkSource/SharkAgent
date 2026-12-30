@@ -6,7 +6,7 @@ use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
     composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
 };
-use super::{Chat, Message};
+use super::{Chat, Message, library};
 use crate::diff::{Block, Kind};
 use crate::protocol::EFFORTS;
 use crate::state::{
@@ -119,12 +119,19 @@ pub fn conversation(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> Grid {
-    if conversation.item.old {
-        let notice = InfoBar::new()
-            .severity(InfoBarSeverity::Informational)
-            .is_open(true)
-            .is_closable(false)
-            .message("Conversa da versão anterior, com um provedor que o SharkAgent não usa mais. Dá para ler e copiar, mas não para continuar")
+    if !conversation.can_write() {
+        let (reason, actions) = if conversation.item.old {
+            let reason = "Conversa da versão anterior, que o Claude Code não tem. Dá para ler e copiar, mas não para continuar";
+            (reason, Vec::new())
+        } else {
+            let reason = "Esta conversa está aberta no terminal. Feche-a lá antes de continuar aqui: escrever nos dois lugares a dividiria em duas";
+            let id = conversation.item.session_id.clone();
+            let here = Button::new()
+                .content("Continuar aqui")
+                .on_click(context.message(Message::Terminal(id, false)));
+            (reason, vec![keyed("here", here)])
+        };
+        let notice = library::notice(reason, actions, palette)
             .max_width(READING)
             .margin(Thickness::new(MARGIN, 8.0, MARGIN, 16.0))
             .grid_row(1);

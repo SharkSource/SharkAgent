@@ -8,22 +8,24 @@ use super::config::{self, Paths};
 use super::events::{AgentEvent, Cancel, uuid};
 use super::log::log;
 use super::secrets::redact_event;
+use super::sessions::{Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
-use super::{attach, collection, incoming, library, mcp, servers};
+use super::{attach, collection, export, incoming, library, mcp, servers, terminal, trust};
 use crate::protocol::{
     Command, ConversationItem, Event, HistoryEntry, ItemChange, ReviewItem, Status, step_of,
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
-const MAX_TITLE: usize = 60;
+/// De quanto em quanto tempo ver quais conversas estão abertas em um terminal.
+const WATCH: Duration = Duration::from_secs(3);
 
 /// Conversa com um agente pronto para responder.
 struct Session {
@@ -159,6 +161,10 @@ enum Job {
     Command(Command),
     Message(Message),
     AfterTurn(Arc<Session>),
+    /// As conversas abertas em um terminal mudaram; estas são as de agora.
+    Running(BTreeSet<String>),
+    /// O terminal aberto daqui para esta conversa fechou.
+    TerminalClosed(String),
     Shutdown,
 }
 
@@ -199,12 +205,18 @@ pub async fn serve(
         paths: paths.clone(),
         link: Arc::clone(&link),
         store: Store::new(paths.conversations.clone()),
+        sessions: Sessions::new(&paths, Arc::clone(&link)),
+        kept: HashMap::new(),
+        running: BTreeSet::new(),
+        sent: HashSet::new(),
+        claimed: HashSet::new(),
         live: Arc::clone(&live),
         additions: Arc::clone(&finder.additions),
         active: String::new(),
         jobs: jobs.clone(),
     };
     let worker = tokio::spawn(host.run(queue));
+    let watching = tokio::spawn(watch(paths.claude.clone(), jobs.clone()));
     outlet.send(Event::Ready);
 
     loop {
@@ -251,6 +263,10 @@ pub async fn serve(
                     check.abort();
                 }
             }
+            Some(Command::CheckFolder { work_dir }) => {
+                let (outlet, paths) = (outlet.clone(), paths.clone());
+                tokio::task::spawn_blocking(move || show_folder(&paths, &work_dir, &outlet));
+            }
             Some(Command::CheckLimits) => {
                 tokio::spawn(check_limits(paths.clone(), Arc::clone(&link), outlet.clone()));
             }
@@ -293,6 +309,7 @@ pub async fn serve(
     for check in checking.values() {
         check.abort();
     }
+    watching.abort();
     // Entra no fim da fila, para não perder o salvamento do último turno.
     _ = jobs.send(Job::Shutdown);
     _ = worker.await;
@@ -305,8 +322,30 @@ fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
         skills: listing.skills,
         plugins: listing.plugins,
         servers: listing.servers,
-        project: listing.project,
     });
+}
+
+fn show_folder(paths: &Paths, work_dir: &str, outlet: &Outlet) {
+    let trust = trust::check(paths, Path::new(work_dir));
+    outlet.send(Event::Folder { trust });
+}
+
+/// Avisa quando uma conversa é aberta ou fechada em um terminal.
+async fn watch(claude: PathBuf, jobs: mpsc::UnboundedSender<Job>) {
+    let mut before = BTreeSet::new();
+    loop {
+        let claude = claude.clone();
+        let look = tokio::task::spawn_blocking(move || terminal::running(&claude));
+        if let Ok(now) = look.await
+            && now != before
+        {
+            before.clone_from(&now);
+            if jobs.send(Job::Running(now)).is_err() {
+                return;
+            }
+        }
+        tokio::time::sleep(WATCH).await;
+    }
 }
 
 async fn check_server(mut shelf: library::Shelf, name: String, client: Client, outlet: Outlet) {
@@ -345,8 +384,18 @@ struct Host {
     outlet: Outlet,
     paths: Paths,
     link: Arc<Link>,
+    /// As das versões 1.x.
     store: Store,
+    sessions: Sessions,
     live: Live,
+    /// Conversas fechadas com algo que o Claude Code não chegou a receber.
+    kept: HashMap<String, Conversation>,
+    /// Abertas agora em um terminal.
+    running: BTreeSet<String>,
+    /// Mandadas daqui para um terminal, que pode ainda não ter aberto.
+    sent: HashSet<String>,
+    /// O usuário quis continuar aqui, mesmo com o terminal aberto.
+    claimed: HashSet<String>,
     additions: Additions,
     /// Conversa aberta na interface. Ociosa, só ela mantém o agente.
     active: String,
@@ -360,6 +409,11 @@ impl Host {
                 Job::Command(command) => self.handle(command).await,
                 Job::Message(message) => self.message(message).await,
                 Job::AfterTurn(session) => self.after_turn(session).await,
+                Job::Running(now) => self.set_running(now).await,
+                Job::TerminalClosed(id) => {
+                    self.sent.remove(&id);
+                    self.refresh().await
+                }
                 Job::Shutdown => break,
             };
             if let Err(error) = result {
@@ -372,13 +426,12 @@ impl Host {
             .iter()
             .map(|session| {
                 let agent = Arc::clone(session.agent());
-                let interrupted = session.busy();
-                (interrupted, tokio::spawn(async move { agent.dispose().await }))
+                tokio::spawn(async move { agent.dispose().await })
             })
             .collect();
-        for (session, (interrupted, closed)) in sessions.iter().zip(closing) {
+        // O Claude Code é interrompido antes de sair, e guarda o que já respondeu.
+        for closed in closing {
             _ = closed.await;
-            self.save_interrupted(session, interrupted);
         }
     }
 
@@ -388,7 +441,7 @@ impl Host {
 
     async fn handle(&mut self, command: Command) -> Result<()> {
         match command {
-            Command::ListConversations => self.list(),
+            Command::ListConversations => self.refresh().await,
             Command::ChangeLibrary { change, work_dir } => {
                 let folder = PathBuf::from(&work_dir);
                 let work = move |paths: &Paths| collection::change(paths, &folder, change);
@@ -431,7 +484,7 @@ impl Host {
                 let conversation = Conversation {
                     item,
                     entries: Vec::new(),
-                    state: Value::Null,
+                    state: Value::Null, // Nada a retomar.
                     status: Status {
                         effort,
                         ..Status::default()
@@ -446,24 +499,47 @@ impl Host {
             }
             Command::OpenConversation { session_id } => {
                 self.activate(&session_id).await;
-                self.open(&session_id)
+                self.open(&session_id).await
             }
-            Command::ChangeConversation {
-                session_id,
-                change: ItemChange::Move(folder),
-            } => self.move_to(&session_id, folder).await,
-            Command::ChangeConversation { session_id, change } => {
-                self.change_item(&session_id, |item| change.apply(item))
-            }
-            Command::SetEffort { session_id, effort } => self.set_effort(&session_id, effort),
-            Command::DeleteConversation { session_id } => {
-                let session = self.live().remove(&session_id);
-                if let Some(session) = session {
-                    session.muted.store(true, SeqCst);
-                    session.agent().dispose().await;
+            Command::ChangeConversation { session_id, change } => self.change_item(&session_id, change).await,
+            Command::SetEffort { session_id, effort } => {
+                if let Some(session) = find(&self.live, &session_id) {
+                    Arc::clone(session.agent()).set_effort(&effort);
+                    session.conversation().status.effort = Some(effort.clone());
                 }
-                self.store.remove(&session_id)?;
-                self.list()
+                self.sessions
+                    .change(&session_id, |mark| mark.effort = Some(effort))
+            }
+            Command::DeleteConversation { session_id } => self.delete(&session_id).await,
+            Command::ForkConversation { session_id } => {
+                let busy = find(&self.live, &session_id).is_some_and(|session| session.busy());
+                ensure!(!busy, "espere a resposta terminar para ramificar a conversa");
+                let copy = self.sessions.fork(&session_id).await?;
+                self.refresh().await?;
+                self.outlet.send(Event::Forked { session_id: copy });
+                Ok(())
+            }
+            Command::OpenTerminal { session_id } => self.open_terminal(&session_id).await,
+            Command::LeaveTerminal { session_id } => {
+                self.sent.remove(&session_id);
+                if self.running.contains(&session_id) {
+                    self.claimed.insert(session_id);
+                }
+                self.refresh().await
+            }
+            Command::ExportConversation { session_id, file } => {
+                let conversation = self.find(&session_id).await?;
+                export::write(&conversation, Path::new(&file))?;
+                self.outlet.send(Event::Exported { file });
+                Ok(())
+            }
+            Command::TrustFolder { work_dir, trusted } => {
+                let folder = PathBuf::from(&work_dir);
+                // Quem está aberto nela leu a pasta com a resposta de antes.
+                self.renew().await;
+                let answered = trust::answer(&self.paths, &folder, trusted);
+                show_folder(&self.paths, &work_dir, &self.outlet);
+                answered
             }
             Command::CheckAccount
             | Command::ListLibrary { .. }
@@ -473,6 +549,7 @@ impl Host {
             | Command::PrepareUpdate { .. }
             | Command::CancelAdding
             | Command::CheckServer { .. }
+            | Command::CheckFolder { .. }
             | Command::CheckLimits
             | Command::PermissionResponse { .. }
             | Command::UserMessage { .. }
@@ -485,14 +562,8 @@ impl Host {
         work_dir: &str,
         work: impl FnOnce(&Paths) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        // As ociosas reabrem na próxima mensagem, já com a escolha nova. Fechadas antes,
-        // também soltam os arquivos de um plugin que vai ser removido ou trocado.
-        for id in self.idle(|conversation| !conversation.entries.is_empty()) {
-            self.close(&id).await;
-        }
-        for session in self.live().values() {
-            session.stale.store(true, SeqCst);
-        }
+        // Antes, para soltarem os arquivos de um plugin que vai ser removido ou trocado.
+        self.renew().await;
         let paths = self.paths.clone();
         let saved = tokio::task::spawn_blocking(move || work(&paths)).await;
         // Mesmo com erro: a tela volta a mostrar o que está valendo.
@@ -500,67 +571,211 @@ impl Host {
         saved?
     }
 
-    fn change_item(&mut self, id: &str, change: impl FnOnce(&mut ConversationItem)) -> Result<()> {
-        let conversation = match find(&self.live, id) {
-            Some(session) => {
-                let mut conversation = session.conversation();
-                change(&mut conversation.item);
-                conversation.clone()
-            }
-            None => {
-                let mut conversation = self.store.read(id)?;
-                change(&mut conversation.item);
-                conversation
-            }
-        };
-        if !conversation.entries.is_empty() {
-            self.store.save(&conversation)?;
+    /// Fecha os agentes ociosos, que reabrem na próxima mensagem já com a escolha nova; os
+    /// outros são refeitos quando terminarem de responder.
+    async fn renew(&mut self) {
+        for id in self.idle(|conversation| !conversation.entries.is_empty()) {
+            self.close(&id).await;
         }
-        self.list()
+        for session in self.live().values() {
+            session.stale.store(true, SeqCst);
+        }
     }
 
-    /// O agente é fechado, e a próxima mensagem o abre já na pasta nova.
-    async fn move_to(&mut self, id: &str, folder: String) -> Result<()> {
-        let path = Path::new(&folder);
-        ensure!(
-            path.is_absolute() && path.is_dir(),
-            "a pasta não existe: {folder}"
-        );
-        let busy = find(&self.live, id).is_some_and(|session| session.busy());
-        ensure!(!busy, "espere a resposta terminar para mover a conversa");
-        self.change_item(id, |item| item.work_dir = folder)?;
-        self.close(id).await;
-        Ok(())
-    }
-
-    /// Guardado na conversa, para valer também quando ela for retomada.
-    fn set_effort(&mut self, id: &str, effort: String) -> Result<()> {
-        let conversation = match find(&self.live, id) {
-            Some(session) => {
-                Arc::clone(session.agent()).set_effort(&effort);
-                let mut conversation = session.conversation();
-                conversation.status.effort = Some(effort);
-                conversation.clone()
-            }
-            None => {
-                let mut conversation = self.store.read(id)?;
-                conversation.status.effort = Some(effort);
-                conversation
-            }
-        };
-        if conversation.entries.is_empty() {
+    async fn change_item(&mut self, id: &str, change: ItemChange) -> Result<()> {
+        if !self.sessions.has(id) && self.store.has(id) {
+            let mut conversation = self.store.read(id)?;
+            change.apply(&mut conversation.item);
+            self.store.save(&conversation)?;
+            self.list();
             return Ok(());
         }
-        self.store.save(&conversation)
+        if let ItemChange::Move(folder) = &change {
+            let path = Path::new(folder);
+            ensure!(
+                path.is_absolute() && path.is_dir(),
+                "a pasta não existe: {folder}"
+            );
+            let busy = find(&self.live, id).is_some_and(|session| session.busy());
+            ensure!(!busy, "espere a resposta terminar para mover a conversa");
+        }
+        if let Some(session) = find(&self.live, id) {
+            change.apply(&mut session.conversation().item);
+        }
+        if let Some(conversation) = self.kept.get_mut(id) {
+            change.apply(&mut conversation.item);
+        }
+        match change {
+            ItemChange::Pin(on) => self.sessions.change(id, |mark| mark.pinned = on)?,
+            ItemChange::Unread(on) => self.sessions.change(id, |mark| mark.unread = on)?,
+            ItemChange::Section(name) => self.sessions.change(id, |mark| mark.section = name)?,
+            ItemChange::Move(folder) => {
+                self.sessions.change(id, |mark| mark.work_dir = folder)?;
+                // A próxima mensagem abre outro agente, já na pasta nova.
+                self.close(id).await;
+            }
+            // O nome e o arquivo são do Claude Code, e valem também no terminal. O que ele ainda
+            // não conhece muda só aqui.
+            ItemChange::Rename(_) | ItemChange::Archive(_) if !self.sessions.has(id) => {}
+            ItemChange::Rename(title) => self.sessions.rename(id, &title).await?,
+            ItemChange::Archive(on) => self.sessions.archive(id, on).await?,
+        }
+        self.refresh().await
     }
 
-    fn list(&mut self) -> Result<()> {
-        let items = self.store.list()?;
-        self.outlet.send(Event::Conversations { items });
+    async fn delete(&mut self, id: &str) -> Result<()> {
+        if self.is_outside(id) {
+            self.list();
+            bail!("feche a conversa no terminal antes de apagá-la");
+        }
+        let session = self.live().remove(id);
+        if let Some(session) = session {
+            session.muted.store(true, SeqCst);
+            session.agent().dispose().await;
+        }
+        self.kept.remove(id);
+        // As da versão 1.x que ela continua iriam reaparecer.
+        for (item, session) in self.store.list()? {
+            if item.session_id == id || session.as_deref() == Some(id) {
+                self.store.remove(&item.session_id)?;
+            }
+        }
+        let removed = self.sessions.remove(id).await;
+        self.refresh().await?;
+        removed
+    }
+
+    async fn open_terminal(&mut self, id: &str) -> Result<()> {
+        let busy = find(&self.live, id).is_some_and(|session| session.busy());
+        ensure!(!busy, "espere a resposta terminar para abrir no terminal");
+        self.close(id).await;
+        self.sessions.refresh().await?;
+        let item = self.sessions.item(id);
+        let item = item.context("o Claude Code ainda não conhece esta conversa; envie uma mensagem antes")?;
+        ensure!(!self.is_outside(id), "esta conversa já está aberta no terminal");
+        let folder = work_dir(&item)?;
+        let mut terminal = terminal::open(&self.paths, &folder, id)?;
+        // Ele pode fechar antes de se anunciar, e aí `watch` não o veria.
+        let (jobs, closed) = (self.jobs.clone(), id.to_owned());
+        std::thread::spawn(move || {
+            _ = terminal.wait();
+            _ = jobs.send(Job::TerminalClosed(closed));
+        });
+        self.claimed.remove(id);
+        self.sent.insert(id.to_owned());
+        self.list();
         Ok(())
     }
 
-    fn open(&self, id: &str) -> Result<()> {
+    /// Chega sempre que uma conversa é aberta ou fechada em um terminal.
+    async fn set_running(&mut self, now: BTreeSet<String>) -> Result<()> {
+        self.sent.retain(|id| !now.contains(id));
+        self.claimed.retain(|id| now.contains(id));
+        // O terminal vai mudar a conversa: o que se guardou dela aqui fica velho.
+        self.kept
+            .retain(|id, conversation| !now.contains(id) || conversation.session().is_none());
+        self.running = now;
+        // As ociosas daqui dão lugar às de lá.
+        for id in self.idle(|conversation| self.is_outside(&conversation.item.session_id)) {
+            self.close(&id).await;
+        }
+        self.refresh().await
+    }
+
+    fn is_outside(&self, id: &str) -> bool {
+        (self.running.contains(id) || self.sent.contains(id)) && !self.claimed.contains(id)
+    }
+
+    /// Pergunta ao Claude Code e manda a lista. Mesmo com erro, vai o que já se sabia.
+    async fn refresh(&mut self) -> Result<()> {
+        let refreshed = self.sessions.refresh().await;
+        if refreshed.is_ok()
+            && let Err(error) = self.adopt()
+        {
+            log(format!("conversas da versão anterior: {error:#}"));
+        }
+        self.list();
+        refreshed
+    }
+
+    /// As conversas do Claude feitas na versão 1.x continuam no Claude Code: as marcas delas
+    /// passam para lá, uma vez.
+    fn adopt(&mut self) -> Result<()> {
+        for (item, session) in self.store.list()? {
+            let Some(session) = session.filter(|id| self.sessions.has(id) && !self.sessions.is_marked(id))
+            else {
+                continue;
+            };
+            let mark = Mark {
+                pinned: item.pinned,
+                section: item.section,
+                unread: item.unread,
+                used: true,
+                work_dir: item.work_dir,
+                model: item.model,
+                effort: None,
+                title: item.title,
+            };
+            self.sessions.change(&session, |new| *new = mark)?;
+        }
+        Ok(())
+    }
+
+    /// Manda à interface todas as conversas, da mais recente para a mais antiga.
+    fn list(&mut self) {
+        let mut items: HashMap<String, ConversationItem> = HashMap::new();
+        for item in self.sessions.items() {
+            items.insert(item.session_id.clone(), item);
+        }
+        let old = self.store.list().unwrap_or_else(|error| {
+            log(format!("{error:#}"));
+            Vec::new()
+        });
+        for (item, session) in old {
+            if !session.is_some_and(|session| self.sessions.has(&session)) {
+                items.insert(item.session_id.clone(), item);
+            }
+        }
+        // As que o Claude Code ainda não conhece, e o que ele ainda não gravou das outras.
+        let live: Vec<_> = self.live().values().cloned().collect();
+        let live = live.iter().map(|session| session.conversation().clone());
+        for conversation in live.chain(self.kept.values().cloned()) {
+            if conversation.entries.is_empty() {
+                continue;
+            }
+            let updated_at = conversation.item.updated_at;
+            let item = items.entry(conversation.item.session_id.clone());
+            let item = item.or_insert(conversation.item);
+            item.updated_at = item.updated_at.max(updated_at);
+        }
+        let mut items: Vec<_> = items.into_values().collect();
+        for item in &mut items {
+            item.outside = self.is_outside(&item.session_id);
+        }
+        items.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        self.outlet.send(Event::Conversations { items });
+    }
+
+    /// Uma conversa que não tem agente, com as mensagens.
+    async fn find(&mut self, id: &str) -> Result<Conversation> {
+        if let Some(session) = find(&self.live, id) {
+            return Ok(session.conversation().clone());
+        }
+        if let Some(conversation) = self.kept.get(id) {
+            return Ok(conversation.clone());
+        }
+        if !self.sessions.has(id) {
+            if self.store.has(id) {
+                return self.store.read(id);
+            }
+            self.sessions.refresh().await?;
+        }
+        let mut conversation = self.sessions.read(id).await?;
+        conversation.item.outside = self.is_outside(id);
+        Ok(conversation)
+    }
+
+    async fn open(&mut self, id: &str) -> Result<()> {
         let history = |conversation: &Conversation, busy| {
             self.outlet.send(Event::History {
                 item: conversation.item.clone(),
@@ -569,11 +784,18 @@ impl Host {
                 status: conversation.status.clone(),
             });
         };
-        match find(&self.live, id) {
+        if let Some(session) = find(&self.live, id) {
             // Enviado com a conversa travada, para nenhum evento passar na frente.
-            Some(session) => history(&session.conversation(), session.busy()),
-            None => history(&self.store.read(id)?, false),
+            history(&session.conversation(), session.busy());
+            return Ok(());
         }
+        let conversation = self.find(id).await?;
+        self.outlet.send(Event::History {
+            item: conversation.item,
+            busy: false,
+            entries: conversation.entries,
+            status: conversation.status,
+        });
         Ok(())
     }
 
@@ -584,7 +806,7 @@ impl Host {
         let ready = match self.prepare(&message).await {
             Ok(Some(ready)) => Ok(ready),
             Ok(None) => {
-                let kept = self.keep_unsent(message);
+                let kept = self.keep_unsent(message).await;
                 self.outlet.send(Event::TurnEnd {
                     session_id,
                     ok: false,
@@ -612,15 +834,34 @@ impl Host {
         };
         ask(&mut session.conversation(), text.clone(), files);
         session.busy.store(true, SeqCst);
+        let (model, effort) = {
+            let conversation = session.conversation();
+            (
+                conversation.item.model.clone(),
+                conversation.status.effort.clone(),
+            )
+        };
+        let new = !self.sessions.has(&session_id);
+        let marked = self.sessions.change(&session_id, |mark| {
+            mark.used = true;
+            if new {
+                (mark.model, mark.effort) = (model, effort);
+            }
+        });
         Arc::clone(session.agent()).send(text, attachments);
         if cancel.is_cancelled() {
             session.agent().interrupt();
         }
-        self.save(&session)
+        self.list();
+        marked
     }
 
     /// O agente e os anexos de uma mensagem; nada, se o usuário mandou parar antes.
     async fn prepare(&mut self, message: &Message) -> Result<Option<(Arc<Session>, Attachments)>> {
+        ensure!(
+            !self.is_outside(&message.session_id),
+            "esta conversa está aberta no terminal; feche-a lá ou escolha \"Continuar aqui\""
+        );
         let session = match find(&self.live, &message.session_id) {
             Some(session) if session.agent().is_alive() => session,
             // Uma conversa salva só volta a ter um agente quando recebe uma mensagem. O mesmo
@@ -628,12 +869,14 @@ impl Host {
             open => {
                 let conversation = match open {
                     Some(session) => {
-                        let state = session.agent().snapshot();
+                        let begun = session.agent().has_begun();
                         let mut conversation = session.conversation().clone();
-                        conversation.state = state;
+                        if begun {
+                            conversation.state = resumable(&message.session_id);
+                        }
                         conversation
                     }
-                    None => self.store.read(&message.session_id)?,
+                    None => self.find(&message.session_id).await?,
                 };
                 tokio::select! {
                     session = self.connect(conversation) => session?,
@@ -649,16 +892,17 @@ impl Host {
     }
 
     /// A mensagem que parou antes de chegar ao agente fica na conversa, sem resposta.
-    fn keep_unsent(&mut self, message: Message) -> Result<()> {
-        if let Some(session) = find(&self.live, &message.session_id) {
+    async fn keep_unsent(&mut self, message: Message) -> Result<()> {
+        let id = message.session_id;
+        if let Some(session) = find(&self.live, &id) {
             ask(&mut session.conversation(), message.text, message.files);
-            return self.save(&session);
+        } else {
+            let mut conversation = self.find(&id).await?;
+            ask(&mut conversation, message.text, message.files);
+            self.kept.insert(id, conversation);
         }
-        let mut conversation = self.store.read(&message.session_id)?;
-        ask(&mut conversation, message.text, message.files);
-        conversation.item.updated_at = now();
-        self.store.save(&conversation)?;
-        self.list()
+        self.list();
+        Ok(())
     }
 
     /// Cria o agente da conversa, retomando o estado salvo se houver.
@@ -666,20 +910,22 @@ impl Host {
         let item = conversation.item.clone();
         ensure!(
             !item.old,
-            "esta conversa foi feita com um provedor que o SharkAgent não usa mais; só dá para ler"
+            "esta conversa é da versão anterior do SharkAgent; só dá para ler"
         );
         let account = config::load(&self.paths.providers)?;
-        let work_dir = PathBuf::from(&item.work_dir);
-        ensure!(
-            work_dir.is_absolute() && work_dir.is_dir(),
-            "pasta de trabalho inválida: {}",
-            item.work_dir
-        );
+        // Em uma conversa retomada, só o modelo escolhido aqui; senão, fica o do Claude Code.
+        let resume = conversation.session().is_some();
+        let model = if resume {
+            self.sessions.mark(&item.session_id).model
+        } else {
+            item.model.clone()
+        };
         let config = SessionConfig {
             account,
-            model: item.model,
-            work_dir,
-            resume: conversation.state.clone(),
+            model,
+            work_dir: work_dir(&item)?,
+            session_id: item.session_id.clone(),
+            resume,
             status: conversation.status.clone(),
             paths: self.paths.clone(),
         };
@@ -701,6 +947,7 @@ impl Host {
         });
         let agent = Claude::start(config, &self.link, emit).await?;
         _ = session.agent.set(agent);
+        self.kept.remove(&item.session_id);
         self.live().insert(item.session_id, Arc::clone(&session));
         Ok(session)
     }
@@ -711,24 +958,12 @@ impl Host {
         if !current {
             return Ok(());
         }
-        self.save(&session)?;
+        session.conversation().item.updated_at = now();
         let unneeded = id != self.active || session.stale.load(SeqCst);
-        if unneeded && !session.busy() {
+        if (unneeded || self.is_outside(&id)) && !session.busy() {
             self.close(&id).await;
         }
-        Ok(())
-    }
-
-    fn save(&mut self, session: &Session) -> Result<()> {
-        let state = session.agent().snapshot();
-        let conversation = {
-            let mut conversation = session.conversation();
-            conversation.state = state;
-            conversation.item.updated_at = now();
-            conversation.clone()
-        };
-        self.store.save(&conversation)?;
-        self.list()
+        self.refresh().await
     }
 
     /// Troca a conversa aberta. As que estão trabalhando continuam; as ociosas fecham.
@@ -752,21 +987,32 @@ impl Host {
         let session = self.live().remove(id);
         if let Some(session) = session {
             session.agent().dispose().await;
+            let conversation = session.conversation().clone();
+            if !session.agent().has_begun() && !conversation.entries.is_empty() {
+                self.kept.insert(id.to_owned(), conversation);
+            }
         }
     }
+}
 
-    /// Guarda o que já chegou de uma resposta cortada pelo fechamento do app.
-    fn save_interrupted(&mut self, session: &Session, interrupted: bool) {
-        if !interrupted {
-            return;
-        }
-        let state = session.agent().snapshot();
-        let mut conversation = session.conversation();
-        conversation.state = state;
-        if let Err(error) = self.store.save(&conversation) {
-            log(format!("falha ao salvar a conversa: {error:#}"));
-        }
-    }
+/// A pasta em que o agente vai trabalhar.
+fn work_dir(item: &ConversationItem) -> Result<PathBuf> {
+    ensure!(
+        !item.work_dir.is_empty(),
+        "o Claude Code não guardou a pasta desta conversa; escolha uma em \"Mover para projeto\""
+    );
+    let folder = PathBuf::from(&item.work_dir);
+    ensure!(
+        folder.is_absolute() && folder.is_dir(),
+        "a pasta de trabalho não existe: {}",
+        item.work_dir
+    );
+    Ok(folder)
+}
+
+/// O estado de uma conversa que o Claude Code já guarda.
+fn resumable(id: &str) -> Value {
+    json!({ "sessionId": id })
 }
 
 /// Acrescenta o que o usuário disse.
@@ -774,6 +1020,7 @@ fn ask(conversation: &mut Conversation, text: String, files: Vec<String>) {
     if conversation.item.title.is_empty() {
         conversation.item.title = title_from(&text, &files);
     }
+    conversation.item.updated_at = now();
     conversation.entries.push(HistoryEntry::User { text, files });
 }
 
@@ -871,19 +1118,6 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             Event::TurnEnd { session_id, ok }
         }
     });
-}
-
-/// Primeira linha da mensagem ou, sem texto, o nome do primeiro anexo.
-fn title_from(text: &str, files: &[String]) -> String {
-    let file = files
-        .first()
-        .and_then(|file| Path::new(file).file_name()?.to_str());
-    let line = text.trim().lines().next().or(file).unwrap_or_default().trim();
-    if line.chars().count() <= MAX_TITLE {
-        return line.to_owned();
-    }
-    let start: String = line.chars().take(MAX_TITLE - 1).collect();
-    format!("{}…", start.trim_end())
 }
 
 fn now() -> u64 {

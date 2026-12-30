@@ -1,0 +1,612 @@
+//! As conversas que o Claude Code guarda, as de todas as pastas, inclusive as feitas no terminal.
+//! O app não as copia: a lista fica na memória e as mensagens são lidas ao abrir. No
+//! `sessions.json` ficam só as marcas que o Claude Code não tem onde guardar.
+
+use super::bridge::Link;
+use super::config::Paths;
+use super::disk;
+use super::log::log;
+use super::store::{CLAUDE, Conversation};
+use crate::protocol::{ConversationItem, HistoryEntry, Status};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MAX_TITLE: usize = 60;
+/// Como começa a parte da mensagem que o app acrescenta quando há anexos; veja `attach`.
+pub const ATTACHED: &str =
+    "Arquivos anexados pelo usuário (abra com as ferramentas os que vierem sem conteúdo):";
+/// O que o Claude recebe quando o usuário nega uma ação aqui.
+pub const DENIED: &str = "O usuário negou esta ação.";
+/// O mesmo, no terminal.
+const DENIED_THERE: &str = "The user doesn't want to";
+
+/// O que o app sabe de uma conversa e o Claude Code não guarda.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// Foi usada neste app. O Claude Code trata as que nascem aqui como feitas por um programa.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub used: bool,
+    /// Pasta em que o agente trabalha, se não for a de onde a conversa começou.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work_dir: String,
+    /// O modelo escolhido aqui; sem ele, vale o que o Claude Code usar.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Nome dado em uma versão 1.x. Vale enquanto o Claude Code não tiver um.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
+/// O que a lista do Claude Code diz de uma conversa.
+struct Known {
+    /// Dado pelo usuário ou pelo Claude Code; vazio se só há a primeira mensagem.
+    name: String,
+    summary: String,
+    work_dir: String,
+    archived: bool,
+    updated_at: u64,
+    /// Feita por um programa, e não por alguém no terminal.
+    automatic: bool,
+}
+
+pub struct Sessions {
+    link: Arc<Link>,
+    file: PathBuf,
+    marks: BTreeMap<String, Mark>,
+    known: HashMap<String, Known>,
+}
+
+impl Sessions {
+    pub fn new(paths: &Paths, link: Arc<Link>) -> Self {
+        let file = paths.sessions.clone();
+        // Ilegível vale como sem marcas; quem tenta mudar uma recebe o erro.
+        let marks = read_marks(&file).unwrap_or_else(|error| {
+            log(format!("{error:#}"));
+            BTreeMap::new()
+        });
+        Self {
+            link,
+            file,
+            marks,
+            known: HashMap::new(),
+        }
+    }
+
+    /// Pergunta de novo ao Claude Code quais conversas existem.
+    pub async fn refresh(&mut self) -> Result<()> {
+        let list = |all: bool| {
+            self.link
+                .sessions("listSessions", json!([{ "includeProgrammatic": all }]))
+        };
+        let (all, typed) = tokio::try_join!(list(true), list(false))
+            .context("não foi possível listar as conversas do Claude Code")?;
+        let id = |info: &Value| info["sessionId"].as_str().map(str::to_owned);
+        let typed: std::collections::HashSet<_> =
+            typed.as_array().into_iter().flatten().filter_map(id).collect();
+        let known = all.as_array().into_iter().flatten().filter_map(|info| {
+            let id = id(info)?;
+            let text = |field: &str| info[field].as_str().unwrap_or_default().to_owned();
+            let known = Known {
+                name: text("customTitle"),
+                summary: text("summary"),
+                work_dir: text("cwd"),
+                archived: info["archived"] == true,
+                updated_at: info["lastModified"].as_f64().unwrap_or_default() as u64,
+                automatic: !typed.contains(&id),
+            };
+            Some((id, known))
+        });
+        self.known = known.collect();
+        Ok(())
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.known.contains_key(id)
+    }
+
+    pub fn mark(&self, id: &str) -> Mark {
+        self.marks.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn is_marked(&self, id: &str) -> bool {
+        self.marks.contains_key(id)
+    }
+
+    pub fn items(&self) -> Vec<ConversationItem> {
+        self.known.keys().filter_map(|id| self.item(id)).collect()
+    }
+
+    pub fn item(&self, id: &str) -> Option<ConversationItem> {
+        let known = self.known.get(id)?;
+        let mark = self.mark(id);
+        let names = [&known.name, &mark.title, &known.summary];
+        let name = names.into_iter().find(|name| !name.trim().is_empty());
+        Some(ConversationItem {
+            session_id: id.to_owned(),
+            title: name.map_or_else(|| "Conversa sem título".into(), |name| title_of(name)),
+            provider: CLAUDE.into(),
+            model: mark.model,
+            work_dir: Some(mark.work_dir)
+                .filter(|folder| !folder.is_empty())
+                .unwrap_or_else(|| known.work_dir.clone()),
+            pinned: mark.pinned,
+            section: mark.section,
+            archived: known.archived,
+            unread: mark.unread,
+            automatic: known.automatic && !mark.used,
+            updated_at: known.updated_at,
+            ..ConversationItem::default()
+        })
+    }
+
+    /// Muda uma marca. O arquivo é relido antes: outro SharkAgent pode tê-lo mudado.
+    pub fn change(&mut self, id: &str, change: impl FnOnce(&mut Mark)) -> Result<()> {
+        let mut marks = read_marks(&self.file)?;
+        let mark = marks.entry(id.to_owned()).or_default();
+        let before = mark.clone();
+        change(mark);
+        let same = *mark == before;
+        if *mark == Mark::default() {
+            marks.remove(id);
+        }
+        self.marks = marks;
+        if same { Ok(()) } else { self.save() }
+    }
+
+    fn save(&self) -> Result<()> {
+        let text = serde_json::to_string_pretty(&self.marks)?;
+        disk::replace(&self.file, text).context("não foi possível salvar sessions.json")
+    }
+
+    /// A conversa inteira, como o Claude Code a guarda.
+    pub async fn read(&self, id: &str) -> Result<Conversation> {
+        let mut item = self
+            .item(id)
+            .context("esta conversa não existe mais no Claude Code")?;
+        let messages = self
+            .link
+            .sessions(
+                "getSessionMessages",
+                json!([id, { "includeSystemMessages": true }]),
+            )
+            .await
+            .context("não foi possível ler esta conversa no Claude Code")?;
+        let History { entries, model } = history(messages.as_array().map_or(&[], Vec::as_slice));
+        let status = Status {
+            model: model_name(&model),
+            effort: self.mark(id).effort,
+        };
+        if item.model.is_empty() {
+            item.model = model;
+        }
+        Ok(Conversation {
+            item,
+            entries,
+            state: json!({ "sessionId": id }),
+            status,
+        })
+    }
+
+    pub async fn rename(&self, id: &str, title: &str) -> Result<()> {
+        self.link
+            .sessions("renameSession", json!([id, title]))
+            .await
+            .context("não foi possível mudar o nome da conversa")?;
+        Ok(())
+    }
+
+    pub async fn archive(&self, id: &str, on: bool) -> Result<()> {
+        let method = if on { "archiveSession" } else { "unarchiveSession" };
+        self.link
+            .sessions(method, json!([id]))
+            .await
+            .context("não foi possível arquivar ou desarquivar a conversa")?;
+        Ok(())
+    }
+
+    /// Copia a conversa em outra, que começa igual e segue separada. Devolve a nova.
+    pub async fn fork(&mut self, id: &str) -> Result<String> {
+        let title = self.item(id).map(|item| item.title).unwrap_or_default();
+        let title = format!("{title} (cópia)");
+        let answer = self
+            .link
+            .sessions("forkSession", json!([id, { "title": title }]))
+            .await
+            .context("não foi possível ramificar a conversa")?;
+        let copy = answer["sessionId"]
+            .as_str()
+            .context("o Claude Code não disse qual é a conversa nova")?
+            .to_owned();
+        let mark = Mark {
+            pinned: false,
+            unread: false,
+            used: true,
+            title: String::new(),
+            ..self.mark(id)
+        };
+        self.change(&copy, |new| *new = mark)?;
+        Ok(copy)
+    }
+
+    /// Apaga do Claude Code, e não só daqui.
+    pub async fn remove(&mut self, id: &str) -> Result<()> {
+        if self.has(id) {
+            self.link
+                .sessions("deleteSession", json!([id]))
+                .await
+                .context("não foi possível apagar a conversa")?;
+            self.known.remove(id);
+        }
+        self.change(id, |mark| *mark = Mark::default())
+    }
+}
+
+fn read_marks(file: &Path) -> Result<BTreeMap<String, Mark>> {
+    match std::fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).context("sessions.json não pôde ser lido"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).context("sessions.json não pôde ser lido"),
+    }
+}
+
+/// Título de uma conversa a partir da primeira mensagem dela.
+pub fn title_from(text: &str, files: &[String]) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let file = || {
+        Some(
+            Path::new(files.first()?)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let title = line.map(str::to_owned).or_else(file);
+    let title = title.unwrap_or_else(|| "Conversa sem título".into());
+    if title.chars().count() <= MAX_TITLE {
+        return title;
+    }
+    let short: String = title.chars().take(MAX_TITLE - 1).collect();
+    format!("{}…", short.trim_end())
+}
+
+fn title_of(text: &str) -> String {
+    let (text, files) = without_attachments(text);
+    title_from(&text, &files)
+}
+
+/// Separa o que o usuário escreveu dos anexos que o app pôs na mensagem.
+fn without_attachments(text: &str) -> (String, Vec<String>) {
+    let Some((said, attached)) = text.split_once(ATTACHED) else {
+        return (text.trim().to_owned(), Vec::new());
+    };
+    let starts = ["<imagem caminho=\"", "<arquivo caminho=\""];
+    let mut files = Vec::new();
+    // Dentro de um arquivo pode haver uma linha parecida: só valem as que estão fora de um.
+    let mut inside = false;
+    for line in attached.lines() {
+        if inside {
+            inside = line != "</arquivo>";
+            continue;
+        }
+        let path = starts.iter().find_map(|start| line.strip_prefix(start));
+        if let Some((path, end)) = path.and_then(|rest| rest.split_once('"')) {
+            files.push(path.to_owned());
+            inside = end == ">";
+        }
+    }
+    (said.trim().to_owned(), files)
+}
+
+/// "claude-opus-5-6" vira "Opus 5.6", para mostrar antes de o Claude Code dizer o nome.
+fn model_name(id: &str) -> String {
+    let name = id.strip_prefix("claude-").unwrap_or(id);
+    let name = name.split('[').next().unwrap_or(name);
+    let is_date = |part: &str| part.len() == 8 && part.chars().all(|c| c.is_ascii_digit());
+    let is_number = |part: &str| part.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<_> = name.split('-').filter(|part| !is_date(part)).collect();
+    let (numbers, words): (Vec<_>, Vec<_>) = parts.into_iter().partition(|part| is_number(part));
+    let words = words.into_iter().map(|word| {
+        let mut letters = word.chars();
+        let first = letters.next().map(|first| first.to_uppercase().to_string());
+        first.unwrap_or_default() + letters.as_str()
+    });
+    let words: Vec<_> = words.collect();
+    format!("{} {}", words.join(" "), numbers.join("."))
+        .trim()
+        .to_owned()
+}
+
+struct History {
+    entries: Vec<HistoryEntry>,
+    /// O da última resposta; vazio se não houve nenhuma.
+    model: String,
+}
+
+/// As mensagens do Claude Code no formato do app.
+fn history(messages: &[Value]) -> History {
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    let mut model = String::new();
+    // De cada ação, a posição dela: o resultado vem depois e diz se foi negada.
+    let mut steps: HashMap<String, usize> = HashMap::new();
+    for message in messages {
+        // O que um subagente fez não faz parte da conversa com o usuário.
+        if !message["parent_tool_use_id"].is_null() || message["is_meta"] == true {
+            continue;
+        }
+        let content = &message["message"]["content"];
+        let blocks = match content {
+            Value::String(text) => vec![json!({ "type": "text", "text": text })],
+            Value::Array(blocks) => blocks.clone(),
+            _ => continue,
+        };
+        if message["isCompactSummary"] == true {
+            entries.push(notice("O Claude Code resumiu a conversa até aqui"));
+            continue;
+        }
+        if message["type"] == "assistant" {
+            let from = message["message"]["model"].as_str().unwrap_or_default();
+            let made_up = from == "<synthetic>";
+            if !made_up && !from.is_empty() {
+                from.clone_into(&mut model);
+            }
+            for mut block in blocks {
+                match block["type"].as_str().unwrap_or_default() {
+                    "text" => answer(&mut entries, block["text"].as_str().unwrap_or_default(), made_up),
+                    "tool_use" => {
+                        steps.insert(text(&block["id"]), entries.len());
+                        entries.push(HistoryEntry::Tool {
+                            name: text(&block["name"]),
+                            input: block["input"].take(),
+                            denied: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if message["type"] != "user" {
+            continue;
+        }
+        let mut said = Vec::new();
+        let mut images = 0;
+        for block in &blocks {
+            match block["type"].as_str().unwrap_or_default() {
+                "text" => said.push(text(&block["text"])),
+                "image" => images += 1,
+                "tool_result" if block["is_error"] == true => {
+                    let step = steps.get(block["tool_use_id"].as_str().unwrap_or_default());
+                    let refused = refused(&block["content"]);
+                    if let Some(HistoryEntry::Tool { denied, .. }) =
+                        step.and_then(|step| entries.get_mut(*step))
+                    {
+                        *denied = refused;
+                    }
+                }
+                _ => {}
+            }
+        }
+        entries.extend(said_by_user(&said.join("\n\n"), images));
+    }
+    History { entries, model }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+fn notice(text: &str) -> HistoryEntry {
+    HistoryEntry::Notice { text: text.into() }
+}
+
+fn refused(result: &Value) -> bool {
+    let first = result.as_str().or_else(|| result[0]["text"].as_str());
+    first.is_some_and(|text| text.starts_with(DENIED) || text.starts_with(DENIED_THERE))
+}
+
+/// `made_up` é o que o próprio Claude Code escreveu no lugar do modelo, como um erro.
+fn answer(entries: &mut Vec<HistoryEntry>, text: &str, made_up: bool) {
+    if text.trim().is_empty() || made_up && text == "No response requested." {
+        return;
+    }
+    if made_up {
+        return entries.push(HistoryEntry::Error { text: text.into() });
+    }
+    match entries.last_mut() {
+        Some(HistoryEntry::Agent { text: last }) => {
+            last.push_str("\n\n");
+            last.push_str(text);
+        }
+        _ => entries.push(HistoryEntry::Agent { text: text.into() }),
+    }
+}
+
+/// O conteúdo de uma marca como `<nome>…</nome>`.
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{name}>"))?;
+    let (inside, _) = rest.split_once(&format!("</{name}>"))?;
+    Some(inside.trim())
+}
+
+/// Uma mensagem com o papel do usuário. Nem tudo foi ele que escreveu: o Claude Code usa o mesmo
+/// papel para avisos e para os comandos.
+fn said_by_user(text: &str, images: usize) -> Option<HistoryEntry> {
+    let text = without_reminders(text);
+    let text = text.trim();
+    if text.starts_with("[Request interrupted by user") {
+        return Some(notice("Resposta interrompida"));
+    }
+    let user = |text: String, files| Some(HistoryEntry::User { text, files });
+    if let Some(command) = tag(text, "command-name") {
+        let request = tag(text, "command-args").unwrap_or_default();
+        return user(format!("{command} {request}").trim().to_owned(), Vec::new());
+    }
+    if let Some(command) = tag(text, "bash-input") {
+        return user(format!("!{command}"), Vec::new());
+    }
+    let printed = ["local-command-stdout", "local-command-stderr", "bash-stdout"];
+    if let Some(printed) = printed.iter().find_map(|name| tag(text, name)) {
+        let printed = without_colors(printed);
+        return (!printed.is_empty()).then(|| HistoryEntry::Agent {
+            text: format!("```\n{printed}\n```"),
+        });
+    }
+    if text.starts_with("<task-notification>") {
+        let summary = tag(text, "summary").unwrap_or("Uma tarefa em segundo plano terminou");
+        return Some(notice(summary));
+    }
+    if text.starts_with("<local-command-caveat>") {
+        return None;
+    }
+    let (said, mut files) = without_attachments(text);
+    // As imagens coladas no terminal não têm um arquivo; as anexadas aqui já estão em `files`.
+    if files.is_empty() && images > 0 {
+        files = (1..=images).map(|index| format!("Imagem {index}")).collect();
+    }
+    if said.is_empty() && files.is_empty() {
+        return None;
+    }
+    user(said, files)
+}
+
+fn without_reminders(text: &str) -> String {
+    let (start, end) = ("<system-reminder>", "</system-reminder>");
+    let mut text = text.to_owned();
+    while let Some(from) = text.find(start) {
+        let to = text[from..].find(end).map(|to| from + to + end.len());
+        text.replace_range(from..to.unwrap_or(text.len()), "");
+    }
+    text
+}
+
+/// Tira as cores que o terminal usa.
+fn without_colors(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut clean = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        clean.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    clean.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(messages: Value) -> Vec<HistoryEntry> {
+        history(messages.as_array().unwrap()).entries
+    }
+
+    fn user(text: &str, files: &[&str]) -> HistoryEntry {
+        HistoryEntry::User {
+            text: text.into(),
+            files: files.iter().map(|file| (*file).into()).collect(),
+        }
+    }
+
+    fn agent(text: &str) -> HistoryEntry {
+        HistoryEntry::Agent { text: text.into() }
+    }
+
+    #[test]
+    fn reads_a_conversation_made_in_the_terminal() {
+        let said = |content: Value| json!({ "type": "user", "message": { "content": content } });
+        let answered = |content: Value| json!({ "type": "assistant", "message": { "model": "claude-opus-5-6", "content": content } });
+        let messages = json!([
+            said(json!("arrume o teste<system-reminder>\nnão mostrar</system-reminder>")),
+            answered(json!([{ "type": "thinking", "thinking": "x" }])),
+            answered(json!([{ "type": "text", "text": "Vou ver." }])),
+            answered(json!([
+                { "type": "tool_use", "id": "1", "name": "Bash", "input": { "command": "a" } },
+                { "type": "tool_use", "id": "2", "name": "Bash", "input": { "command": "b" } },
+                { "type": "tool_use", "id": "3", "name": "Bash", "input": { "command": "c" } },
+            ])),
+            said(json!([
+                { "type": "tool_result", "tool_use_id": "1", "content": "erro 1", "is_error": true },
+                { "type": "tool_result", "tool_use_id": "2", "is_error": true,
+                    "content": [{ "type": "text", "text": "The user doesn't want to proceed with this tool use." }] },
+                { "type": "tool_result", "tool_use_id": "3", "content": DENIED, "is_error": true },
+            ])),
+            said(json!([{ "type": "text", "text": "[Request interrupted by user for tool use]" }])),
+            { "type": "user", "is_meta": true, "message": { "content": "instruções de uma skill" } },
+            { "type": "user", "parent_tool_use_id": "9", "message": { "content": "de um subagente" } },
+            { "type": "system", "uuid": "sem mensagem" },
+            { "type": "user", "isCompactSummary": true, "message": { "content": "This session is…" } },
+            said(json!("<command-name>/effort</command-name>\n<command-args>high</command-args>")),
+            said(json!("<local-command-stdout>\u{1b}[1mpronto\u{1b}[22m</local-command-stdout>")),
+            said(json!("<task-notification>\n<summary>Terminou</summary></task-notification>")),
+            said(json!([{ "type": "image", "source": {} }, { "type": "text", "text": "veja" }])),
+            { "type": "assistant", "message": { "model": "<synthetic>", "content": [{ "type": "text", "text": "API Error" }] } },
+            answered(json!([{ "type": "text", "text": "um" }])),
+            answered(json!([{ "type": "text", "text": "dois" }])),
+        ]);
+        let step = |command: &str, denied| HistoryEntry::Tool {
+            name: "Bash".into(),
+            input: json!({ "command": command }),
+            denied,
+        };
+        let expected = [
+            user("arrume o teste", &[]),
+            agent("Vou ver."),
+            step("a", false),
+            step("b", true),
+            step("c", true),
+            notice("Resposta interrompida"),
+            notice("O Claude Code resumiu a conversa até aqui"),
+            user("/effort high", &[]),
+            agent("```\npronto\n```"),
+            notice("Terminou"),
+            user("veja", &["Imagem 1"]),
+            HistoryEntry::Error {
+                text: "API Error".into(),
+            },
+            agent("um\n\ndois"),
+        ];
+        assert_eq!(read(messages), expected);
+    }
+
+    #[test]
+    fn attachments_go_back_to_being_files() {
+        let text = format!(
+            "resuma\n\n{ATTACHED}\n\n<arquivo caminho=\"C:\\a.md\">\n<arquivo caminho=\"falso\">\n</arquivo>\n\n<imagem caminho=\"C:\\b.png\" />"
+        );
+        let (said, files) = without_attachments(&text);
+        assert_eq!(
+            (said.as_str(), files),
+            ("resuma", vec!["C:\\a.md".into(), "C:\\b.png".into()])
+        );
+        assert_eq!(title_of(&text), "resuma");
+        assert_eq!(
+            title_of(&format!("{ATTACHED}\n\n<imagem caminho=\"C:\\b.png\" />")),
+            "b.png"
+        );
+    }
+
+    #[test]
+    fn model_names_are_readable() {
+        for (id, name) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-fable-5[1m]", "Fable 5"),
+            ("sonnet", "Sonnet"),
+            ("", ""),
+        ] {
+            assert_eq!(model_name(id), name);
+        }
+    }
+}

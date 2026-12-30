@@ -1,7 +1,7 @@
 //! Testes do estado da interface.
 
 use super::*;
-use crate::protocol::{LibraryChange, ModelItem, ServerChange};
+use crate::protocol::{Brought, LibraryChange, ModelItem, ServerChange};
 use serde_json::json;
 
 #[test]
@@ -353,7 +353,10 @@ fn tabs_follow_the_open_conversations() {
     state.next_tab(false);
     assert_eq!(state.page, conversation("s"));
     // Fechar não interrompe nem esquece a conversa.
-    assert_eq!(state.close_tab(&conversation("s")), []);
+    let check = Command::CheckFolder {
+        work_dir: r"C:\proj".into(),
+    };
+    assert_eq!(state.close_tab(&conversation("s")), [check]);
     assert_eq!(state.page, Page::New);
     assert_eq!(state.signal("s"), Signal::Working);
     assert_eq!(state.saved_tabs(), Some(vec!["b".to_owned()]));
@@ -538,7 +541,6 @@ fn with_skills(mut state: State) -> State {
         skills: ["kit:revisar", "medir", "revisar"].map(skill).into(),
         plugins: Vec::new(),
         servers: Vec::new(),
-        project: ProjectSkills::default(),
     });
     state
 }
@@ -605,7 +607,6 @@ fn one_switch_turns_a_plugin_on_everywhere() {
         skills: vec![skill("kit:medir", Some("kit")), skill("minha", None)],
         plugins: vec![plugin("kit", true)],
         servers: Vec::new(),
-        project: ProjectSkills::default(),
     });
     let groups = state.skill_groups().into_iter();
     let groups: Vec<_> = groups.map(|(name, skills)| (name, skills.len())).collect();
@@ -634,7 +635,6 @@ fn servers_are_checked_when_saved() {
             on,
             address: "npx conta".into(),
         }],
-        project: ProjectSkills::default(),
     };
     state.event(list(true));
     assert_eq!(state.set_server("conta".into(), false).len(), 1);
@@ -659,28 +659,111 @@ fn servers_are_checked_when_saved() {
 }
 
 #[test]
-fn folder_skills_wait_for_an_answer() {
+fn each_folder_waits_for_its_own_answer() {
     let mut state = ready();
-    let project = |allowed| Event::Library {
-        skills: Vec::new(),
-        plugins: Vec::new(),
-        servers: Vec::new(),
-        project: ProjectSkills {
-            names: vec!["local".into()],
-            allowed,
+    let trust = |folder: &str, trusted| Event::Folder {
+        trust: FolderTrust {
+            folder: folder.into(),
+            brings: vec![Brought::default()],
+            trusted,
         },
     };
-    state.event(project(None));
-    assert_eq!(state.unanswered_skills(), ["local"]);
-    for allowed in [true, false] {
-        state.event(project(Some(allowed)));
-        assert!(state.unanswered_skills().is_empty());
-    }
-    let commands = state.new_conversation(Some(r"E:\outra".into()));
+    let here = state.work_dir.clone();
+    state.event(trust(&here, None));
+    state.event(trust(r"E:\outra", None));
+    let waiting = |state: &State| state.unanswered_folder().map(|folder| folder.folder.clone());
+    assert_eq!(waiting(&state), Some(here.clone()));
+    let answer = Command::TrustFolder {
+        work_dir: here.clone(),
+        trusted: true,
+    };
+    assert_eq!(state.trust(true), [answer]);
     let list = Command::ListLibrary {
+        work_dir: here.clone(),
+    };
+    assert_eq!(
+        state.event(trust(&here, Some(true))),
+        [list],
+        "as skills dela aparecem"
+    );
+    assert_eq!(waiting(&state), None);
+
+    // Em uma conversa vale a pasta dela, e não a das próximas.
+    state.show(Page::Conversation("s".into()));
+    let commands = state.event(Event::History {
+        item: item("s", r"E:\outra"),
+        busy: false,
+        entries: Vec::new(),
+        status: Status::default(),
+    });
+    let check = Command::CheckFolder {
         work_dir: r"E:\outra".into(),
     };
-    assert_eq!(commands, [list], "cada pasta tem as suas");
+    assert!(commands.contains(&check));
+    assert_eq!(waiting(&state).as_deref(), Some(r"E:\outra"));
+}
+
+#[test]
+fn a_conversation_that_went_to_the_terminal_is_read_again() {
+    let mut state = ready();
+    let history = |text: &str| Event::History {
+        item: item("s", r"C:\proj"),
+        busy: false,
+        entries: vec![HistoryEntry::Agent { text: text.into() }],
+        status: Status::default(),
+    };
+    let list = |outside| Event::Conversations {
+        items: vec![ConversationItem {
+            outside,
+            ..item("s", r"C:\proj")
+        }],
+    };
+    state.show(Page::Conversation("s".into()));
+    state.event(history("antes"));
+    state.set_draft("rascunho".into());
+    assert!(state.can_send());
+    state.event(list(true));
+    assert!(!state.can_send() && !state.has_box());
+    assert_eq!(state.signal("s"), Signal::Outside);
+    let open = Command::OpenConversation {
+        session_id: "s".into(),
+    };
+    assert_eq!(state.event(list(false)), [open]);
+    state.event(history("depois"));
+    let current = state.current().unwrap();
+    assert_eq!(current.entries, [Entry::Agent("depois".into())]);
+    assert_eq!(current.draft.text, "rascunho");
+    assert!(state.event(list(false)).is_empty(), "uma vez basta");
+}
+
+#[test]
+fn what_programs_did_is_only_in_the_search() {
+    let mut state = ready();
+    let automatic = ConversationItem {
+        automatic: true,
+        ..item("robo", r"C:\temporaria")
+    };
+    let archived = ConversationItem {
+        archived: true,
+        ..item("guardada", r"C:\proj")
+    };
+    let items = vec![
+        automatic,
+        archived,
+        item("sem-pasta", ""),
+        item("minha", r"C:\proj"),
+    ];
+    state.event(Event::Conversations { items });
+    let found: Vec<_> = state.search().map(|item| item.session_id.as_str()).collect();
+    assert_eq!(found, ["sem-pasta", "minha", "guardada", "robo"]);
+    let projects = state.all_projects();
+    assert!(
+        !projects
+            .iter()
+            .any(|project| project.work_dir.is_empty() || project.work_dir.contains("temp"))
+    );
+    state.list[3].title = "a/b: c?".into();
+    assert_eq!(state.export_name("minha"), "a b c.md");
 }
 
 #[test]
@@ -773,6 +856,9 @@ fn deleting_goes_back_to_a_new_conversation_in_the_same_folder() {
         state.delete("s".into()),
         [
             Command::ListLibrary {
+                work_dir: r"D:\outro".into()
+            },
+            Command::CheckFolder {
                 work_dir: r"D:\outro".into()
             },
             Command::DeleteConversation {

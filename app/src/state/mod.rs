@@ -15,8 +15,8 @@ use crate::action::Stage;
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Account, Command, ConversationItem, Event, HistoryEntry, ItemChange, Limit, Plugin, ProjectSkills,
-    Server, Skill, Status,
+    Account, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Plugin, Server,
+    Skill, Status,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, VecDeque};
@@ -142,8 +142,8 @@ pub struct State {
     pub servers: Vec<Server>,
     /// Último teste de cada servidor, pelo nome.
     pub checks: HashMap<String, Check>,
-    /// Skills que vêm na pasta das próximas conversas.
-    pub project: ProjectSkills,
+    /// O que cada pasta traz e se o usuário confia nela, por `folder_key`.
+    trusts: HashMap<String, FolderTrust>,
     /// Adição em andamento, mesmo com outra página na tela.
     pub adding: Option<Adding>,
     /// Número da última adição pedida ao agente.
@@ -156,6 +156,8 @@ pub struct State {
     /// Primeira mensagem, guardada enquanto a sessão inicia.
     pub starting: Option<Draft>,
     pub error: Option<String>,
+    /// Algo que deu certo e não aparece em outro lugar da tela.
+    pub done: Option<String>,
     pub dialog: Option<Dialog>,
     /// Esperando o Claude Code dizer se está pronto.
     pub checking: bool,
@@ -201,7 +203,7 @@ impl State {
             plugins: Vec::new(),
             servers: Vec::new(),
             checks: HashMap::new(),
-            project: ProjectSkills::default(),
+            trusts: HashMap::new(),
             adding: None,
             tickets: 0,
             work_dir,
@@ -209,6 +211,7 @@ impl State {
             mention: None,
             starting: None,
             error: None,
+            done: None,
             dialog: None,
             checking: false,
             preferred: String::new(),
@@ -249,7 +252,7 @@ impl State {
             Page::New => self.starting.is_none() && !self.draft.is_empty() && self.selected_model().is_some(),
             Page::Conversation(_) => self
                 .current()
-                .is_some_and(|c| !c.item.old && !c.busy && !c.draft.is_empty()),
+                .is_some_and(|c| c.can_write() && !c.busy && !c.draft.is_empty()),
             _ => false,
         }
     }
@@ -258,7 +261,7 @@ impl State {
     pub fn has_box(&self) -> bool {
         match &self.page {
             Page::New => true,
-            Page::Conversation(_) => !self.current().is_some_and(|current| current.item.old),
+            Page::Conversation(_) => self.current().is_none_or(Conversation::can_write),
             _ => false,
         }
     }
@@ -268,6 +271,7 @@ impl State {
     pub fn show(&mut self, page: Page) -> Commands {
         self.dialog = None;
         self.error = None;
+        self.done = None;
         self.mention = None;
         if page != Page::Search {
             self.query.clear();
@@ -298,7 +302,14 @@ impl State {
                 work_dir: self.work_dir.clone(),
             }],
             Page::Account => self.check_account(),
-            Page::New => self.check_limits(),
+            Page::New => {
+                let mut commands = self.check_limits();
+                // Ela pode ter mudado desde a última vez.
+                commands.push(Command::CheckFolder {
+                    work_dir: self.work_dir.clone(),
+                });
+                commands
+            }
             Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
         }
     }
@@ -310,7 +321,9 @@ impl State {
         let mut commands = if same_folder(&work_dir, &self.work_dir) {
             Vec::new()
         } else {
-            self.set_folder(work_dir)
+            // `show` pergunta pela confiança nela.
+            self.work_dir.clone_from(&work_dir);
+            vec![Command::ListLibrary { work_dir }]
         };
         commands.extend(self.show(Page::New));
         commands
@@ -329,6 +342,9 @@ impl State {
                     Command::ListLibrary {
                         work_dir: self.work_dir.clone(),
                     },
+                    Command::CheckFolder {
+                        work_dir: self.work_dir.clone(),
+                    },
                 ];
             }
             Event::Account { account } => {
@@ -336,9 +352,18 @@ impl State {
                 return self.check_limits();
             }
             Event::Conversations { items } => {
+                let mut commands = Vec::new();
                 for item in &items {
                     if let Some(conversation) = self.open.get_mut(&item.session_id) {
+                        // O que foi dito no terminal ainda não está nesta tela.
+                        conversation.outdated |= conversation.item.outside && !item.outside;
                         conversation.item = item.clone();
+                        let shown = self.page == Page::Conversation(item.session_id.clone());
+                        if conversation.outdated && shown {
+                            commands.push(Command::OpenConversation {
+                                session_id: item.session_id.clone(),
+                            });
+                        }
                     }
                 }
                 self.list = items;
@@ -348,16 +373,19 @@ impl State {
                     tabs.retain(|tab| !self.tabs.contains(tab));
                     self.tabs.splice(0..0, tabs);
                 }
+                return commands;
             }
             Event::Library {
                 skills,
                 plugins,
                 servers,
-                project,
             } => {
                 (self.skills, self.plugins) = (skills, plugins);
-                (self.servers, self.project) = (servers, project);
+                self.servers = servers;
             }
+            Event::Folder { trust } => return self.set_trust(trust),
+            Event::Forked { session_id } => return self.show(Page::Conversation(session_id)),
+            Event::Exported { file } => self.done = Some(format!("Conversa salva em {file}")),
             Event::ServerChecked { name, result } => {
                 let check = result.map_or_else(Check::Failed, Check::Works);
                 self.checks.insert(name, check);
@@ -383,8 +411,12 @@ impl State {
                 entries,
                 status,
             } => {
+                let work_dir = item.work_dir.clone();
+                let can_write = !item.old && !work_dir.is_empty();
                 self.set_history(item, busy, entries, status);
-                return self.check_limits();
+                let mut commands = self.check_limits();
+                commands.extend(can_write.then_some(Command::CheckFolder { work_dir }));
+                return commands;
             }
             Event::Status { session_id, status } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
@@ -509,6 +541,7 @@ impl State {
             HistoryEntry::User { text, files } => Entry::User { text, files },
             HistoryEntry::Agent { text } => Entry::Agent(text),
             HistoryEntry::Error { text } => Entry::Error(text),
+            HistoryEntry::Notice { text } => Entry::Notice(text),
             HistoryEntry::Tool { name, input, denied } => {
                 let stage = if denied { Stage::Denied } else { Stage::Done };
                 Entry::Tool(Step::new(name, input, &item.work_dir, stage))
@@ -516,7 +549,15 @@ impl State {
         });
         match self.open.get_mut(&item.session_id) {
             // Já aberta nesta execução: o que está na tela tem também os avisos.
-            Some(conversation) => (conversation.busy, conversation.status) = (busy, status),
+            Some(conversation) if !conversation.outdated => {
+                (conversation.busy, conversation.status) = (busy, status);
+            }
+            Some(conversation) => {
+                conversation.entries = entries.collect();
+                (conversation.busy, conversation.status) = (busy, status);
+                conversation.active_model.clone_from(&item.model);
+                (conversation.item, conversation.outdated) = (item, false);
+            }
             None => {
                 let entries = entries.collect();
                 let conversation = Conversation {
@@ -526,6 +567,7 @@ impl State {
                     permissions: VecDeque::new(),
                     busy,
                     draft: Draft::default(),
+                    outdated: false,
                     item,
                 };
                 self.open
@@ -559,6 +601,7 @@ impl State {
             permissions: VecDeque::new(),
             busy: false,
             draft: Draft::default(),
+            outdated: false,
         };
         let say = conversation.say(message);
         self.open.insert(session_id.clone(), conversation);

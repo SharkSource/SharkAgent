@@ -90,7 +90,7 @@ pub fn same_folder(a: &str, b: &str) -> bool {
     folder_key(a) == folder_key(b)
 }
 
-fn folder_key(path: &str) -> String {
+pub(super) fn folder_key(path: &str) -> String {
     let path = path.trim().replace('/', "\\");
     path.trim_end_matches('\\').to_lowercase()
 }
@@ -126,7 +126,10 @@ impl State {
                 projects.len() - 1
             })
         };
-        for item in &self.list {
+        // O que um programa fez não é um projeto do usuário, e há conversas sem pasta.
+        let own = self.list.iter();
+        let own = own.filter(|item| !item.automatic && !item.work_dir.is_empty());
+        for item in own {
             let at = find(&mut projects, &item.work_dir);
             projects[at].conversations += usize::from(!item.archived);
         }
@@ -160,7 +163,8 @@ impl State {
         }
     }
 
-    /// Conversas cujo título ou pasta contém o texto procurado, com as arquivadas no fim.
+    /// Conversas cujo título ou pasta contém o texto procurado. As arquivadas vêm depois das
+    /// outras e, por último, as feitas por programas.
     pub fn search(&self) -> impl Iterator<Item = &ConversationItem> {
         let query = self.query.trim().to_lowercase();
         let found = self.list.iter().filter(|item| {
@@ -168,8 +172,9 @@ impl State {
                 .to_lowercase()
                 .contains(&query)
         });
-        let (archived, active): (Vec<_>, Vec<_>) = found.partition(|item| item.archived);
-        active.into_iter().chain(archived)
+        let (automatic, own): (Vec<_>, Vec<_>) = found.partition(|item| item.automatic);
+        let (archived, active): (Vec<_>, Vec<_>) = own.into_iter().partition(|item| item.archived);
+        active.into_iter().chain(archived).chain(automatic)
     }
 
     pub fn places(&self) -> Places {
@@ -206,7 +211,10 @@ impl State {
     pub fn set_folder(&mut self, work_dir: String) -> Commands {
         self.work_dir.clone_from(&work_dir);
         self.error = None;
-        vec![Command::ListLibrary { work_dir }]
+        let check = Command::CheckFolder {
+            work_dir: work_dir.clone(),
+        };
+        vec![Command::ListLibrary { work_dir }, check]
     }
 
     pub(super) fn find(&self, session_id: &str) -> Option<&ConversationItem> {
@@ -240,7 +248,7 @@ impl State {
     /// Conversas da pasta, com as arquivadas.
     fn inside(&self, folder: &str) -> Vec<ConversationItem> {
         let items = self.list.iter();
-        let items = items.filter(|item| same_folder(&item.work_dir, folder));
+        let items = items.filter(|item| !item.automatic && same_folder(&item.work_dir, folder));
         items.cloned().collect()
     }
 
@@ -284,7 +292,8 @@ impl State {
         for item in self.inside(folder) {
             commands.extend(self.delete(item.session_id));
         }
-        self.list.retain(|item| !same_folder(&item.work_dir, folder));
+        self.list
+            .retain(|item| item.automatic || !same_folder(&item.work_dir, folder));
         self.marks.retain(|mark| !same_folder(&mark.folder, folder));
         commands.extend(self.leave(folder));
         commands
@@ -338,6 +347,21 @@ impl State {
             Target::Conversation(id) => self.change(id, ItemChange::Section(name)),
             Target::Project(folder) => self.change_project(folder, ProjectChange::Section(name)),
         }
+    }
+
+    /// Um nome de arquivo para a conversa, só com o que o Windows aceita.
+    pub fn export_name(&self, session_id: &str) -> String {
+        let name = self.title(session_id).chars();
+        let name = name.map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                ' '
+            } else {
+                c
+            }
+        });
+        let name: String = name.collect();
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{}.md", name.trim_end_matches(['.', ' ']))
     }
 
     pub fn delete(&mut self, session_id: String) -> Commands {

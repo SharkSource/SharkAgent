@@ -120,6 +120,16 @@ pub fn address(config: &Value) -> String {
         .to_owned()
 }
 
+/// O endereço ou a linha de comando inteira, para o usuário decidir se confia. As chaves passam a
+/// ser escondidas de tudo o que sai do agente.
+pub fn whole_address(config: &Value) -> String {
+    if config["url"].is_string() {
+        return address(config);
+    }
+    hide_secrets(config);
+    command_line(config)
+}
+
 /// Formulário de um servidor. Sem `Debug`: pode conter uma chave recém-digitada.
 #[derive(Clone, Default, PartialEq)]
 pub struct ServerForm {

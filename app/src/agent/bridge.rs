@@ -27,9 +27,10 @@ const SDK_SUM: &str =
 const SDK_LIMIT: usize = 30_000_000;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-const SCRIPTS: [(&str, &str); 2] = [
+const SCRIPTS: [(&str, &str); 3] = [
     ("main.mts", include_str!("../../../bridge/main.mts")),
     ("chat.mts", include_str!("../../../bridge/chat.mts")),
+    ("sessions.mts", include_str!("../../../bridge/sessions.mts")),
 ];
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Um pouco mais do que a ponte espera pelas conversas antes de sair.
@@ -98,6 +99,12 @@ impl Link {
         Ok((chat, incoming, started))
     }
 
+    /// Chama uma das funções que `bridge/sessions.mts` libera, sobre as conversas guardadas.
+    pub async fn sessions(&self, method: &str, args: Value) -> Result<Value> {
+        let request = json!({ "type": "sessions", "method": method, "args": args });
+        self.bridge().await?.request(request).await
+    }
+
     pub async fn close(&self) {
         let bridge = self.current.lock().await.take();
         if let Some(bridge) = bridge {
@@ -131,6 +138,7 @@ impl Bridge {
             .arg(sdk)
             // Presente quando o próprio SharkAgent foi aberto de dentro do Claude Code.
             .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -185,6 +193,19 @@ impl Bridge {
         lock(&self.input)
             .as_ref()
             .is_some_and(|input| input.send(message).is_ok())
+    }
+
+    /// Escreve e espera a resposta.
+    async fn request(&self, mut message: Value) -> Result<Value> {
+        let (sender, reply) = oneshot::channel();
+        let id = self.count.fetch_add(1, Relaxed);
+        lock(&self.replies).insert(id, sender);
+        message["id"] = id.into();
+        ensure!(self.write(message), "a ponte com o Claude Code fechou");
+        match reply.await {
+            Ok(reply) => reply.map_err(|error| anyhow!(error)),
+            Err(_) => bail!("a ponte com o Claude Code fechou"),
+        }
     }
 
     async fn read(
@@ -304,15 +325,8 @@ impl Chat {
     }
 
     async fn request(&self, mut message: Value) -> Result<Value> {
-        let (sender, reply) = oneshot::channel();
-        let id = self.bridge.count.fetch_add(1, Relaxed);
-        lock(&self.bridge.replies).insert(id, sender);
-        message["id"] = id.into();
-        ensure!(self.write(message), "a ponte com o Claude Code fechou");
-        match reply.await {
-            Ok(reply) => reply.map_err(|error| anyhow!(error)),
-            Err(_) => bail!("a ponte com o Claude Code fechou"),
-        }
+        message["chat"] = self.id.as_str().into();
+        self.bridge.request(message).await
     }
 
     /// Entrega uma mensagem do usuário; falso se a conversa já terminou.

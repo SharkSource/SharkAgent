@@ -115,8 +115,6 @@ impl Origin {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectChoices {
-    /// Se as skills que vêm na pasta podem ser usadas; sem resposta, não podem.
-    pub trusted: Option<bool>,
     /// Skills usadas em toda conversa do projeto.
     pub always: BTreeSet<String>,
 }
@@ -226,7 +224,6 @@ pub fn change(paths: &Paths, work_dir: &Path, change: LibraryChange) -> Result<(
         }
         LibraryChange::Auto { skill, on } => set(&mut choices.auto, &skill, on),
         LibraryChange::Always { skill, on } => set(&mut choices.project_mut(work_dir)?.always, &skill, on),
-        LibraryChange::Trust(on) => choices.project_mut(work_dir)?.trusted = Some(on),
         LibraryChange::Import { skills, plugins } => {
             for name in skills {
                 match import_skill(paths, &choices, &name) {

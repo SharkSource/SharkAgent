@@ -44,7 +44,7 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 | F5 | **Perguntas e planos** | 1 | Uma pergunta do Claude vira um cartão com opções, escolha múltipla e campo livre. Um plano aparece formatado, com aprovar ou pedir mudanças. |
 | F6 | **Menu `/` e citações `@`** | 1 | `/` no início lista comandos e skills, com descrição e filtro. `@` cita arquivos da pasta e agentes. As setas, `Enter`, `Tab` e `Esc` funcionam. |
 | F7 | **Modelo e estilo** | 1 | Modelo, esforço, modo rápido e estilo de resposta mudam sem abrir outra conversa e valem na mensagem seguinte. |
-| F8 | **Sessões** | 1 | A lateral mostra as sessões do Claude Code, inclusive as criadas no terminal. Dá para retomar, renomear, ramificar, exportar, arquivar, apagar, fixar e agrupar. Várias trabalham ao mesmo tempo, em abas. |
+| F8 | **Sessões** | 1 | A lateral mostra as sessões do Claude Code, inclusive as criadas no terminal: todas as deste computador, em qualquer pasta. As feitas por programas aparecem só em Procurar. Dá para retomar, renomear, ramificar, exportar, arquivar, apagar, fixar e agrupar. Várias trabalham ao mesmo tempo, em abas. |
 | F9 | **Alterações** | 1 | Um painel mostra os arquivos alterados e as linhas, por conversa ou por pasta (git). Dá para abrir o arquivo no editor. |
 | F10 | **Voltar a um ponto** | 2 | Em qualquer mensagem do usuário, dá para restaurar os arquivos, a conversa ou os dois. Antes, o app mostra quantos arquivos e linhas mudam. |
 | F11 | **Contexto e uso** | 2 | `/context` abre um painel com o que ocupa a memória do modelo. "Limites" mostra 5 horas e semanal. Compactar está a um clique dentro do painel. |

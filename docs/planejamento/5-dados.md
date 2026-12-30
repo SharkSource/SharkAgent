@@ -28,10 +28,14 @@ erDiagram
 | `pinned` | sim/não | Fixada na lateral |
 | `section` | texto | Grupo criado pelo usuário |
 | `unread` | sim/não | Não lida |
-| `in_terminal` | sim/não | Aberta pelo app em um terminal (F19) |
-| `view` | texto | Modo de exibição; vazio usa o padrão |
+| `used` | sim/não | Já usada no app: não conta como feita por um programa |
+| `work_dir` | texto | Projeto para onde foi movida; vazio usa a pasta original |
+| `model`, `effort` | texto | Os últimos escolhidos no app |
+| `title` | texto | Nome dado em uma versão 1.x, enquanto o Claude Code não tiver um |
 
-O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para valerem também no terminal. Marca de uma sessão que não existe mais é ignorada e sai na gravação seguinte.
+Só entram os campos com valor. Estar aberta no terminal (F19) fica só na memória. O modo de exibição entra aqui na etapa 6.
+
+O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para valerem também no terminal. Marca de uma sessão que não existe mais é ignorada; ela só sai quando a conversa é apagada no app, porque a lista pode falhar ou vir incompleta.
 
 ### `trust.json` (novo) — CONFIANCA
 
@@ -39,7 +43,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 |---|---|---|
 | `folder` | texto, chave | Caminho completo da pasta |
 | `trusted` | sim/não | Resposta do usuário |
-| `fingerprint` | texto | Soma dos hooks, servidores e nomes de skills mostrados. Se mudar, o app pergunta de novo |
+| `fingerprint` | texto | Soma do que foi mostrado, menos as permissões do `settings.local.json`, que mudam a cada "Permitir sempre". Se mudar, o app pergunta de novo |
 | `answered_at` | número | Milissegundos desde 1970 |
 
 ### `settings.json` (muda)
@@ -69,7 +73,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 
 | Caminho | O que acontece |
 |---|---|
-| `conversations\*.json` — CONVERSA_ANTIGA | Do Claude: viram marcas, se a sessão ainda existir. As outras aparecem em **Procurar**, em "Antigas", só para ler |
+| `conversations\*.json` — CONVERSA_ANTIGA | Do Claude: viram marcas, se a sessão ainda existir. As outras continuam na lista, só para ler |
 | `library\`, `mcp.json` | Oferecidos para copiar ao Claude Code. Um nome que já existe lá não é trocado: o app mostra e pula |
 | `providers.json` | Só a entrada `claude-code` é lida, por causa da chave opcional, que `protect.rs` decifra. O arquivo não é alterado |
 

@@ -408,7 +408,7 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
             .primary_button_text("Apagar")
             .is_primary_button_enabled(true)
             .content(explain(format!(
-                "\"{title}\" será apagada deste computador. Não dá para desfazer."
+                "\"{title}\" será apagada deste computador, também do Claude Code. Não dá para desfazer."
             ))),
         Some(Dialog::DeleteProject {
             name, conversations, ..
@@ -419,10 +419,10 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
             .content(explain(match conversations {
                 0 => format!("\"{name}\" sai da lista. Os arquivos da pasta não mudam."),
                 1 => format!(
-                    "A conversa de \"{name}\" será apagada deste computador. Não dá para desfazer. Os arquivos da pasta não mudam."
+                    "A conversa de \"{name}\" será apagada deste computador, também do Claude Code. Não dá para desfazer. Os arquivos da pasta não mudam."
                 ),
                 count => format!(
-                    "As {count} conversas de \"{name}\" serão apagadas deste computador. Não dá para desfazer. Os arquivos da pasta não mudam."
+                    "As {count} conversas de \"{name}\" serão apagadas deste computador, também do Claude Code. Não dá para desfazer. Os arquivos da pasta não mudam."
                 ),
             })),
         Some(Dialog::RemoveKey) => base

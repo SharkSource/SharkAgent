@@ -151,10 +151,16 @@ impl Chat {
                 .on_closed(context.message(Message::DismissError));
             return Some(keyed(error.as_str(), bar));
         }
-        let unanswered = state.unanswered_skills();
-        if !unanswered.is_empty() && !self.lacks_model() {
+        if let Some(done) = &state.done {
+            let bar = bar
+                .severity(InfoBarSeverity::Success)
+                .message(done)
+                .on_closed(context.message(Message::DismissDone));
+            return Some(keyed(done.as_str(), bar));
+        }
+        if let Some(folder) = state.unanswered_folder().filter(|_| !self.lacks_model()) {
             let palette = &theme::palette(self.scheme);
-            let question = library::trust_question(unanswered, above, palette, context);
+            let question = library::trust_question(folder, above, palette, context);
             return Some(keyed("trust", question));
         }
         self.lacks_model().then(|| {

@@ -8,6 +8,7 @@ mod collection;
 pub mod config;
 pub mod disk;
 mod events;
+mod export;
 mod host;
 mod http;
 mod incoming;
@@ -18,12 +19,15 @@ pub mod paths;
 mod protect;
 mod secrets;
 pub mod servers;
+mod sessions;
 mod shell;
 mod source;
 mod store;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod trust;
 
 use crate::protocol::{Command, Event};
 use anyhow::Result;

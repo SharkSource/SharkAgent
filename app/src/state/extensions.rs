@@ -1,7 +1,8 @@
 //! Skills, plugins e servidores MCP.
 
-use super::{Commands, Page, State};
-use crate::protocol::{Command, LibraryChange, Plugin, ServerChange, Skill, SkillSource};
+use super::places::folder_key;
+use super::{Commands, Page, State, same_folder};
+use crate::protocol::{Command, FolderTrust, LibraryChange, Plugin, ServerChange, Skill, SkillSource};
 
 /// O que importar do Claude Code: cada item e se está marcado.
 #[derive(Debug, Clone, PartialEq)]
@@ -127,11 +128,40 @@ impl State {
         commands
     }
 
-    /// Skills da pasta de trabalho à espera de uma resposta: usar ou não.
-    pub fn unanswered_skills(&self) -> &[String] {
-        match self.project.allowed {
-            None if matches!(self.page, Page::New | Page::Skills) => &self.project.names,
-            _ => &[],
+    /// A pasta da tela atual: a da conversa aberta ou a das próximas.
+    pub fn folder(&self) -> Option<&FolderTrust> {
+        let folder = match &self.page {
+            Page::Conversation(_) => {
+                let item = &self.current()?.item;
+                (!item.old && !item.outside).then_some(&item.work_dir)?
+            }
+            Page::New | Page::Skills => &self.work_dir,
+            _ => return None,
+        };
+        self.trusts.get(&folder_key(folder))
+    }
+
+    /// A pasta, se o usuário ainda não disse se confia nela.
+    pub fn unanswered_folder(&self) -> Option<&FolderTrust> {
+        self.folder().filter(|folder| folder.trusted.is_none())
+    }
+
+    pub(super) fn set_trust(&mut self, trust: FolderTrust) -> Commands {
+        let key = folder_key(&trust.folder);
+        let before = self.trusts.insert(key, trust.clone());
+        let changed = before.is_some_and(|before| before.trusted != trust.trusted);
+        if changed && same_folder(&trust.folder, &self.work_dir) {
+            // As skills que vêm nela aparecem ou somem.
+            let work_dir = self.work_dir.clone();
+            return vec![Command::ListLibrary { work_dir }];
         }
+        Vec::new()
+    }
+
+    pub fn trust(&mut self, trusted: bool) -> Commands {
+        let Some(work_dir) = self.folder().map(|folder| folder.folder.clone()) else {
+            return Vec::new();
+        };
+        vec![Command::TrustFolder { work_dir, trusted }]
     }
 }

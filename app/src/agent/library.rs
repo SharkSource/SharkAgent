@@ -1,13 +1,13 @@
 //! Lê as skills e os plugins da biblioteca do SharkAgent (`collection`) e as skills da
-//! pasta de trabalho, e os entrega ao Claude como plugins carregados só naquele processo
-//! (`delivery`).
+//! pasta de trabalho. Os da biblioteca são entregues ao Claude como plugins carregados só
+//! naquele processo (`delivery`), somados ao que o Claude Code já tem.
 
 use super::collection::Choices;
 use super::config::Paths;
 use super::log::log;
 use super::mcp::Spec;
-use super::servers;
-use crate::protocol::{Plugin, ProjectSkills, Server, Skill, SkillSource};
+use super::{servers, trust};
+use crate::protocol::{Plugin, Server, Skill, SkillSource};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -20,11 +20,11 @@ pub const OWN: &str = "shark";
 pub struct Shelf {
     /// Pasta da biblioteca.
     pub library: PathBuf,
-    /// Pasta do Claude Code.
-    pub claude: PathBuf,
     /// Servidores MCP do usuário.
     pub servers: PathBuf,
     pub work_dir: PathBuf,
+    /// O usuário confia na pasta de trabalho; senão, nada do que vem nela é usado.
+    pub trusted: bool,
 }
 
 pub struct Found {
@@ -312,34 +312,27 @@ pub fn own_skills(library: &Path, choices: &Choices) -> Vec<Found> {
 /// O que vale em uma pasta de trabalho.
 struct Contents {
     /// Só as que podem ser usadas: ficam de fora as desligadas, as de plugins desligados
-    /// e as de uma pasta que o usuário não liberou.
+    /// e as de uma pasta em que o usuário não confia.
     skills: Vec<Found>,
     /// Skills soltas desligadas.
     off: Vec<Found>,
     plugins: Vec<Package>,
-    /// Skills da pasta, se ela não foi liberada.
-    held: Vec<Found>,
-    trusted: Option<bool>,
 }
 
-fn read_all(library: &Path, work_dir: &Path) -> Contents {
+fn read_all(shelf: &Shelf) -> Contents {
+    let library = &shelf.library;
     // Ilegível vale como nada escolhido; quem tenta mudar algo recebe o erro.
     let choices = Choices::read(library).unwrap_or_else(|error| {
         log(format!("{error:#}"));
         Choices::default()
     });
-    let here = choices.project(work_dir);
+    let here = choices.project(&shelf.work_dir);
     let plugins = own_plugins(library, &choices);
-    let project = if work_dir.as_os_str().is_empty() {
-        Vec::new()
-    } else {
-        let folder = work_dir.join(".claude").join("skills");
+    let project = if shelf.trusted {
+        let folder = shelf.work_dir.join(".claude").join("skills");
         read_skills(&folder, SkillSource::Project, None)
-    };
-    let (free, held) = if here.trusted == Some(true) {
-        (project, Vec::new())
     } else {
-        (Vec::new(), project)
+        Vec::new()
     };
     let (off, own): (Vec<_>, Vec<_>) = own_skills(library, &choices)
         .into_iter()
@@ -349,7 +342,7 @@ fn read_all(library: &Path, work_dir: &Path) -> Contents {
     let skills: BTreeMap<_, _> = from_plugins
         .flat_map(Package::skills)
         .chain(own)
-        .chain(free)
+        .chain(project)
         .map(|mut found| {
             let skill = &mut found.skill;
             skill.auto = choices.auto.contains(&skill.name);
@@ -361,8 +354,6 @@ fn read_all(library: &Path, work_dir: &Path) -> Contents {
         skills: skills.into_values().collect(),
         off,
         plugins,
-        held,
-        trusted: here.trusted,
     }
 }
 
@@ -370,14 +361,14 @@ impl Shelf {
     pub fn new(paths: &Paths, work_dir: &Path) -> Self {
         Self {
             library: paths.library.clone(),
-            claude: paths.claude.clone(),
             servers: paths.servers.clone(),
             work_dir: work_dir.to_owned(),
+            trusted: trust::is_trusted(paths, work_dir),
         }
     }
 
     fn read(&self) -> Contents {
-        read_all(&self.library, &self.work_dir)
+        read_all(self)
     }
 }
 
@@ -430,27 +421,16 @@ pub struct Listing {
     pub skills: Vec<Skill>,
     pub plugins: Vec<Plugin>,
     pub servers: Vec<Server>,
-    pub project: ProjectSkills,
 }
 
 pub fn list(shelf: &Shelf) -> Listing {
     let contents = shelf.read();
     let skills = contents.skills.into_iter().chain(contents.off);
-    let skills: Vec<_> = skills.map(|found| found.skill).collect();
-    let held = contents.held.iter().map(|found| &found.skill);
-    let free = skills.iter().filter(|skill| skill.source == SkillSource::Project);
-    let mut names: Vec<_> = held.chain(free).map(|skill| skill.name.clone()).collect();
-    names.sort();
-    let project = ProjectSkills {
-        names,
-        allowed: contents.trusted,
-    };
     let servers = all_servers(shelf, &contents.plugins).into_iter();
     Listing {
-        skills,
+        skills: skills.map(|found| found.skill).collect(),
         plugins: contents.plugins.iter().map(Package::describe).collect(),
         servers: servers.map(|(_, server)| server).collect(),
-        project,
     }
 }
 
@@ -468,7 +448,7 @@ pub fn guide(shelf: &Shelf) -> String {
     texts.collect::<Vec<_>>().join("\n\n")
 }
 
-/// O que passar ao processo do Claude Code para ele usar só a biblioteca.
+/// O que passar ao processo do Claude Code para ele usar também a biblioteca.
 pub struct Delivery {
     /// Pastas de plugins.
     pub folders: Vec<PathBuf>,
@@ -501,31 +481,24 @@ pub fn delivery(shelf: &Shelf) -> Delivery {
     let on = contents.plugins.iter().filter(|plugin| plugin.on);
     folders.extend(on.map(|plugin| plugin.folder.clone()));
 
-    let others = claude_plugins(&shelf.claude).into_iter();
-    let others: BTreeMap<_, _> = others.map(|plugin| (plugin.id, false)).collect();
-    let held = contents.held.iter().flat_map(|found| {
-        let folder = found.folder.file_name();
-        let folder = folder.map(|name| name.to_string_lossy().into_owned());
-        folder.into_iter().chain([found.skill.name.clone()])
-    });
-    let held: BTreeMap<_, _> = held.map(|name| (name, "off")).collect();
-    // Em uma pasta dentro da do usuário, o CLAUDE.md pessoal passaria por ser do projeto.
-    let personal = shelf.claude.join("CLAUDE.md").display().to_string();
-    let free = contents.skills.iter();
-    let free = free.filter(|found| found.skill.auto || found.skill.always);
+    // As da pasta são do Claude Code, que já sabe quando perguntar.
+    let ours = contents.skills.iter();
+    let ours = ours.filter(|found| found.skill.source != SkillSource::Project);
+    let (free, asked): (Vec<_>, Vec<_>) = ours.partition(|found| found.skill.auto || found.skill.always);
+    // Uma skill da biblioteca só é sugerida, até o usuário a liberar. O Claude Code não aceita
+    // esta regra para uma skill só: enquanto houver uma assim, ele pergunta por todas.
+    let ask: &[&str] = if asked.is_empty() { &[] } else { &["Skill"] };
     let own = servers::read(&shelf.servers).unwrap_or_default();
     let any = own.iter().any(|server| server.on);
     Delivery {
         folders,
         servers: any.then(|| shelf.servers.clone()),
         settings: json!({
-            "enabledPlugins": others,
-            "skillOverrides": held,
-            "claudeMdExcludes": [personal.replace('\\', "/")],
-            // Quem decide é o adaptador, que conhece as escolhas do usuário.
-            "permissions": { "ask": ["Skill"] },
+            "permissions": { "ask": ask },
+            // O usuário já viu os servidores da pasta ao dizer que confia nela.
+            "enableAllProjectMcpServers": shelf.trusted,
         }),
-        free: free.map(Found::claude_name).collect(),
+        free: free.into_iter().map(Found::claude_name).collect(),
     }
 }
 

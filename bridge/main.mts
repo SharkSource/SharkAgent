@@ -6,11 +6,12 @@
 
 import { pathToFileURL } from 'node:url';
 import { Chat } from './chat.mts';
+import { sessions } from './sessions.mts';
 import type { Emit, Sdk } from './chat.mts';
 
-/** O que o app pede. `id` pede resposta; `chat` diz de qual conversa se trata. */
+/** O que o app pede. `id` pede resposta; `chat` diz de qual conversa se trata, menos em `sessions`. */
 type Request = {
-  type: 'start' | 'send' | 'answer' | 'call' | 'close';
+  type: 'start' | 'send' | 'answer' | 'call' | 'close' | 'sessions';
   chat: string;
   id?: number;
   options?: Record<string, unknown>;
@@ -46,6 +47,7 @@ function open(request: Request): Promise<unknown> {
 
 async function handle(request: Request): Promise<unknown> {
   if (request.type === 'start') return open(request);
+  if (request.type === 'sessions') return sessions(sdk, request.method!, request.args ?? []);
   const chat = chats.get(request.chat);
   // Uma conversa que acabou de terminar não é um erro: o app já foi, ou vai ser, avisado.
   if (!chat) {

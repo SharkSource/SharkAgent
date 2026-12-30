@@ -1,6 +1,6 @@
 //! Navegação: páginas, conversas fixadas, projetos e recentes.
 
-use super::theme::{BODY, Palette, glyph, icon_button, line, text};
+use super::theme::{BODY, Palette, glyph, icon, icon_button, line, text};
 use super::{Chat, Message};
 use crate::protocol::{ConversationItem, ItemChange};
 use crate::state::{MAX_FOLDERS, Page, Places, Project, ProjectChange, Signal, State, Target, same_folder};
@@ -132,7 +132,12 @@ fn sections(
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Vec<KeyedView> {
-    let (archived, active): (Vec<_>, Vec<_>) = state.list.iter().partition(|item| item.archived);
+    let (archived, active): (Vec<_>, Vec<_>) = state
+        .list
+        .iter()
+        // As feitas por programas ficam só em "Procurar".
+        .filter(|item| !item.automatic)
+        .partition(|item| item.archived);
     let (pinned, others): (Vec<_>, Vec<_>) = active.into_iter().partition(|item| item.pinned);
     let places = &state.places();
     let conversation =
@@ -396,7 +401,7 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
 
     let sections = section_items(places, &item.section);
     let either = |on: bool, yes: &'static str, no: &'static str| if on { yes } else { no };
-    let items = [
+    let mut items = vec![
         MenuItem::item(
             "unread",
             either(item.unread, "Marcar como lida", "Marcar como não lida"),
@@ -407,9 +412,20 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
         MenuItem::submenu("move", "Mover para projeto", folders),
         MenuItem::submenu("group", "Mover para a seção", sections),
         MenuItem::separator("second"),
+    ];
+    // Só o Claude Code sabe continuar uma conversa, e as antigas não são dele.
+    if !item.old {
+        items.push(MenuItem::item("fork", "Ramificar"));
+        if !item.outside {
+            items.push(MenuItem::item("terminal", "Abrir no terminal"));
+        }
+    }
+    items.extend([
+        MenuItem::item("export", "Exportar"),
+        MenuItem::separator("third"),
         MenuItem::item("archive", either(item.archived, "Desarquivar", "Arquivar")),
         MenuItem::item("delete", "Apagar"),
-    ];
+    ]);
     let item = item.clone();
     let choose = move |key: Key| {
         let id = item.session_id.clone();
@@ -426,6 +442,9 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
             "archive" => Message::Change(id, ItemChange::Archive(!item.archived)),
             "rename" => Message::AskRename(Target::Conversation(id)),
             "pick" => Message::PickMove(id),
+            "fork" => Message::Fork(id),
+            "terminal" => Message::Terminal(id, true),
+            "export" => Message::PickExport(id),
             "new-section" => Message::AskSection(Target::Conversation(id)),
             "delete" => Message::AskDelete(id),
             _ => Message::Nothing,
@@ -454,6 +473,9 @@ pub fn signal(palette: &Palette, signal: Signal) -> View {
             .border_thickness(1.0)
             .automation_name("Trabalhando")
             .tooltip("Trabalhando"),
+        Signal::Outside => icon(glyph::RUN, palette.secondary)
+            .automation_name("Aberta no terminal")
+            .tooltip("Aberta no terminal"),
         Signal::None => light.background(Color::transparent()).into(),
     }
 }

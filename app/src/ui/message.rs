@@ -79,6 +79,16 @@ pub(super) enum Message {
     AskDeleteProject(String),
     AskSection(Target),
     PickMove(String),
+    Fork(String),
+    /// Leva a conversa ao terminal ou a traz de volta.
+    Terminal(String, bool),
+    /// Escolhe onde gravar a conversa.
+    PickExport(String),
+    PickExportOver(isize, String),
+    Export(String, String),
+    /// Se o usuário confia na pasta da tela.
+    Trust(bool),
+    DismissDone,
     PickMoveOver(isize, String),
     AskRename(Target),
     AskDelete(String),
@@ -297,6 +307,7 @@ impl Chat {
                 _ = self.refs.input.request_focus();
             }
             Message::DismissError => state.error = None,
+            Message::DismissDone => state.done = None,
             Message::Draft(text) => state.set_draft(text),
             Message::PickFolder => {
                 _ = context.run_window(|window| Message::PickFolderOver(window.as_raw() as isize));
@@ -336,6 +347,19 @@ impl Chat {
                 _ = context.spawn_background(move |_| {
                     match crate::picker::folder(window, &start, "Escolher pasta do projeto") {
                         Some(folder) => Message::Change(id, ItemChange::Move(folder)),
+                        None => Message::Nothing,
+                    }
+                });
+            }
+            Message::PickExport(id) => {
+                let over = |window: isize| Message::PickExportOver(window, id);
+                _ = context.run_window(|window| over(window.as_raw() as isize));
+            }
+            Message::PickExportOver(window, id) => {
+                let (start, name) = (state.work_dir.clone(), state.export_name(&id));
+                _ = context.spawn_background(move |_| {
+                    match crate::picker::save(window, &start, "Exportar conversa", &name) {
+                        Some(file) => Message::Export(id, file),
                         None => Message::Nothing,
                     }
                 });

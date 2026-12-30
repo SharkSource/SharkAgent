@@ -1,6 +1,7 @@
-//! Claude pelo Claude Code instalado na máquina: ferramentas, sessões e permissões
-//! são as dele. As skills e os plugins são os da biblioteca do SharkAgent: as
-//! configurações pessoais do Claude Code, com o CLAUDE.md global, não são lidas.
+//! Claude pelo Claude Code instalado na máquina: ferramentas, sessões, permissões e
+//! configurações são as dele, com o CLAUDE.md, os hooks, as skills, os plugins e os servidores
+//! do usuário. A biblioteca do SharkAgent se soma a isso. O que vem na pasta de trabalho só é
+//! usado se o usuário confia nela; veja `trust`.
 //!
 //! Quem fala com ele é o Agent SDK, do outro lado da ponte; veja `bridge`. Aqui as
 //! mensagens do SDK viram eventos.
@@ -8,9 +9,10 @@
 use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
 use super::config::{Account, Paths};
-use super::events::{AgentEvent, Emit, PermissionGate, uuid};
+use super::events::{AgentEvent, Emit, PermissionGate};
 use super::library::{self, Shelf};
 use super::log::log;
+use super::sessions::DENIED;
 use crate::protocol::{self, Limit, ModelItem, Status};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -33,11 +35,12 @@ const SIGNED_OUT: &str =
 
 pub struct SessionConfig {
     pub account: Account,
+    /// Vazio: o que o Claude Code escolher.
     pub model: String,
     pub work_dir: PathBuf,
-    /// Resultado de um `snapshot` anterior, para continuar uma conversa salva;
-    /// nulo em uma conversa nova.
-    pub resume: Value,
+    pub session_id: String,
+    /// O Claude Code já conhece a conversa.
+    pub resume: bool,
     /// O último conhecido; o esforço é o que a conversa deve usar.
     pub status: Status,
     pub paths: Paths,
@@ -56,7 +59,6 @@ pub struct Claude {
 }
 
 struct State {
-    session_id: String,
     /// O Claude Code já conhece a conversa; antes disso, não há o que retomar.
     begun: bool,
     model: String,
@@ -85,6 +87,11 @@ fn find_claude() -> Result<PathBuf> {
         .context("o Claude Code não foi encontrado; instale-o e faça login para usar o Claude")
 }
 
+/// O programa do Claude Code que o app usa.
+pub fn program(paths: &Paths) -> Result<PathBuf> {
+    paths.program.clone().map_or_else(find_claude, Ok)
+}
+
 fn program_in(folder: &Path) -> Option<PathBuf> {
     let file = |name: &str| Some(folder.join(name)).filter(|file| file.is_file());
     if !cfg!(windows) {
@@ -104,7 +111,7 @@ fn options(program: Option<&PathBuf>, work_dir: &Path) -> Result<Value> {
     Ok(json!({
         "pathToClaudeCodeExecutable": program,
         "cwd": work_dir,
-        "settingSources": ["project", "local"],
+        "settingSources": ["user"],
         // Pela entrada do processo: na linha de comando, tudo isto ficaria à vista de outros
         // programas e poderia não caber.
         "settingsDelivery": "initialize",
@@ -131,7 +138,6 @@ fn check(started: &Value, has_key: bool) -> Result<()> {
 impl Claude {
     /// Abre a conversa e emite `Session`.
     pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<Self>> {
-        let saved = config.resume["sessionId"].as_str().map(str::to_owned);
         let shelf = Shelf::new(&config.paths, &config.work_dir);
         // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
         let delivery = library::delivery(&shelf);
@@ -139,8 +145,10 @@ impl Claude {
         let plugins: Vec<_> = folders
             .map(|folder| json!({ "type": "local", "path": folder }))
             .collect();
-        let session_id = saved.clone().unwrap_or_else(uuid);
         let mut options = options(config.paths.program.as_ref(), &shelf.work_dir)?;
+        if shelf.trusted {
+            options["settingSources"] = json!(["user", "project", "local"]);
+        }
         options["includePartialMessages"] = true.into();
         // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
         options["permissionMode"] = "default".into();
@@ -148,7 +156,7 @@ impl Claude {
         options["disallowedTools"] = json!(["AskUserQuestion"]);
         options["settings"] = delivery.settings;
         options["plugins"] = plugins.into();
-        options[if saved.is_some() { "resume" } else { "sessionId" }] = session_id.as_str().into();
+        options[if config.resume { "resume" } else { "sessionId" }] = config.session_id.as_str().into();
         options["systemPrompt"] = json!({
             "type": "preset",
             "preset": "claude_code",
@@ -157,7 +165,7 @@ impl Claude {
             // ativar uma skill no projeto só valeria nas conversas novas.
             "snapshot": false,
         });
-        if config.model != DEFAULT_MODEL {
+        if !config.model.is_empty() && config.model != DEFAULT_MODEL {
             options["model"] = config.model.as_str().into();
         }
         if let Some(effort) = &config.status.effort {
@@ -183,8 +191,7 @@ impl Claude {
             shelf,
             free: delivery.free,
             state: Mutex::new(State {
-                begun: saved.is_some(),
-                session_id,
+                begun: config.resume,
                 model: config.model,
                 busy: false,
                 interrupted: false,
@@ -300,9 +307,6 @@ impl Claude {
                 let model = message["model"].as_str().unwrap_or_default();
                 let mut state = self.state();
                 state.begun = true;
-                if let Some(id) = message["session_id"].as_str() {
-                    state.session_id = id.to_owned();
-                }
                 // Só aqui se sabe o modelo real por trás de "default", "opus" etc.
                 if !model.is_empty() && state.model != model {
                     state.model = model.to_owned();
@@ -367,7 +371,7 @@ impl Claude {
             let decision = if allowed {
                 json!({ "behavior": "allow", "updatedInput": input })
             } else {
-                json!({ "behavior": "deny", "message": "O usuário negou esta ação." })
+                json!({ "behavior": "deny", "message": DENIED })
             };
             this.chat.answer(&id, decision);
         });
@@ -435,6 +439,9 @@ async fn consult<T>(
 ) -> Result<T> {
     let mut options = options(paths.program.as_ref(), &std::env::temp_dir())?;
     options["persistSession"] = false.into();
+    // Para uma pergunta, nem os hooks nem os servidores do usuário precisam rodar.
+    options["settings"] = json!({ "disableAllHooks": true });
+    options["strictMcpConfig"] = true.into();
     let key = account.api_key.as_deref();
     let consulting = async {
         // Fica até o fim: sem quem as receba, as mensagens se perderiam com um aviso.
@@ -607,10 +614,9 @@ impl Claude {
         });
     }
 
-    /// O que permite retomar a conversa.
-    pub fn snapshot(&self) -> Value {
-        let state = self.state();
-        json!({ "sessionId": state.begun.then_some(&state.session_id) })
+    /// O Claude Code já guarda a conversa, e ela pode ser retomada.
+    pub fn has_begun(&self) -> bool {
+        self.state().begun
     }
 
     /// Interrompe o turno atual; a conversa continua utilizável.

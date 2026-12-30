@@ -93,6 +93,8 @@ app/src/agent/
 ├── rules.rs              novo: regras e skills nos settings.json do Claude Code
 ├── sessions.rs           novo: sessões do Claude Code + marcas do app
 ├── trust.rs              novo: confiança na pasta
+├── terminal.rs           novo: conversas abertas em um terminal
+├── export.rs             novo: conversa em Markdown
 ├── migration.rs          novo: dados antigos
 └── attach, disk, log, paths, secrets, shell, tree   (ficam)
 ```
@@ -133,7 +135,7 @@ app/src/agent/
 | Nível | Como |
 |---|---|
 | Ponte | `node --test`, com SDK falso |
-| Agente em Rust | Uma ponte falsa no lugar do Node, no estilo do `Fixture` atual |
+| Agente em Rust | A ponte de verdade com um SDK falso, pelo `Fixture` |
 | Estado da tela | Testes de `state/`, sem WinUI |
 | De verdade | `cargo test -- --ignored real_claude`, que gasta cota do plano |
 | Cobertura | Um teste compara os comandos informados pelo Claude Code com a classificação A, B, C, D |
@@ -156,6 +158,13 @@ app/src/agent/
 
 - Nenhum serviço novo. Cada pessoa usa a própria assinatura ou chave do Claude.
 - Os testes comuns não gastam cota.
+
+## Descobertas da etapa 3
+
+- `resume` funciona de outra pasta e mantém o identificador. "Mover para projeto" é uma marca do app (`work_dir`); no terminal, a conversa continua na pasta original.
+- Uma conversa criada no app **não aparece** na lista do `/resume` do terminal, que só mostra as que nasceram nele. `claude --resume <id>` a abre, e é o que "Abrir no terminal" faz.
+- O Claude Code anota cada processo aberto em `~/.claude/sessions/<pid>.json`. Isso não tem documentação: se mudar, o app só deixa de ver os terminais que não abriu.
+- `permissions.ask` não aceita uma skill só: enquanto houver na biblioteca uma skill não liberada, o Claude Code pergunta por todas. Acaba na etapa 8, com a biblioteca.
 
 ## Riscos
 

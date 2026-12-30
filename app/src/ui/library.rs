@@ -7,19 +7,24 @@ use super::theme::{
 };
 use super::{Chat, Message};
 use crate::adding::Step;
-use crate::protocol::{LibraryChange, Plugin, Server, Skill, SkillSource};
+use crate::protocol::{FolderTrust, LibraryChange, Plugin, Server, Skill, SkillSource};
 use crate::state::{Check, ImportForm, Page, State, folder_name, short_path, size_label};
 use windows_reactor::*;
 
 /// `field` fica parado em cima enquanto a lista rola.
 pub fn search(state: &State, field: Border, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let mut rows = Vec::new();
-    let mut in_archive = false;
+    let mut group = "";
     let places = state.places();
     for item in state.search() {
-        if item.archived && !in_archive {
-            in_archive = true;
-            rows.push(heading("Arquivadas", rows.is_empty()));
+        let kind = match (item.automatic, item.archived) {
+            (true, _) => "Feitas por programas",
+            (false, true) => "Arquivadas",
+            (false, false) => "",
+        };
+        if kind != group {
+            group = kind;
+            rows.push(heading(kind, rows.is_empty()));
         }
         let content = entry(
             palette,
@@ -81,14 +86,15 @@ pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             keyed(skill.name.clone(), row)
         }));
     }
-    if state.project.allowed == Some(false) && !state.project.names.is_empty() {
+    let folder = state.folder().filter(|folder| folder.trusted == Some(false));
+    if let Some(folder) = folder {
         let off = format!(
-            "Desligadas nesta pasta: {}. Vieram com ela, e você escolheu não usá-las",
-            state.project.names.join(", ")
+            "Você escolheu não confiar em {}. O que vem nesta pasta não é usado",
+            folder_name(&folder.folder)
         );
         let allow = Button::new()
-            .content("Usar")
-            .on_click(context.message(Message::Library(LibraryChange::Trust(true))));
+            .content("Confiar")
+            .on_click(context.message(Message::Trust(true)));
         rows.push(keyed("off", notice(&off, vec![keyed("allow", allow)], palette)));
     }
     let intro = "Instruções prontas para uma tarefa. Escolha uma ou digite @ na mensagem; o agente também pode sugerir";
@@ -200,7 +206,7 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
     }
     let last = match skill.source {
         SkillSource::User => Some(("remove", "Remover")),
-        SkillSource::Project => Some(("distrust", "Desligar as skills desta pasta")),
+        SkillSource::Project => Some(("distrust", "Deixar de confiar nesta pasta")),
         SkillSource::Plugin => None,
     };
     if let Some((key, label)) = last {
@@ -220,7 +226,7 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
                     name: skill.clone(),
                     id: skill,
                 }),
-                Some("distrust") => Message::Library(LibraryChange::Trust(false)),
+                Some("distrust") => Message::Trust(false),
                 _ => Message::AskRemoveSkill(skill),
             }
         }),
@@ -231,33 +237,52 @@ fn update_label(origin: &str) -> String {
     format!("Buscar atualização em {}", short_path(origin, 48))
 }
 
-/// Pergunta, uma vez por pasta, se as skills que vêm nela podem ser usadas.
+/// Pergunta, uma vez por pasta, se o que vem nela pode ser usado, e mostra tudo.
 pub fn trust_question(
-    names: &[String],
+    folder: &FolderTrust,
     above: f64,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Border {
-    let question = format!(
-        "Esta pasta traz skills próprias: {}. Elas dão instruções ao agente; use só se confiar em quem as escreveu",
-        names.join(", ")
-    );
-    let answer = |name: &str, on| {
+    let answer = |name: &str, trusted| {
         let button = Button::new()
             .content(name)
-            .on_click(context.message(Message::Library(LibraryChange::Trust(on))));
+            .on_click(context.message(Message::Trust(trusted)));
         keyed(name, button)
     };
-    notice(
-        &question,
-        vec![answer("Usar", true), answer("Não usar", false)],
-        palette,
-    )
-    .max_width(PAGE)
-    .margin(Thickness::new(MARGIN, above, MARGIN, 12.0))
+    let question = format!("Confiar em {}?", folder_name(&folder.folder));
+    let why = "Esta pasta traz configurações que podem rodar programas ou dar instruções ao agente. \
+               Confie só se souber quem as escreveu. Sem a sua resposta, nada disto é usado.";
+    let wrapped = |content: String, color| text(content, BODY, color).text_wrapping(TextWrapping::Wrap);
+    let brings = folder.brings.iter().map(|brought| {
+        let row = StackPanel::new().spacing(2.0).children((
+            text(&brought.kind, CAPTION, palette.secondary),
+            wrapped(brought.names.join("\n"), palette.primary),
+        ));
+        keyed(brought.kind.as_str(), row)
+    });
+    // Tudo pode ser visto, mesmo que não caiba: é nisto que o usuário vai confiar.
+    let list = ScrollView::new()
+        .max_height(200.0)
+        .content(StackPanel::new().spacing(8.0).keyed_children(brings));
+    let actions = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children([answer("Confiar", true), answer("Abrir sem isto", false)]);
+    let content = StackPanel::new().spacing(12.0).children((
+        text(question, BODY, palette.primary).font_weight(FontWeight::SEMI_BOLD),
+        wrapped(why.to_owned(), palette.primary),
+        list,
+        actions,
+    ));
+    card()
+        .padding(Thickness::new(16.0, 12.0, 16.0, 16.0))
+        .content(content)
+        .max_width(PAGE)
+        .margin(Thickness::new(MARGIN, above, MARGIN, 12.0))
 }
 
-fn notice(message: &str, actions: Vec<KeyedView>, palette: &Palette) -> Border {
+pub fn notice(message: &str, actions: Vec<KeyedView>, palette: &Palette) -> Border {
     card().padding(Thickness::new(16.0, 12.0, 12.0, 12.0)).content(
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])

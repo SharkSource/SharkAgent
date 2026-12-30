@@ -63,7 +63,7 @@ Uma lista de verificação, que some quando tudo está certo:
 - Caixa no centro, sem sugestões de tarefas.
 - Embaixo dela: pasta, modelo com esforço, modo de permissão e Limites.
 - Em projeto git, a pasta tem a opção "Trabalhar em uma cópia separada".
-- Pasta nova: antes do primeiro envio, um cartão lista os hooks, servidores e skills que ela traz. **Confiar** ou **Abrir sem eles**.
+- Pasta nova: antes do primeiro envio, um cartão lista tudo o que ela traz: hooks, comandos, servidores, plugins, variáveis, permissões, skills e agentes. O mesmo cartão aparece em uma conversa aberta e em Ajustes › Skills. **Confiar** ou **Abrir sem isto**.
 
 ## Conversa
 
@@ -77,7 +77,7 @@ Uma lista de verificação, que some quando tudo está certo:
 | `Ctrl+O` | Passa ao próximo modo de exibição |
 | Clique em uma ação | Abre os detalhes: comando, saída, linhas alteradas |
 | Menu de uma mensagem sua | Copiar, **Voltar até aqui**, **Ramificar daqui** |
-| Menu da conversa | Renomear, fixar, seção, exportar, arquivar, apagar, **Abrir no terminal** |
+| Menu da conversa | Renomear, fixar, seção, projeto, **Ramificar**, **Abrir no terminal**, exportar, arquivar, apagar |
 
 ### Pedido de permissão
 
@@ -117,4 +117,4 @@ Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e c
 
 1. O app encerra o processo dele e abre `claude --resume <id>` na pasta da conversa.
 2. A caixa dá lugar a "Esta conversa está aberta no terminal", com o botão "Continuar aqui".
-3. Ao continuar, o app lê o histórico de novo. Se o terminal ainda estiver aberto, avisa antes.
+3. Quando o terminal fecha, o app lê o histórico de novo e a caixa volta sozinha. O aviso pede para fechar lá antes de "Continuar aqui".

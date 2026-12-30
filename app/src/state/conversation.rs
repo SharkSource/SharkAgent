@@ -60,6 +60,8 @@ pub struct Conversation {
     pub permissions: VecDeque<Permission>,
     pub busy: bool,
     pub draft: Draft,
+    /// Mudou fora daqui, no terminal; precisa ser lida de novo.
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,9 +70,15 @@ pub enum Signal {
     Working,
     /// Espera uma decisão do usuário.
     Waiting,
+    /// Aberta em um terminal.
+    Outside,
 }
 
 impl Conversation {
+    pub fn can_write(&self) -> bool {
+        !self.item.old && !self.item.outside
+    }
+
     /// A resposta final de um pedido, e não uma fala no meio do trabalho.
     pub fn ends_turn(&self, entry: usize) -> bool {
         let is_answer = matches!(self.entries.get(entry), Some(Entry::Agent(_)));
@@ -144,6 +152,7 @@ impl State {
         match self.open.get(session_id) {
             Some(conversation) if !conversation.permissions.is_empty() => Signal::Waiting,
             Some(conversation) if conversation.busy => Signal::Working,
+            _ if self.find(session_id).is_some_and(|item| item.outside) => Signal::Outside,
             _ => Signal::None,
         }
     }
