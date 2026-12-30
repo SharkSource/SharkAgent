@@ -55,13 +55,14 @@ app/src/
 │   ├── mcp.rs        teste dos servidores MCP
 │   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
+│   ├── files.rs      arquivos da pasta, para citar com @
 │   ├── config.rs     pastas do app e a chave de API (providers.json)
 │   ├── protect.rs    cifra da chave de API
 │   ├── http.rs       acesso à rede
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
-├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, projetos, abas, voz
+├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas, voz
 ├── ui/               janela: tema, navegação, conversa, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
@@ -80,6 +81,7 @@ app/src/
 ├── font.rs           letra dos controles do WinUI
 ├── icon.rs           ícone da janela
 ├── clipboard.rs      copiar texto
+├── paste.rs          colar imagens e arquivos
 ├── console.rs        modo texto
 └── terminal.rs       abre um console quando o .exe não tem um
 ```
@@ -153,9 +155,10 @@ as que você começou no terminal. O nome, o arquivamento e a exclusão valem no
 como as do `claude -p`, ficam só em **Procurar**, no fim, até você usar uma delas. Uma conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
 lado do título, na navegação, fica cheio quando ela espera uma decisão sua.
 
-Embaixo da caixa de mensagem ficam a pasta do projeto, o modelo, o esforço e os limites. O esforço
-só aparece nos modelos que o aceitam, e pode mudar no meio da conversa. `Enter` envia, e
-`Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do plano (5 horas e semanal) e quando
+Embaixo da caixa de mensagem ficam a pasta do projeto, o modelo e os limites. O botão do modelo traz também o
+esforço, nos modelos que o aceitam, o estilo das respostas e o modo rápido, que é cobrado à parte e começa
+desligado. Tudo pode mudar no meio da conversa e vale a partir da mensagem seguinte; o estilo e o modo rápido
+são só daquela conversa. `Enter` envia, e `Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do plano (5 horas e semanal) e quando
 renova.
 
 Cada conversa aberta ganha uma aba na barra de título, com o mesmo ponto: vazado enquanto o agente
@@ -193,13 +196,28 @@ O `/resume` do terminal só lista as conversas que começaram nele. Para abrir l
 **Abrir no terminal**. O Claude Code apaga sozinho as conversas antigas (veja `cleanupPeriodDays` na
 documentação dele).
 
+## Comandos e citações
+
+Digite `/` no início da mensagem para ver os comandos e as skills: os do Claude Code, os seus, os da pasta e os
+de plugins, cada um com a origem. Continue digitando para filtrar; as setas movem, `Enter` ou `Tab` completa e
+`Esc` fecha a lista. Alguns são feitos pelo próprio app, como `/model`, `/effort`, `/clear` (começa outra
+conversa) e `/rename`. Os que só existem no terminal não aparecem, e digitados aqui explicam como abrir a
+conversa lá.
+
+Digite `@` em qualquer ponto para citar um arquivo, uma pasta do projeto ou um agente. Em uma pasta com git,
+aparecem os arquivos que ele não ignora.
+
 ## Anexos
 
-O `+` da caixa de mensagem adiciona arquivos, de qualquer pasta:
+Adicione arquivos, de qualquer pasta, pelo `+` da caixa de mensagem, com `Ctrl+V` ou arrastando-os para a
+conversa:
 
 - **Imagens** (PNG, JPEG, GIF e WebP, até 3,7 MB) vão como imagens.
 - **Textos** vão junto da mensagem, até 200 KB somados.
 - **Os demais** são só citados pelo caminho, e o agente os abre com as ferramentas dele.
+
+Uma imagem copiada, como uma captura de tela, é gravada em `%APPDATA%\SharkAgent\pasted`, reduzida se passar do
+limite. As que têm mais de 30 dias são apagadas quando você cola outra.
 
 O `providers.json` e o `mcp.json` são recusados, porque contêm chaves.
 
@@ -266,8 +284,7 @@ podem pedir que o agente rode comandos. Instale só de quem você confia.
 
 **Skills** são instruções para uma tarefa. Cada uma pode ser usada de quatro formas:
 
-- **Chamada por você:** digite `@` em qualquer ponto da mensagem e escolha; as setas movem,
-  `Enter` ou `Tab` completa e `Esc` fecha a lista. Dá para chamar mais de uma.
+- **Chamada por você:** digite `/` no início da mensagem e escolha. As desta biblioteca começam com `/shark:`.
 - **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega. Enquanto houver na
   biblioteca uma skill assim, ele também pergunta pelas do Claude Code.
 - **Automática:** no menu da skill, "Deixar o agente usar sozinho" dispensa a pergunta.

@@ -26,6 +26,8 @@ mod menus;
 #[cfg(windows)]
 mod onnx;
 #[cfg(windows)]
+mod paste;
+#[cfg(windows)]
 mod picker;
 mod protocol;
 mod settings;

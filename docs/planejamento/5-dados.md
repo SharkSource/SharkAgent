@@ -31,6 +31,7 @@ erDiagram
 | `used` | sim/não | Já usada no app: não conta como feita por um programa |
 | `work_dir` | texto | Projeto para onde foi movida; vazio usa a pasta original |
 | `model`, `effort` | texto | Os últimos escolhidos no app |
+| `style`, `fast` | texto, sim/não | Estilo e modo rápido desta conversa, quando diferentes do padrão |
 | `mode` | texto | Último modo de permissão. Manual e "Sem perguntas" não são gravados |
 | `title` | texto | Nome dado em uma versão 1.x, enquanto o Claude Code não tiver um |
 
@@ -120,6 +121,7 @@ Não há índice em disco. A lista de sessões vem do SDK e fica na memória, po
 | Conversas, código e anexos | `~/.claude` | Sim, para a Anthropic, pelo Claude Code, conforme a conta do usuário |
 | E-mail da conta | Só na memória do app | Não pelo app |
 | Áudio da voz e do ditado | Não é gravado | Não |
+| Imagens coladas | `%APPDATA%\SharkAgent\pasted`, por 30 dias | Sim, na mensagem em que vão |
 | Preferências e marcas | `%APPDATA%\SharkAgent` | Não |
 
 - O app não tem telemetria. Ele acessa sozinho apenas o GitHub (atualização), o npm (SDK) e o Hugging Face (modelos de voz).

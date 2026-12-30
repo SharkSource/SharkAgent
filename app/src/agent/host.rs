@@ -10,9 +10,9 @@ use super::log::log;
 use super::secrets::redact_event;
 use super::sessions::{Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
-use super::{attach, collection, export, incoming, library, mcp, servers, terminal, trust};
+use super::{attach, collection, export, files, incoming, library, mcp, servers, terminal, trust};
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, ReviewItem, Status, keep_answers,
+    Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, ReviewItem, Status, Tune, keep_answers,
     step_of,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -272,6 +272,21 @@ pub async fn serve(
             Some(Command::CheckLimits) => {
                 tokio::spawn(check_limits(paths.clone(), Arc::clone(&link), outlet.clone()));
             }
+            Some(Command::ListCatalog { work_dir }) => {
+                tokio::spawn(list_catalog(
+                    paths.clone(),
+                    work_dir,
+                    Arc::clone(&link),
+                    outlet.clone(),
+                ));
+            }
+            Some(Command::ListFiles { work_dir }) => {
+                let outlet = outlet.clone();
+                tokio::spawn(async move {
+                    let files = files::list(Path::new(&work_dir)).await;
+                    outlet.send(Event::Files { work_dir, files });
+                });
+            }
             Some(Command::PermissionResponse {
                 session_id,
                 id,
@@ -371,6 +386,21 @@ async fn check_limits(paths: Paths, link: Arc<Link>, outlet: Outlet) {
         Ok(limits) => outlet.send(Event::Limits { limits }),
         Err(error) => log(format!("limites do plano não informados: {error:#}")),
     }
+}
+
+/// O menu de comandos funciona sem isto, só com os do app; não é um erro para o usuário.
+async fn list_catalog(paths: Paths, work_dir: String, link: Arc<Link>, outlet: Outlet) {
+    let ask = async {
+        let account = config::load(&paths.providers)?;
+        claude::catalog(&account, &paths, Path::new(&work_dir), &link).await
+    };
+    let catalog = ask.await.map_err(|error| {
+        log(format!("comandos não informados: {error:#}"));
+    });
+    outlet.send(Event::Catalog {
+        work_dir,
+        catalog: catalog.ok(),
+    });
 }
 
 async fn check_account(paths: Paths, link: Arc<Link>, outlet: Outlet) {
@@ -476,6 +506,8 @@ impl Host {
                 work_dir,
                 effort,
                 mode,
+                style,
+                fast,
             } => {
                 let item = ConversationItem {
                     session_id: uuid(),
@@ -496,6 +528,8 @@ impl Host {
                     status: Status {
                         effort,
                         mode,
+                        style,
+                        fast,
                         ..Status::default()
                     },
                 };
@@ -511,13 +545,25 @@ impl Host {
                 self.open(&session_id).await
             }
             Command::ChangeConversation { session_id, change } => self.change_item(&session_id, change).await,
-            Command::SetEffort { session_id, effort } => {
+            Command::Tune { session_id, tune } => {
                 if let Some(session) = find(&self.live, &session_id) {
-                    Arc::clone(session.agent()).set_effort(&effort);
-                    session.conversation().status.effort = Some(effort.clone());
+                    let mut conversation = session.conversation();
+                    let status = &mut conversation.status;
+                    match tune.clone() {
+                        Tune::Model(model) => conversation.item.model = model,
+                        Tune::Effort(effort) => status.effort = Some(effort),
+                        Tune::Style(style) => status.style = Some(style),
+                        Tune::Fast(on) => status.fast = on,
+                    }
+                    drop(conversation);
+                    Arc::clone(session.agent()).tune(tune.clone());
                 }
-                self.sessions
-                    .change(&session_id, |mark| mark.effort = Some(effort))
+                self.sessions.change(&session_id, |mark| match tune {
+                    Tune::Model(model) => mark.model = model,
+                    Tune::Effort(effort) => mark.effort = Some(effort),
+                    Tune::Style(style) => mark.style = Some(style),
+                    Tune::Fast(on) => mark.fast = on,
+                })
             }
             Command::SetMode { session_id, mode } => self.set_mode(&session_id, mode).await,
             Command::DeleteConversation { session_id } => self.delete(&session_id).await,
@@ -561,6 +607,8 @@ impl Host {
             | Command::CheckServer { .. }
             | Command::CheckFolder { .. }
             | Command::CheckLimits
+            | Command::ListCatalog { .. }
+            | Command::ListFiles { .. }
             | Command::PermissionResponse { .. }
             | Command::UserMessage { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
@@ -759,9 +807,8 @@ impl Host {
                 used: true,
                 work_dir: item.work_dir,
                 model: item.model,
-                effort: None,
-                mode: Mode::Manual,
                 title: item.title,
+                ..Mark::default()
             };
             self.sessions.change(&session, |new| *new = mark)?;
         }
@@ -884,18 +931,16 @@ impl Host {
         };
         ask(&mut session.conversation(), text.clone(), files);
         session.busy.store(true, SeqCst);
-        let (model, effort) = {
+        let (model, status) = {
             let conversation = session.conversation();
-            (
-                conversation.item.model.clone(),
-                conversation.status.effort.clone(),
-            )
+            (conversation.item.model.clone(), conversation.status.clone())
         };
         let new = !self.sessions.has(&session_id);
         let marked = self.sessions.change(&session_id, |mark| {
             mark.used = true;
             if new {
-                (mark.model, mark.effort) = (model, effort);
+                (mark.model, mark.effort) = (model, status.effort);
+                (mark.style, mark.fast) = (status.style, status.fast);
             }
         });
         Arc::clone(session.agent()).send(text, attachments);
@@ -1173,6 +1218,14 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             Event::Status { session_id, status }
         }
         AgentEvent::Limits(limits) => Event::Limits { limits },
+        AgentEvent::Catalog(catalog) => Event::Catalog {
+            work_dir: conversation.item.work_dir.clone(),
+            catalog: Some(catalog),
+        },
+        AgentEvent::Notice(text) => {
+            entries.push(HistoryEntry::Notice { text: text.clone() });
+            Event::Notice { session_id, text }
+        }
         AgentEvent::TurnEnd { ok } => {
             // Pedidos sem resposta não viraram ação.
             for (_, step) in session.asking().drain() {

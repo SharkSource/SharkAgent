@@ -171,6 +171,7 @@ pub mod glyph {
     pub const CLOSE: &str = "\u{E711}";
     pub const PICTURE: &str = "\u{E8B9}";
     pub const FOLDER: &str = "\u{E8B7}";
+    pub const AGENT: &str = "\u{E99A}";
     pub const PLUGIN: &str = "\u{EA86}";
     pub const SERVER: &str = "\u{E968}";
     pub const SETTINGS: &str = "\u{E713}";

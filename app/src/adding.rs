@@ -305,7 +305,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::LibraryChange;
 
     fn state() -> State {
         let mut state = State::new(r"C:\projeto".into());
@@ -475,29 +474,5 @@ mod tests {
             ]
         );
         assert_eq!(changes(&file(Some("a"), None))[0].kind, Kind::Removed);
-    }
-
-    #[test]
-    fn skills_turned_off_are_not_offered() {
-        let mut state = state();
-        let skill = |name: &str, off| crate::protocol::Skill {
-            name: name.into(),
-            off,
-            ..Default::default()
-        };
-        state.event(Event::Library {
-            skills: vec![skill("revisar", false), skill("rever", true)],
-            plugins: Vec::new(),
-            servers: Vec::new(),
-        });
-        state.show(Page::New);
-        state.set_draft("@re".into());
-        let names: Vec<_> = state.matches().iter().map(|skill| skill.name.clone()).collect();
-        assert_eq!(names, ["revisar"]);
-        let on = LibraryChange::Skill {
-            skill: "rever".into(),
-            on: true,
-        };
-        assert_eq!(state.change_library(on).len(), 1);
     }
 }

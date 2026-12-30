@@ -1,7 +1,7 @@
 //! O Claude, os modelos, o esforço e os limites de uso.
 
 use super::{Commands, Conversation, State};
-use crate::protocol::{Account, Command, ModelItem};
+use crate::protocol::{Account, Command, ModelItem, Tune};
 use std::time::{Duration, Instant};
 
 /// Idade a partir da qual o uso do plano é perguntado de novo.
@@ -29,7 +29,65 @@ impl State {
     fn model_item(&self, conversation: &Conversation) -> Option<&ModelItem> {
         let (models, model) = (&self.account.models, &conversation.active_model);
         let listed = models.iter().find(|item| item.id == *model);
+        // Depois da primeira resposta, `active_model` é o identificador completo, que a lista não tem.
+        let named = || models.iter().find(|item| item.name == conversation.status.model);
+        let listed = listed.or_else(named);
         listed.or_else(|| models.first().filter(|_| model == "default"))
+    }
+
+    /// O modelo da conversa na tela ou da próxima.
+    fn model_here(&self) -> Option<&ModelItem> {
+        match self.current() {
+            Some(conversation) => self.model_item(conversation),
+            None => self.selected_model(),
+        }
+    }
+
+    /// O mesmo, pela posição na lista.
+    pub fn shown_model(&self) -> Option<usize> {
+        let id = &self.model_here()?.id;
+        self.account.models.iter().position(|model| model.id == *id)
+    }
+
+    /// O estilo da conversa na tela ou da próxima.
+    pub fn shown_style(&self) -> &str {
+        let chosen = match self.current() {
+            Some(conversation) => conversation.status.style.as_deref(),
+            None => self.style.as_deref(),
+        };
+        let usual = self.catalog().map(|catalog| catalog.style.as_str());
+        chosen
+            .or(usual)
+            .filter(|style| !style.is_empty())
+            .unwrap_or("default")
+    }
+
+    pub fn styles(&self) -> &[String] {
+        self.catalog().map_or(&[], |catalog| &catalog.styles)
+    }
+
+    pub fn shown_fast(&self) -> bool {
+        self.current()
+            .map_or(self.fast, |conversation| conversation.status.fast)
+    }
+
+    /// O modelo da tela aceita o modo rápido.
+    pub fn has_fast(&self) -> bool {
+        self.model_here().is_some_and(|model| model.fast)
+    }
+
+    /// Por que a conta não pode usar o modo rápido.
+    pub fn no_fast(&self) -> Option<&'static str> {
+        Some(match self.account.no_fast.as_deref()? {
+            "extra_usage_disabled" => "O modo rápido usa créditos extras, que estão desligados na sua conta",
+            "free" => "O modo rápido precisa de um plano pago",
+            "not_first_party" => "O modo rápido só existe com uma conta da Anthropic",
+            "preference" | "disabled_by_env" | "model_not_allowed" => {
+                "O modo rápido está desligado na configuração do Claude Code"
+            }
+            // Faltou a resposta da rede: quem diz é o Claude Code, ao usar.
+            _ => return None,
+        })
     }
 
     /// O que o Claude Code informou ou, enquanto ele não responde, o nome da lista.
@@ -96,10 +154,33 @@ impl State {
             return Vec::new();
         };
         conversation.status.effort = Some(effort.clone());
-        vec![Command::SetEffort {
-            session_id: conversation.item.session_id.clone(),
-            effort,
-        }]
+        self.tune(Tune::Effort(effort))
+    }
+
+    /// Vale só para a conversa na tela, ou para a próxima.
+    pub fn set_style(&mut self, style: String) -> Commands {
+        let Some(conversation) = self.current_mut() else {
+            self.style = Some(style);
+            return Vec::new();
+        };
+        conversation.status.style = Some(style.clone());
+        self.tune(Tune::Style(style))
+    }
+
+    /// O mesmo. Como pode ser cobrado à parte, nunca passa de uma conversa para outra.
+    pub fn set_fast(&mut self, on: bool) -> Commands {
+        let Some(conversation) = self.current_mut() else {
+            self.fast = on;
+            return Vec::new();
+        };
+        conversation.status.fast = on;
+        self.tune(Tune::Fast(on))
+    }
+
+    fn tune(&self, tune: Tune) -> Commands {
+        let current = self.current().map(|current| current.item.session_id.clone());
+        let command = current.map(|session_id| Command::Tune { session_id, tune });
+        command.into_iter().collect()
     }
 
     pub fn check_account(&mut self) -> Commands {
@@ -108,9 +189,29 @@ impl State {
         vec![Command::CheckAccount]
     }
 
+    /// Troca o modelo da próxima conversa e o da que está na tela, a partir da próxima mensagem.
     pub fn select(&mut self, model: usize) -> Commands {
+        let Some(item) = self.account.models.get(model).cloned() else {
+            return Vec::new();
+        };
         self.model = Some(model);
-        self.check_limits()
+        let Some(conversation) = self.current_mut() else {
+            self.fast &= item.fast;
+            return self.check_limits();
+        };
+        conversation.item.model.clone_from(&item.id);
+        conversation.active_model.clone_from(&item.id);
+        let status = &mut conversation.status;
+        status.model = item.name;
+        // Sem um escolhido, o do modelo; um que não pensa não tem nenhum.
+        status.effort = item.effort.map(|usual| status.effort.take().unwrap_or(usual));
+        let slow = status.fast && !item.fast;
+        let mut commands = self.tune(Tune::Model(item.id));
+        if slow {
+            commands.extend(self.set_fast(false));
+        }
+        commands.extend(self.check_limits());
+        commands
     }
 
     /// Atualizar a lista mantém a escolha atual ou, se ela saiu da lista, passa ao primeiro.

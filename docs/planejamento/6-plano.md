@@ -59,6 +59,8 @@ Regras para todas as etapas:
 - **Depende de:** etapa 3.
 - **Conferir:** uma skill pessoal, uma de plugin e `/compact` pelo menu. Trocar o modelo no meio da conversa. O teste de cobertura dos comandos passa.
 - **Pronto:** todo comando informado pelo Claude Code aparece ou está classificado.
+- **Escolhas do usuário (30/12/2026):** menu `/` com duas linhas por comando; modelo, esforço, estilo e modo rápido em um só menu, com submenus.
+- **Situação:** feita em 30/12/2026. Conferido com o Claude Code: `/context`, `/compact`, uma skill da pasta, uma da biblioteca (entregue como plugin), um arquivo citado e a troca de modelo no meio da conversa. As skills pessoais aparecem no menu, mas nenhuma foi executada no teste. O modo rápido não foi usado de verdade, porque é cobrado à parte e está indisponível na conta de teste.
 
 ## Etapa 6 — Conversa completa
 
@@ -76,6 +78,15 @@ Regras para todas as etapas:
 - **Escolhas do usuário (30/12/2026):** painel ao lado da conversa, com botão para ocupar a janela; miniaturas e cartões baixos na conversa; código com linhas que quebram, recolhido quando longo, e números de linha só no Visor. O crate `windows-webview`, o Mermaid e o KaTeX estão aprovados.
 - **Conferir:** abrir cada tipo da tabela Conteúdo. Uma página de teste não alcança a rede. Um link não vê as contas do navegador. Fechar o Visor encerra os processos dele. Repetir na máquina windows-2022.
 - **Pronto:** nada que a conversa mostra exige outro programa, menos os tipos listados em F24.
+
+## Etapa 6C — Navegador usado pelo Claude
+
+- **O quê:** o Claude abre, lê, clica e escreve em páginas no painel do Visor, com a faixa "O Claude está usando esta página" e o botão **Assumir**.
+- **Atende:** F25.
+- **Depende de:** etapa 6B.
+- **Regras:** perfil próprio, sem as contas do usuário. Permissão na primeira vez em cada site; `localhost` pode ficar liberado. Comprar, enviar formulário, publicar e apagar sempre pedem confirmação. O texto de uma página é dado, nunca instrução.
+- **Conferir:** testar um site local do começo ao fim. Um site novo pede permissão. **Assumir** para o Claude na hora. Uma página com instruções escondidas não concede nada.
+- **Pronto:** nenhuma ação em página acontece sem aparecer no painel.
 
 ## Etapa 7 — Alterações e pontos
 

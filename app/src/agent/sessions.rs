@@ -3,6 +3,7 @@
 //! `sessions.json` ficam só as marcas que o Claude Code não tem onde guardar.
 
 use super::bridge::Link;
+use super::claude::{MADE_UP, NOTHING};
 use super::config::Paths;
 use super::disk;
 use super::log::log;
@@ -25,6 +26,8 @@ pub const DENIED: &str = "O usuário negou esta ação.";
 /// O mesmo, para um plano e para perguntas.
 pub const PLAN_DENIED: &str = "O usuário não aprovou o plano.";
 pub const UNANSWERED: &str = "O usuário preferiu não responder.";
+/// No lugar do resumo, que é longo e escrito para o Claude.
+pub const COMPACTED: &str = "O Claude Code resumiu a conversa até aqui";
 /// O mesmo, no terminal.
 const DENIED_THERE: &str = "The user doesn't want to";
 
@@ -49,6 +52,10 @@ pub struct Mark {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
     /// O último modo; "Sem perguntas" nunca fica aqui.
     #[serde(skip_serializing_if = "Mode::is_manual")]
     pub mode: Mode,
@@ -192,10 +199,13 @@ impl Sessions {
             .await
             .context("não foi possível ler esta conversa no Claude Code")?;
         let History { entries, model } = history(messages.as_array().map_or(&[], Vec::as_slice));
+        let mark = self.mark(id);
         let status = Status {
             model: model_name(&model),
-            effort: self.mark(id).effort,
-            mode: self.mark(id).mode,
+            effort: mark.effort,
+            mode: mark.mode,
+            style: mark.style,
+            fast: mark.fast,
         };
         if item.model.is_empty() {
             item.model = model;
@@ -351,7 +361,14 @@ fn history(messages: &[Value]) -> History {
     let mut steps: HashMap<String, usize> = HashMap::new();
     for message in messages {
         // O que um subagente fez não faz parte da conversa com o usuário.
-        if !message["parent_tool_use_id"].is_null() || message["is_meta"] == true {
+        if !message["parent_tool_use_id"].is_null() {
+            continue;
+        }
+        if message["isCompactSummary"] == true {
+            entries.push(notice(COMPACTED));
+            continue;
+        }
+        if message["is_meta"] == true {
             continue;
         }
         let content = &message["message"]["content"];
@@ -360,13 +377,9 @@ fn history(messages: &[Value]) -> History {
             Value::Array(blocks) => blocks.clone(),
             _ => continue,
         };
-        if message["isCompactSummary"] == true {
-            entries.push(notice("O Claude Code resumiu a conversa até aqui"));
-            continue;
-        }
         if message["type"] == "assistant" {
             let from = message["message"]["model"].as_str().unwrap_or_default();
-            let made_up = from == "<synthetic>";
+            let made_up = from == MADE_UP;
             if !made_up && !from.is_empty() {
                 from.clone_into(&mut model);
             }
@@ -456,7 +469,7 @@ fn read_answers(questions: &Value, result: &str) -> Answers {
 
 /// `made_up` é o que o próprio Claude Code escreveu no lugar do modelo, como um erro.
 fn answer(entries: &mut Vec<HistoryEntry>, text: &str, made_up: bool) {
-    if text.trim().is_empty() || made_up && text == "No response requested." {
+    if text.trim().is_empty() || made_up && text == NOTHING {
         return;
     }
     if made_up {
@@ -489,6 +502,10 @@ fn said_by_user(text: &str, images: usize) -> Option<HistoryEntry> {
     let user = |text: String, files| Some(HistoryEntry::User { text, files });
     if let Some(command) = tag(text, "command-name") {
         let request = tag(text, "command-args").unwrap_or_default();
+        // Também é assim que ele anota uma troca feita pelo menu do app.
+        if command == "/model" && !request.is_empty() {
+            return Some(notice(&format!("O modelo passou a ser {request}")));
+        }
         return user(format!("{command} {request}").trim().to_owned(), Vec::new());
     }
     if let Some(command) = tag(text, "bash-input") {
@@ -497,7 +514,9 @@ fn said_by_user(text: &str, images: usize) -> Option<HistoryEntry> {
     let printed = ["local-command-stdout", "local-command-stderr", "bash-stdout"];
     if let Some(printed) = printed.iter().find_map(|name| tag(text, name)) {
         let printed = without_colors(printed);
-        return (!printed.is_empty()).then(|| HistoryEntry::Agent {
+        // Estes dois já têm um aviso.
+        let known = printed == "Compacted" || printed.starts_with("Set model to ");
+        return (!printed.is_empty() && !known).then(|| HistoryEntry::Agent {
             text: format!("```\n{printed}\n```"),
         });
     }
@@ -582,7 +601,11 @@ mod tests {
             { "type": "user", "is_meta": true, "message": { "content": "instruções de uma skill" } },
             { "type": "user", "parent_tool_use_id": "9", "message": { "content": "de um subagente" } },
             { "type": "system", "uuid": "sem mensagem" },
-            { "type": "user", "isCompactSummary": true, "message": { "content": "This session is…" } },
+            { "type": "user", "isCompactSummary": true, "is_meta": true, "message": { "content": "This session is…" } },
+            said(json!("<command-name>/compact</command-name>\n<command-args></command-args>")),
+            said(json!("<local-command-stdout>Compacted </local-command-stdout>")),
+            said(json!("<command-name>/model</command-name>\n<command-args>sonnet</command-args>")),
+            said(json!("<local-command-stdout>Set model to `sonnet`</local-command-stdout>")),
             said(json!("<command-name>/effort</command-name>\n<command-args>high</command-args>")),
             said(json!("<local-command-stdout>\u{1b}[1mpronto\u{1b}[22m</local-command-stdout>")),
             said(json!("<task-notification>\n<summary>Terminou</summary></task-notification>")),
@@ -604,6 +627,8 @@ mod tests {
             step("c", true),
             notice("Resposta interrompida"),
             notice("O Claude Code resumiu a conversa até aqui"),
+            user("/compact", &[]),
+            notice("O modelo passou a ser sonnet"),
             user("/effort high", &[]),
             agent("```\npronto\n```"),
             notice("Terminou"),

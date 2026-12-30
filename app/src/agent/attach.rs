@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Soma dos textos de uma mensagem; o que passar disso é só citado.
 const MAX_TEXT: u64 = 200_000;
 /// Em base64 chega a 5 MB, o limite do Claude.
-const MAX_IMAGE: u64 = 3_750_000;
+pub const MAX_IMAGE: u64 = 3_750_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Image {
@@ -38,13 +38,19 @@ struct Found {
 }
 
 /// Confere se o arquivo pode ser anexado. O providers.json (`protected`) e o
-/// mcp.json nunca podem.
-pub fn check(file: &str, protected: &Path) -> Result<()> {
-    find(file, protected).map(|_| ())
+/// mcp.json nunca podem. Devolve o tamanho e se é uma imagem que o Claude vê.
+pub fn check(file: &str, protected: &Path) -> Result<(u64, bool)> {
+    let found = find(file, protected)?;
+    Ok((found.size, found.image.is_some()))
 }
 
 fn find(file: &str, protected: &Path) -> Result<Found> {
     let path = resolve(Path::new("."), file, protected)?;
+    ensure!(
+        !path.is_dir(),
+        "{} é uma pasta; para citar uma pasta do projeto, digite @ e o nome dela",
+        path.display()
+    );
     let open = || -> std::io::Result<(u64, Vec<u8>)> {
         let mut start = Vec::new();
         let opened = File::open(&path)?;

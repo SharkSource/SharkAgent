@@ -10,6 +10,7 @@ pub mod config;
 pub mod disk;
 mod events;
 mod export;
+mod files;
 mod host;
 mod http;
 mod incoming;

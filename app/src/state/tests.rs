@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::protocol::{
-    Always, Answer, Brought, LibraryChange, ModelItem, PLAN, Place, QUESTIONS, ServerChange, Terms,
+    AgentItem, Always, Answer, Brought, CommandItem, LibraryChange, ModelItem, Origin, PLAN, Place,
+    QUESTIONS, ServerChange, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -64,6 +65,8 @@ fn first_message_starts_a_session_and_is_sent_after_it() {
         work_dir: r"C:\proj".into(),
         effort: None,
         mode: Mode::Manual,
+        style: None,
+        fast: false,
     };
     assert_eq!(state.send(), [start]);
     assert!(!state.can_send(), "não inicia duas vezes");
@@ -112,9 +115,9 @@ fn effort_and_limits_follow_the_conversation_on_screen() {
     (conversation.status.effort, conversation.active_model) = (None, "default".into());
     assert_eq!(state.model_name(state.current().unwrap()), "Opus 5.5");
     assert_eq!(state.shown_effort(), Some("medium"));
-    let change = Command::SetEffort {
+    let change = Command::Tune {
         session_id: "s".into(),
-        effort: "max".into(),
+        tune: Tune::Effort("max".into()),
     };
     assert_eq!(state.set_effort("max".into()), [change]);
     let status = Status {
@@ -551,25 +554,243 @@ fn with_skills(mut state: State) -> State {
     state
 }
 
+fn command(name: &str, origin: Origin) -> CommandItem {
+    CommandItem {
+        name: name.into(),
+        description: format!("Sobre {name}"),
+        origin,
+        ..CommandItem::default()
+    }
+}
+
+/// O que o Claude Code informou da pasta e os arquivos dela.
+fn with_catalog(mut state: State) -> State {
+    let agent = AgentItem {
+        name: "revisor".into(),
+        description: "Revisa".into(),
+    };
+    let catalog = Catalog {
+        commands: vec![
+            command("compact", Origin::ClaudeCode),
+            command("heapdump", Origin::ClaudeCode),
+            command("clear", Origin::ClaudeCode),
+            command("cotar", Origin::User),
+            command("kit:compor", Origin::Plugin("kit".into())),
+            command("shark:minha", Origin::Plugin("shark".into())),
+        ],
+        agents: vec![agent],
+        styles: ["default", "Concise", "Pirata"].map(str::to_owned).into(),
+        style: "default".into(),
+    };
+    state.event(Event::Catalog {
+        work_dir: "c:/proj/".into(),
+        catalog: Some(catalog),
+    });
+    let files = ["leia me.md", "src/rede.rs", "src/ui/mod.rs"];
+    state.event(Event::Files {
+        work_dir: r"C:\proj".into(),
+        files: files.map(str::to_owned).into(),
+    });
+    state
+}
+
+fn choices(state: &State) -> Vec<&str> {
+    let mention = state.mention.iter().flat_map(|mention| &mention.choices);
+    mention.map(|choice| choice.title.as_str()).collect()
+}
+
+fn text(state: &State) -> &str {
+    &state.composing().text
+}
+
 #[test]
-fn at_sign_completes_a_skill_anywhere_in_the_text() {
-    let mut state = with_skills(started());
-    let names = |state: &State| state.matches().iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-    state.set_draft("veja @".into());
-    assert_eq!(names(&state).len(), 3);
-    state.set_draft("veja @re".into());
+fn a_slash_at_the_start_lists_the_commands() {
+    let mut state = with_catalog(started());
+    state.set_draft("/".into());
+    let all = choices(&state);
+    for name in [
+        "/compact",
+        "/clear",
+        "/cotar",
+        "/kit:compor",
+        "/shark:minha",
+        "/model",
+    ] {
+        assert_eq!(all.iter().filter(|title| **title == name).count(), 1, "{name}");
+    }
+    assert!(!all.contains(&"/heapdump"), "só serve no terminal");
+    let compact = &state.mention.as_ref().unwrap().choices;
+    let compact = compact.iter().find(|choice| choice.title == "/compact").unwrap();
     assert_eq!(
-        names(&state),
-        ["revisar", "kit:revisar"],
-        "primeiro as que começam assim"
+        (compact.origin.as_str(), compact.detail.as_str()),
+        ("Claude Code", "Resume a conversa para liberar contexto")
     );
+
+    state.set_draft("/co".into());
+    let found = choices(&state);
+    assert_eq!(
+        &found[..3],
+        ["/config", "/compact", "/cotar"],
+        "os que começam assim"
+    );
+    assert!(found.contains(&"/kit:compor"));
+    state.set_draft("/cot".into());
+    assert!(state.choose(0).is_empty(), "só completa");
+    assert_eq!(text(&state), "/cotar ");
+    assert!(state.mention.is_none());
+    state.set_draft("/cotar rolamento".into());
+    state.event(Event::TurnEnd {
+        session_id: "s".into(),
+        ok: true,
+    });
+    assert_eq!(state.send(), [message("/cotar rolamento")]);
+
+    for text in ["veja /co", "a/co", "/nada"] {
+        state.set_draft(String::new());
+        state.set_draft(text.into());
+        assert!(state.mention.is_none(), "{text}");
+    }
+    state.set_draft("/co".into());
+    state.close_mention();
+    state.event(Event::Catalog {
+        work_dir: r"C:\proj".into(),
+        catalog: Some(Catalog::default()),
+    });
+    assert!(state.mention.is_none(), "fechada, só volta com outra letra");
+}
+
+#[test]
+fn a_whole_command_is_sent_by_the_same_enter() {
+    let mut state = with_catalog(started());
+    state.event(end(true));
+    state.set_draft("/compact".into());
+    assert_eq!(state.choose(0), [message("/compact")]);
+}
+
+#[test]
+fn some_commands_are_done_by_the_app() {
+    let mut state = with_catalog(ready());
+    let model = &mut state.account.models[0];
+    (model.effort, model.fast) = (Some("medium".into()), true);
+    state.set_draft("olá mundo".into());
+    state.send();
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    let tune = |tune| Command::Tune {
+        session_id: "s".into(),
+        tune,
+    };
+
+    // A lista de um comando leva à das escolhas dele.
+    state.set_draft("/mod".into());
+    state.choose(0);
+    assert_eq!(text(&state), "/model ");
+    assert_eq!(choices(&state), ["m1", "m2"]);
+    state.set_draft("/model 2".into());
+    assert_eq!(choices(&state), ["m2"]);
+    let commands = state.choose(0);
+    assert!(commands.contains(&tune(Tune::Model("m2".into()))));
+    assert_eq!(text(&state), "");
+    assert_eq!(state.shown_model(), Some(1));
+    assert_eq!(state.shown_effort(), None, "este não pensa");
+
+    state.set_draft("/effort high".into());
+    assert!(state.send().is_empty());
+    assert!(state.error.take().unwrap().contains("não tem níveis"));
+    state.select(0);
+    for (typed, expected) in [
+        ("/effort alto", Tune::Effort("high".into())),
+        ("/output-style conciso", Tune::Style("Concise".into())),
+        ("/style Pirata", Tune::Style("Pirata".into())),
+        ("/fast on", Tune::Fast(true)),
+        ("/fast desligado", Tune::Fast(false)),
+    ] {
+        state.set_draft(typed.into());
+        assert_eq!(state.send(), [tune(expected)], "{typed}");
+        assert_eq!(text(&state), "", "vale também no meio de uma resposta");
+    }
+    assert_eq!(state.shown_style(), "Pirata");
+    state.set_draft("/effort zzz".into());
+    assert!(state.send().is_empty() && state.error.take().is_some());
+    assert_eq!(
+        text(&state),
+        "/effort zzz",
+        "o que não deu certo fica para corrigir"
+    );
+
+    state.set_draft("/btw e o teste?".into());
+    assert!(state.send().is_empty());
+    assert!(state.error.take().unwrap().contains("Abrir no terminal"));
+    state.set_draft("/rename Outro nome".into());
+    assert!(matches!(&state.send()[..], [Command::ChangeConversation { .. }]));
+    state.set_draft("/clear".into());
+    state.choose(0);
+    assert_eq!(state.page, Page::New);
+    assert_eq!(text(&state), "");
+}
+
+#[test]
+fn planning_by_command_sends_the_request() {
+    let mut state = with_catalog(ready());
+    state.set_draft("/plan trocar o banco".into());
+    let start = state.send();
+    assert!(
+        matches!(&start[..], [Command::StartSession { mode: Mode::Plan, .. }]),
+        "{start:?}"
+    );
+    let sent = state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!(sent, [message("trocar o banco")]);
+}
+
+#[test]
+fn the_next_conversation_takes_style_and_speed_only_once() {
+    let mut state = with_catalog(ready());
+    state.account.models[0].fast = true;
+    state.set_style("Concise".into());
+    state.set_fast(true);
+    assert!(state.shown_fast());
+    state.set_draft("olá mundo".into());
+    let start = state.send();
+    assert!(
+        matches!(&start[..], [Command::StartSession { style: Some(style), fast: true, .. }] if style == "Concise")
+    );
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!((state.shown_style(), state.shown_fast()), ("Concise", true));
+    let slower = state.select(1);
+    assert_eq!(slower.len(), 2, "o outro modelo não aceita: {slower:?}");
+    assert!(!state.shown_fast());
+    state.new_conversation(None);
+    assert_eq!((state.shown_style(), state.shown_fast()), ("default", false));
+    state.account.no_fast = Some("extra_usage_disabled".into());
+    assert!(state.no_fast().unwrap().contains("créditos"));
+    state.account.no_fast = Some("network_error".into());
+    assert_eq!(state.no_fast(), None);
+}
+
+#[test]
+fn an_at_sign_cites_files_folders_and_agents() {
+    let mut state = with_catalog(started());
+    let list = Command::ListFiles {
+        work_dir: r"C:\proj".into(),
+    };
+    assert_eq!(state.set_draft("veja @".into()), [list], "podem ter mudado");
+    assert_eq!(choices(&state), ["src", "leia me.md", "revisor"]);
+    assert!(state.set_draft("veja @re".into()).is_empty());
+    assert_eq!(choices(&state), ["rede.rs", "revisor"]);
     state.move_mention(false);
     assert_eq!(state.mention.as_ref().unwrap().selected, 1);
     state.move_mention(true);
-    state.complete_mention(0);
-    assert_eq!(state.composing().text, "veja @revisar ");
-    assert!(state.mention.is_none());
-    state.set_draft("veja @revisar ".into());
+    state.choose(0);
+    assert_eq!(text(&state), "veja @src/rede.rs ");
+    state.set_draft("veja @src/rede.rs ".into());
     assert!(
         state.mention.is_none(),
         "o aviso do próprio campo não reabre a lista"
@@ -577,14 +798,39 @@ fn at_sign_completes_a_skill_anywhere_in_the_text() {
 
     // No meio do texto, com acentos por perto.
     state.set_draft("é @ já".into());
-    state.set_draft("é @m já".into());
-    state.complete_mention(0);
-    assert_eq!(state.composing().text, "é @medir já");
-    for text in ["a@m", "@nada", "@m x"] {
+    state.set_draft("é @l já".into());
+    state.choose(0);
+    assert_eq!(text(&state), "é @\"leia me.md\" já");
+    state.set_draft(String::new());
+    state.set_draft("@rev".into());
+    state.choose(0);
+    assert_eq!(text(&state), "@agent-revisor ");
+    for typed in ["a@s", "@nada", "@s x"] {
         state.set_draft(String::new());
-        state.set_draft(text.into());
-        assert!(state.mention.is_none(), "{text}");
+        state.set_draft(typed.into());
+        assert!(state.mention.is_none(), "{typed}");
     }
+}
+
+#[test]
+fn the_list_opens_when_the_answer_arrives() {
+    let mut state = started();
+    let ask = Command::ListCatalog {
+        work_dir: r"C:\proj".into(),
+    };
+    assert_eq!(state.set_draft("/cot".into()), std::slice::from_ref(&ask));
+    assert!(state.set_draft("/cota".into()).is_empty(), "já perguntou");
+    assert!(state.mention.is_none());
+    state = with_catalog(state);
+    assert_eq!(choices(&state), ["/cotar"]);
+
+    state = with_skills(state);
+    assert!(state.catalog().is_none(), "as skills mudaram");
+    state.event(Event::Catalog {
+        work_dir: r"C:\proj".into(),
+        catalog: None,
+    });
+    assert_eq!(state.set_draft("/".into()), [ask], "tenta outra vez");
 }
 
 fn plugin(name: &str, on: bool) -> Plugin {
@@ -689,7 +935,12 @@ fn each_folder_waits_for_its_own_answer() {
     };
     assert_eq!(
         state.event(trust(&here, Some(true))),
-        [list],
+        [
+            Command::ListCatalog {
+                work_dir: here.clone()
+            },
+            list
+        ],
         "as skills dela aparecem"
     );
     assert_eq!(waiting(&state), None);
@@ -813,15 +1064,23 @@ fn skill_page_starts_a_message() {
     state.use_skill("medir");
     assert_eq!(
         (state.page.clone(), state.draft.text.as_str()),
-        (Page::New, "@medir os testes")
+        (Page::New, "/shark:medir os testes")
     );
 }
 
 #[test]
 fn attachments_go_with_the_message() {
     let mut state = ready();
-    state.attach(vec![r"C:\a.png".into(), r"c:\A.png".into(), r"C:\b.txt".into()]);
-    assert_eq!(state.draft.files, [r"C:\a.png", r"C:\b.txt"], "sem repetir");
+    let file = |path: &str| File {
+        path: path.into(),
+        ..File::default()
+    };
+    state.attach([r"C:\a.png", r"c:\A.png", r"C:\b.txt"].map(file).into());
+    assert_eq!(
+        state.draft.files,
+        [r"C:\a.png", r"C:\b.txt"].map(file),
+        "sem repetir"
+    );
     state.detach(r"C:\a.png");
     assert!(state.can_send(), "um anexo basta");
     state.send();

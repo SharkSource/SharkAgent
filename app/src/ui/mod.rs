@@ -153,6 +153,13 @@ impl Chat {
         commands
     }
 
+    fn choose(&mut self, index: usize, context: &ComponentContext<Self>) -> Commands {
+        let commands = self.sending(|state| state.choose(index));
+        _ = self.refs.input.request_focus();
+        self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
+        commands
+    }
+
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         change(&mut self.settings);
@@ -262,7 +269,7 @@ impl Component for Chat {
                 card: ElementRef::new(),
                 scroll: ElementRef::new(),
                 search: ElementRef::new(),
-                skills: ElementRef::new(),
+                choices: ElementRef::new(),
                 tabs: ElementRef::new(),
             },
         };
@@ -373,9 +380,12 @@ impl Component for Chat {
             }
             Message::Enter if state.mention.is_some() => {
                 let selected = state.mention.as_ref().map_or(0, |mention| mention.selected);
-                self.change(Message::ChooseSkill(selected), context);
-                Vec::new()
+                self.choose(selected, context)
             }
+            Message::Choose(index) => self.choose(index, context),
+            Message::Draft(text) => state.set_draft(text),
+            Message::Style(style) => state.set_style(style),
+            Message::Fast(on) => state.set_fast(on),
             Message::Folder(Some(work_dir)) => state.set_folder(work_dir),
             Message::Enter => {
                 let commands = self.sending(State::send);
@@ -592,6 +602,20 @@ impl Component for Chat {
                     .grid_row(3)
                     .keyed_children([keyed(page_key.as_str(), body)]),
             ));
+
+        // Em qualquer ponto da conversa, e não só sobre a caixa.
+        let content = if matches!(state.page, Page::New | Page::Conversation(_)) && state.has_box() {
+            let copy = DragDropAction::new(DragDropOperation::Copy).caption("Anexar");
+            let area = Border::new()
+                // Sem um fundo, os espaços vazios não receberiam nada.
+                .background(Color::transparent())
+                .drop_policy(DragDropPolicy::new().storage_items(copy))
+                .on_drop(context.callback(Message::Dropped))
+                .content(content);
+            Grid::new().children((area,))
+        } else {
+            content
+        };
 
         let shortcut =
             |key, message| KeyAccelerator::new(key, AcceleratorModifiers::Control, context.message(message));

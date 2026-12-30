@@ -61,6 +61,7 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 | F22 | **Instalador e atualização** | 1 | Em um Windows 10 ou 11 limpo, o app instala sem administrador e sem Node instalado, e atualiza a partir da 1.1.0. |
 | F23 | **Confiança na pasta** | 1 | Na primeira vez em uma pasta, o app mostra o que ela pode executar (hooks, servidores, skills) e pergunta. Sem o sim, nada disso é carregado. |
 | F24 | **Ver tudo no app** | 1 | Texto, código, imagem, vídeo, áudio, PDF, página HTML, diagrama e link abrem dentro do app, no **Visor**. Só o que ele não sabe mostrar (Word, Excel, PowerPoint, arquivo compactado) abre no programa do Windows, por um botão. Um programa ou script nunca é executado por um clique: o app só mostra onde ele está. |
+| F25 | **Navegador para o Claude** | 2 | O Claude usa uma página dentro do Visor, à vista do usuário, que pode assumir a qualquer momento. Cada site novo pede permissão, e o perfil não tem as contas do usuário. |
 
 ## Fora do escopo
 

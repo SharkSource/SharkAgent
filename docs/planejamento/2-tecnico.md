@@ -190,6 +190,21 @@ Testado em um programa à parte, com três visores na mesma janela:
   - 1.800 trechos em 1.200 linhas levaram 0,12 s na versão de depuração. Falta escolher como separar as palavras de cada linguagem, sem crate novo.
 - Diagramas e fórmulas precisam de duas bibliotecas de JavaScript no pacote (Mermaid e KaTeX), aprovadas em 30/12/2026.
 
+## Descobertas para a etapa 5 (30/12/2026)
+
+- `supportedCommands` dá nome, descrição, argumento, `builtin`, `source` (`user`, `synced`) e `plugin`; alguns têm `menuDescription`, mais curta. `commands_changed` traz a lista inteira de novo.
+- Um comando do próprio Claude Code responde com um `result` que tem `local_command`, sem gastar cota (menos `/compact`, que resume). Um comando que não existe vai para o modelo como texto.
+- `/clear` troca o identificador da conversa (`conversation_reset`). No app, ele abre uma conversa nova.
+- `@arquivo` e `@"arquivo com espaço"` são lidos pelo Claude Code. O app só completa o nome.
+- Uma skill de plugin vem como `plugin:skill`, sem `source`: a origem sai do nome.
+- No histórico, `/compact` deixa o resumo com `isCompactSummary` e `is_meta`, e a troca de modelo pelo app aparece como se fosse um `/model` digitado. O app mostra os dois como avisos. O resultado do `/context` não volta ao reabrir: fica em uma mensagem de sistema, que o SDK entrega sem o texto.
+- `applyFlagSettings` muda `outputStyle` e `fastMode` só na conversa, sem gravar arquivo. `available_output_styles` lista os estilos, e `supportsFastMode`, os modelos com modo rápido.
+
+## Navegador usado pelo Claude: provado, para a etapa 6C (30/12/2026)
+
+- A ponte pode oferecer ferramentas do app por um servidor MCP dentro do próprio processo (`mcpServers` com `type: "sdk"` e um objeto com `connect`), sem pacote novo. Cada uso passa pelo `canUseTool`.
+- O WebView2 aceita o protocolo de depuração do Chromium por `call_dev_tools_protocol_method`: ler a página (`Accessibility.getFullAXTree`), escrever, clicar com clique real e fotografar. Não abre porta de rede, que qualquer programa poderia usar.
+
 ## Riscos
 
 | Risco | O que fazer |

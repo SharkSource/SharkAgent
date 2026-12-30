@@ -2,7 +2,7 @@
 
 use super::decision::{Kind, Permission};
 use super::draft::clean;
-use super::{Commands, Draft, State};
+use super::{Commands, Dictation, Draft, Link, State};
 use crate::action::{self, Action, Icon, Stage};
 use crate::agent::paths::is_remote;
 use crate::protocol::{
@@ -192,6 +192,7 @@ impl Conversation {
 
     pub(super) fn say(&mut self, message: Draft) -> Command {
         let (text, files) = (clean(&message.text), message.files);
+        let files: Vec<_> = files.into_iter().map(|file| file.path).collect();
         self.entries.push(Entry::User {
             text: text.clone(),
             files: files.clone(),
@@ -216,6 +217,12 @@ impl State {
     }
 
     pub fn send(&mut self) -> Commands {
+        if self.link == Link::Ready
+            && self.dictation == Dictation::Off
+            && let Some(commands) = self.run_typed()
+        {
+            return commands;
+        }
         if !self.can_send() {
             return Vec::new();
         }
@@ -240,6 +247,8 @@ impl State {
             work_dir: self.work_dir.trim().to_owned(),
             effort: self.effort.clone().filter(|_| model.effort.is_some()),
             mode: self.mode,
+            style: self.style.clone(),
+            fast: self.fast,
         };
         self.error = None;
         self.starting = Some(std::mem::take(&mut self.draft));

@@ -6,9 +6,9 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    Answer, Answers, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, LibraryChange,
-    Mode, Offer, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server, ServerChange, Skill, Source,
-    Terms,
+    Answer, Answers, Catalog, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange,
+    LibraryChange, Mode, Offer, Origin, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server,
+    ServerChange, Skill, Source, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -165,6 +165,8 @@ impl Fixture {
             work_dir: self.work_dir.display().to_string(),
             effort: Some("low".into()),
             mode: Mode::Manual,
+            style: None,
+            fast: false,
         });
     }
 
@@ -1776,6 +1778,8 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
         work_dir: fixture.work_dir.join("nada").display().to_string(),
         effort: None,
         mode: Mode::Manual,
+        style: None,
+        fast: false,
     });
     assert!(fixture.error().await.contains("pasta de trabalho"));
 
@@ -1885,9 +1889,9 @@ async fn real_claude_reports_its_status() {
     assert!(status.model.contains("Sonnet"), "{status:?}");
     fixture.say("Responda só: oi");
     assert!(fixture.turn_end().await);
-    fixture.send(Command::SetEffort {
+    fixture.send(Command::Tune {
         session_id: fixture.session.clone(),
-        effort: "max".into(),
+        tune: Tune::Effort("max".into()),
     });
     let status = fixture.until(with_effort("max")).await;
     println!("depois de uma resposta: {status:?}");
@@ -2392,9 +2396,9 @@ async fn claude_answers_and_resumes_through_the_bridge() {
     assert_eq!(options["effort"], "low");
     assert_eq!(options["model"], "fake-a");
 
-    fixture.send(Command::SetEffort {
+    fixture.send(Command::Tune {
         session_id: fixture.session.clone(),
-        effort: "high".into(),
+        tune: Tune::Effort("high".into()),
     });
     let high = |event: &Event| match event {
         Event::Status { status, .. } if status.effort.as_deref() == Some("high") => Some(()),
@@ -2406,6 +2410,202 @@ async fn claude_answers_and_resumes_through_the_bridge() {
     assert_eq!(fixture.reply("quem").await, "retomada");
     let options = fixture.options().await;
     assert_eq!(options["effort"], "high");
+    fixture.close().await;
+}
+
+/// O que o Claude Code oferece na pasta do teste.
+fn catalog(event: &Event) -> Option<Catalog> {
+    match event {
+        Event::Catalog { catalog, .. } => Some(catalog.clone().expect("o Claude Code respondeu")),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn tells_what_can_be_called_and_cited() {
+    let mut fixture = Fixture::new();
+    let work_dir = fixture.work_dir.display().to_string();
+    write(fixture.work_dir.join("src/a.rs"), "");
+    fixture.send(Command::ListCatalog {
+        work_dir: work_dir.clone(),
+    });
+    let before = fixture.until(catalog).await;
+    let find = |name: &str| before.commands.iter().find(|item| item.name == name).unwrap();
+    assert_eq!(find("cotar").origin, Origin::User);
+    assert_eq!(
+        find("cotar").description,
+        "Compara preços de fornecedores.",
+        "sem a origem repetida"
+    );
+    assert_eq!(find("kit:medir").origin, Origin::Plugin("kit".into()));
+    assert_eq!(find("clear").aliases, ["reset", "new"]);
+    assert_eq!(before.agents[0].name, "revisor");
+    assert_eq!(before.styles, ["default", "Concise", "Explanatory"]);
+    fixture.send(Command::ListFiles { work_dir });
+    let files = fixture.until(|event| match event {
+        Event::Files { files, .. } => Some(files.clone()),
+        _ => None,
+    });
+    assert_eq!(files.await, ["src/a.rs"]);
+
+    fixture.start("fake-a").await;
+    assert_eq!(fixture.until(catalog).await, before, "a conversa informa o mesmo");
+    assert_eq!(fixture.reply("renova").await, "renovado");
+    let seen = std::mem::take(&mut fixture.seen);
+    let after: Vec<_> = seen.iter().filter_map(catalog).collect();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].commands[0].name, "nova");
+    assert_eq!(after[0].agents, before.agents);
+
+    // Uma pasta que não existe não trava a tela.
+    fixture.send(Command::ListCatalog {
+        work_dir: r"C:\nao\existe".into(),
+    });
+    let none = |event: &Event| matches!(event, Event::Catalog { catalog: None, .. }).then_some(());
+    fixture.until(none).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn model_style_and_speed_change_in_the_middle() {
+    let mut fixture = Fixture::started().await;
+    fixture.reply("eco oi").await;
+    for tune in [
+        Tune::Model("fake-b".into()),
+        Tune::Style("Concise".into()),
+        Tune::Fast(true),
+    ] {
+        fixture.send(Command::Tune {
+            session_id: fixture.session.clone(),
+            tune,
+        });
+    }
+    let all = |event: &Event| match event {
+        Event::Status { status, .. } if status.fast && status.model == "Falso B" => Some(status.clone()),
+        _ => None,
+    };
+    let status = fixture.until(all).await;
+    assert_eq!(status.style.as_deref(), Some("Concise"));
+    assert_eq!(status.effort, None, "este modelo não pensa");
+
+    fixture.restart().await;
+    let options = fixture.options().await;
+    assert_eq!(options["model"], "fake-b");
+    assert_eq!(options["settings"]["outputStyle"], "Concise");
+    assert_eq!(options["settings"]["fastMode"], true);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn shows_what_claude_code_itself_answers() {
+    let mut fixture = Fixture::started().await;
+    assert_eq!(fixture.reply("/context").await, "## Contexto");
+    assert_eq!(fixture.reply("/compact").await, "", "o resumo é só para o Claude");
+    let notices = fixture.seen.iter().filter(|event| {
+        matches!(event, Event::Notice { text, .. } if text == "O Claude Code resumiu a conversa até aqui")
+    });
+    assert_eq!(notices.count(), 1);
+    fixture.close().await;
+}
+
+/// O menu "/" de verdade: tudo o que o Claude Code informa tem um lugar, e uma skill da pasta,
+/// uma de plugin, um agente citado e o /compact funcionam.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_runs_what_the_menu_offers() {
+    let mut fixture = Fixture::real("haiku").await;
+    let work_dir = fixture.work_dir.display().to_string();
+    let skill = |name: &str, answer: &str| {
+        format!("---\nname: {name}\ndescription: Teste\n---\nResponda somente: {answer}")
+    };
+    write(
+        fixture.root.join("library/skills/doplugin/SKILL.md"),
+        &skill("doplugin", "MARACUJA"),
+    );
+    write(
+        fixture.work_dir.join(".claude/skills/dapasta/SKILL.md"),
+        &skill("dapasta", "JABUTICABA"),
+    );
+    write(fixture.work_dir.join("nota de teste.txt"), "a senha é PITANGA");
+    fixture.send(Command::TrustFolder {
+        work_dir: work_dir.clone(),
+        trusted: true,
+    });
+    fixture.trust().await;
+    fixture.send(Command::ListCatalog { work_dir });
+    let offered = fixture.until(catalog).await;
+    let names: Vec<_> = offered.commands.iter().map(|item| item.name.as_str()).collect();
+    let library = offered.commands.iter().find(|item| item.name == "shark:doplugin");
+    assert_eq!(library.unwrap().origin, Origin::Plugin("shark".into()));
+    for name in ["compact", "context", "clear", "dapasta"] {
+        assert!(names.contains(&name), "{name}: {} informados", names.len());
+    }
+    let count = |origin: fn(&Origin) -> bool| {
+        offered
+            .commands
+            .iter()
+            .filter(|item| origin(&item.origin))
+            .count()
+    };
+    println!(
+        "{} comandos: {} do Claude Code, {} pessoais, {} da pasta, {} de plugins; {} agentes; estilos {:?}",
+        names.len(),
+        count(|origin| *origin == Origin::ClaudeCode),
+        count(|origin| *origin == Origin::User),
+        count(|origin| *origin == Origin::Project),
+        count(|origin| matches!(origin, Origin::Plugin(_))),
+        offered.agents.len(),
+        offered.styles
+    );
+
+    fixture.start("haiku").await;
+    assert!(fixture.reply("/dapasta").await.contains("JABUTICABA"));
+    assert!(fixture.reply("/shark:doplugin").await.contains("MARACUJA"));
+    let cited = "Qual é a senha em @\"nota de teste.txt\"? Responda só a senha, sem usar ferramentas.";
+    assert!(fixture.reply(cited).await.contains("PITANGA"));
+    assert!(
+        fixture.reply("/context").await.contains("oken"),
+        "{:#?}",
+        fixture.seen
+    );
+    fixture.reply("/compact").await;
+    let notice = |event: &Event| matches!(event, Event::Notice { .. });
+    assert_eq!(fixture.seen.iter().filter(|event| notice(event)).count(), 1);
+
+    fixture.send(Command::Tune {
+        session_id: fixture.session.clone(),
+        tune: Tune::Model("sonnet".into()),
+    });
+    let sonnet =
+        |event: &Event| matches!(event, Event::Status { status, .. } if status.model.contains("Sonnet"));
+    fixture.until(|event| sonnet(event).then_some(())).await;
+    assert!(
+        fixture
+            .reply("Responda só: oi")
+            .await
+            .to_lowercase()
+            .contains("oi")
+    );
+
+    // Relida, a conversa mostra o mesmo, sem erros nem o texto do resumo.
+    fixture.restart().await;
+    fixture.send(Command::OpenConversation {
+        session_id: fixture.session.clone(),
+    });
+    let entries = fixture.until(|event| match event {
+        Event::History { entries, .. } => Some(entries.clone()),
+        _ => None,
+    });
+    let entries = entries.await;
+    println!("{entries:#?}");
+    let compacted =
+        |entry: &HistoryEntry| matches!(entry, HistoryEntry::Notice { text } if text.contains("resumiu"));
+    assert_eq!(entries.iter().filter(|entry| compacted(entry)).count(), 1);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, HistoryEntry::Error { .. }))
+    );
     fixture.close().await;
 }
 

@@ -66,7 +66,7 @@ O usuário ainda pode trocar a letra do texto e a do código.
 | **Seletor de modo** | Botão com menu, na faixa | Ícone e nome. "Sem perguntas" usa a cor de atenção |
 | **Linha de ação** | A atual, de `ui/answer.rs` | Verbo, alvo e resultado em uma linha. Ações de subagente ficam recuadas sob ele |
 | **Raciocínio** | `Expander` | Fechado por padrão, em texto secundário |
-| **Menu de comandos** | A lista de `@` atual | Nome, descrição em uma linha e origem à direita |
+| **Menu de comandos** | `Border` com cor de menu | Nome com a origem ao lado, em texto pequeno, e a descrição embaixo. Arquivos, pastas e agentes ficam em uma linha, com ícone |
 | **Painel lateral** | Coluna à direita | Título, botão de fechar e conteúdo com rolagem própria |
 | **Visor** | `WebView2` no painel lateral | Em cima: nome ou endereço, ocupar a janela, abrir fora e fechar. `Esc` fecha |
 | **Cartão de arquivo** | `Border` com cor de cartão | Ícone do tipo, ou miniatura; nome e tamanho em uma linha |

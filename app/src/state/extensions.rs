@@ -1,8 +1,11 @@
 //! Skills, plugins e servidores MCP.
 
+use super::draft::Cited;
 use super::places::folder_key;
 use super::{Commands, Page, State, same_folder};
-use crate::protocol::{Command, FolderTrust, LibraryChange, Plugin, ServerChange, Skill, SkillSource};
+use crate::protocol::{
+    Catalog, Command, FolderTrust, LibraryChange, Plugin, ServerChange, Skill, SkillSource,
+};
 
 /// O que importar do Claude Code: cada item e se está marcado.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,12 +153,55 @@ impl State {
         let key = folder_key(&trust.folder);
         let before = self.trusts.insert(key, trust.clone());
         let changed = before.is_some_and(|before| before.trusted != trust.trusted);
-        if changed && same_folder(&trust.folder, &self.work_dir) {
-            // As skills que vêm nela aparecem ou somem.
-            let work_dir = self.work_dir.clone();
-            return vec![Command::ListLibrary { work_dir }];
+        if changed {
+            // O que vem nela aparece ou some.
+            self.catalogs.remove(&folder_key(&trust.folder));
         }
-        Vec::new()
+        let mut commands = self.check_catalog();
+        if changed && same_folder(&trust.folder, &self.work_dir) {
+            let work_dir = self.work_dir.clone();
+            commands.push(Command::ListLibrary { work_dir });
+        }
+        commands
+    }
+
+    /// A pasta da tela: a da conversa ou a da próxima.
+    pub(super) fn folder_here(&self) -> &str {
+        self.current()
+            .map_or(&self.work_dir, |current| &current.item.work_dir)
+    }
+
+    /// O que o Claude Code oferece nela; nada, enquanto ele não responde.
+    pub fn catalog(&self) -> Option<&Catalog> {
+        self.catalogs.get(&folder_key(self.folder_here()))?.as_ref()
+    }
+
+    /// Pergunta o que a pasta da tela oferece, uma vez só.
+    pub(super) fn check_catalog(&mut self) -> Commands {
+        let work_dir = self.folder_here().to_owned();
+        let key = folder_key(&work_dir);
+        if work_dir.is_empty() || !self.has_box() || self.catalogs.contains_key(&key) {
+            return Vec::new();
+        }
+        self.catalogs.insert(key, None);
+        vec![Command::ListCatalog { work_dir }]
+    }
+
+    pub(super) fn set_catalog(&mut self, work_dir: &str, catalog: Option<Catalog>) {
+        let key = folder_key(work_dir);
+        match catalog {
+            Some(catalog) => _ = self.catalogs.insert(key, Some(catalog)),
+            // Pergunta de novo quando precisar.
+            None if self.catalogs.get(&key).is_some_and(Option::is_none) => _ = self.catalogs.remove(&key),
+            None => {}
+        }
+        self.look_again();
+    }
+
+    /// Os arquivos da pasta da tela.
+    pub(super) fn files_here(&self) -> &[Cited] {
+        let here = |(folder, _): &&(String, Vec<Cited>)| same_folder(folder, self.folder_here());
+        self.files.as_ref().filter(here).map_or(&[], |(_, files)| files)
     }
 
     pub fn trust(&mut self, trusted: bool) -> Commands {

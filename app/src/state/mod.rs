@@ -2,6 +2,7 @@
 //! usuário e devolve os comandos a enviar.
 
 mod account;
+mod commands;
 mod conversation;
 mod decision;
 mod draft;
@@ -16,18 +17,19 @@ use crate::action::Stage;
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Account, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Mode, Plugin,
-    Server, Skill, Status,
+    Account, Catalog, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Mode,
+    Plugin, Server, Skill, Status,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 pub use account::remaining;
+pub use commands::style_name;
 pub use conversation::{Conversation, Entry, Said, Signal, Step};
 pub use decision::{Form, Kind, MODES, Permission, Reply, Row, place_name};
-pub use draft::{Draft, Mention};
-use draft::{append, title};
+use draft::{Cited, append, cited, title};
+pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
 pub use extensions::{Check, ImportForm, size_label};
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use speech::{Dictation, Reading, Talk};
@@ -146,6 +148,10 @@ pub struct State {
     pub checks: HashMap<String, Check>,
     /// O que cada pasta traz e se o usuário confia nela, por `folder_key`.
     trusts: HashMap<String, FolderTrust>,
+    /// O que o Claude Code oferece em cada pasta, por `folder_key`; vazio enquanto ele não responde.
+    catalogs: HashMap<String, Option<Catalog>>,
+    /// Os arquivos da última pasta em que se citou um.
+    files: Option<(String, Vec<Cited>)>,
     /// Adição em andamento, mesmo com outra página na tela.
     pub adding: Option<Adding>,
     /// Número da última adição pedida ao agente.
@@ -155,6 +161,8 @@ pub struct State {
     /// Mensagem da conversa nova.
     pub draft: Draft,
     pub mention: Option<Mention>,
+    /// O usuário fechou a lista; ela só volta quando ele escrever mais.
+    dismissed: bool,
     /// Primeira mensagem, guardada enquanto a sessão inicia.
     pub starting: Option<Draft>,
     pub error: Option<String>,
@@ -167,6 +175,9 @@ pub struct State {
     pub preferred: String,
     /// Esforço das próximas conversas; nenhum, o padrão do modelo.
     pub effort: Option<String>,
+    /// Estilo e modo rápido da próxima conversa, e só dela.
+    pub style: Option<String>,
+    pub fast: bool,
     /// Modo das próximas conversas.
     pub mode: Mode,
     /// O usuário ligou "Sem perguntas" nos ajustes.
@@ -210,11 +221,14 @@ impl State {
             servers: Vec::new(),
             checks: HashMap::new(),
             trusts: HashMap::new(),
+            catalogs: HashMap::new(),
+            files: None,
             adding: None,
             tickets: 0,
             work_dir,
             draft: Draft::default(),
             mention: None,
+            dismissed: false,
             starting: None,
             error: None,
             done: None,
@@ -222,6 +236,8 @@ impl State {
             checking: false,
             preferred: String::new(),
             effort: None,
+            style: None,
+            fast: false,
             mode: Mode::Manual,
             can_unask: false,
             limits: None,
@@ -388,8 +404,24 @@ impl State {
                 plugins,
                 servers,
             } => {
+                let changed = (&self.skills, &self.plugins) != (&skills, &plugins);
                 (self.skills, self.plugins) = (skills, plugins);
                 self.servers = servers;
+                if changed && !self.catalogs.is_empty() {
+                    // As skills que o app entrega fazem parte dos comandos.
+                    self.catalogs.clear();
+                    return self.check_catalog();
+                }
+            }
+            Event::Catalog { work_dir, catalog } => self.set_catalog(&work_dir, catalog),
+            Event::Files { work_dir, files } => {
+                self.files = Some((work_dir, cited(files)));
+                self.look_again();
+            }
+            Event::Notice { session_id, text } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.entries.push(Entry::Notice(text));
+                }
             }
             Event::Folder { trust } => return self.set_trust(trust),
             Event::Forked { session_id } => return self.show(Page::Conversation(session_id)),
@@ -603,6 +635,8 @@ impl State {
             status: Status {
                 effort: self.effort.clone(),
                 mode: self.mode,
+                style: self.style.take(),
+                fast: std::mem::take(&mut self.fast),
                 ..Status::default()
             },
             entries: Vec::new(),

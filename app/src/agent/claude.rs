@@ -11,10 +11,13 @@ use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
 use super::config::{Account, Paths};
 use super::events::{AgentEvent, Emit, PermissionGate};
-use super::library::{self, Shelf};
+use super::library::{self, Delivery, Shelf};
 use super::log::log;
+use super::sessions::COMPACTED;
 use super::trust;
-use crate::protocol::{self, Answer, Limit, Mode, ModelItem, Place, Status};
+use crate::protocol::{
+    self, AgentItem, Answer, Catalog, CommandItem, Limit, Mode, ModelItem, Origin, Place, Status, Tune,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -29,6 +32,9 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONSULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Como o Claude Code chama o modelo padrão da conta.
 pub const DEFAULT_MODEL: &str = "default";
+/// O "modelo" do que o próprio Claude Code escreve, e o que ele escreve quando não há resposta.
+pub const MADE_UP: &str = "<synthetic>";
+pub const NOTHING: &str = "No response requested.";
 /// A primeira versão que aceita os plugins sem ser pela linha de comando.
 const OLDEST: [u32; 3] = [2, 1, 261];
 const SIGNED_OUT: &str =
@@ -75,6 +81,7 @@ struct State {
     status: Status,
     /// Nome de cada modelo e se aceita esforço, pelo identificador.
     models: HashMap<String, (String, bool)>,
+    catalog: Catalog,
 }
 
 /// O instalador oficial não põe o `claude` no PATH de processos já abertos, então
@@ -123,6 +130,22 @@ fn options(program: Option<&PathBuf>, work_dir: &Path) -> Result<Value> {
     }))
 }
 
+/// O mesmo, com o que o usuário já aceitou nesta pasta e o que vem da biblioteca. Vale só para o
+/// processo; as configurações do Claude Code não mudam.
+fn folder_options(paths: &Paths, shelf: &Shelf, delivery: &Delivery) -> Result<Value> {
+    let folders = delivery.folders.iter();
+    let plugins: Vec<_> = folders
+        .map(|folder| json!({ "type": "local", "path": folder }))
+        .collect();
+    let mut options = options(paths.program.as_ref(), &shelf.work_dir)?;
+    if shelf.trusted {
+        options["settingSources"] = json!(["user", "project", "local"]);
+    }
+    options["settings"] = delivery.settings.clone();
+    options["plugins"] = plugins.into();
+    Ok(options)
+}
+
 /// O que impede de usar este Claude Code, dito antes de o usuário mandar uma mensagem.
 fn check(started: &Value, has_key: bool) -> Result<()> {
     let version = started["claude_code_version"].as_str().unwrap_or_default();
@@ -143,16 +166,8 @@ impl Claude {
     /// Abre a conversa e emite `Session`.
     pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<Self>> {
         let shelf = Shelf::new(&config.paths, &config.work_dir);
-        // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
         let delivery = library::delivery(&shelf);
-        let folders = delivery.folders.iter();
-        let plugins: Vec<_> = folders
-            .map(|folder| json!({ "type": "local", "path": folder }))
-            .collect();
-        let mut options = options(config.paths.program.as_ref(), &shelf.work_dir)?;
-        if shelf.trusted {
-            options["settingSources"] = json!(["user", "project", "local"]);
-        }
+        let mut options = folder_options(&config.paths, &shelf, &delivery)?;
         options["includePartialMessages"] = true.into();
         // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
         options["permissionMode"] = json!(config.status.mode);
@@ -160,8 +175,6 @@ impl Claude {
         if can_unask {
             options["allowDangerouslySkipPermissions"] = true.into();
         }
-        options["settings"] = delivery.settings;
-        options["plugins"] = plugins.into();
         options[if config.resume { "resume" } else { "sessionId" }] = config.session_id.as_str().into();
         options["systemPrompt"] = json!({
             "type": "preset",
@@ -176,6 +189,12 @@ impl Claude {
         }
         if let Some(effort) = &config.status.effort {
             options["effort"] = effort.as_str().into();
+        }
+        if let Some(style) = &config.status.style {
+            options["settings"]["outputStyle"] = style.as_str().into();
+        }
+        if config.status.fast {
+            options["settings"]["fastMode"] = true.into();
         }
         if let Some(servers) = delivery.servers {
             // O arquivo, e não o conteúdo: é o Claude Code que troca as `${VARIAVEIS}` dele.
@@ -207,10 +226,13 @@ impl Claude {
                 called: Vec::new(),
                 status: config.status,
                 models: names(&started),
+                catalog: read_catalog(&started),
             }),
         });
         tokio::spawn(Arc::clone(&this).read(incoming, end));
         this.announce();
+        let catalog = this.state().catalog.clone();
+        (this.emit)(AgentEvent::Catalog(catalog));
         this.ask_status();
         this.ask_limits();
         Ok(this)
@@ -220,22 +242,26 @@ impl Claude {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pergunta o modelo e o esforço que estão valendo. Não usa o modelo.
     fn ask_status(self: &Arc<Self>) {
         let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let Ok(answer) = this.chat.call("settings", json!([])).await else {
-                return;
-            };
-            let applied = &answer["applied"];
-            let model = applied["model"].as_str().unwrap_or_default();
-            this.change_status(|state| {
-                let (name, thinks) = state.models.get(model).cloned().unwrap_or((String::new(), true));
-                state.status.model = name;
-                // O Claude Code informa um esforço até para os modelos que o ignoram.
-                let effort = applied["effort"].as_str().filter(|_| thinks);
-                state.status.effort = effort.map(str::to_owned);
-            });
+        tokio::spawn(async move { this.read_status().await });
+    }
+
+    /// Pergunta o que está valendo, do modelo ao estilo. Não usa o modelo.
+    async fn read_status(&self) {
+        let Ok(answer) = self.chat.call("settings", json!([])).await else {
+            return;
+        };
+        let (applied, settings) = (&answer["applied"], &answer["effective"]);
+        let model = applied["model"].as_str().unwrap_or_default();
+        self.change_status(|state| {
+            let (name, thinks) = state.models.get(model).cloned().unwrap_or((String::new(), true));
+            state.status.model = name;
+            // O Claude Code informa um esforço até para os modelos que o ignoram.
+            let effort = applied["effort"].as_str().filter(|_| thinks);
+            state.status.effort = effort.map(str::to_owned);
+            state.status.style = settings["outputStyle"].as_str().map(str::to_owned);
+            state.status.fast = settings["fastMode"] == true;
         });
     }
 
@@ -349,6 +375,19 @@ impl Claude {
             }
             // O próprio Claude também muda o modo, como ao entrar em um plano.
             "system" if message["subtype"] == "status" => self.set_known_mode(&message["permissionMode"]),
+            "system" if message["subtype"] == "compact_boundary" => {
+                (self.emit)(AgentEvent::Notice(COMPACTED.into()));
+            }
+            "system" if message["subtype"] == "commands_changed" => {
+                let commands = read_commands(&message["commands"]);
+                let mut state = self.state();
+                if state.catalog.commands != commands {
+                    state.catalog.commands = commands;
+                    let catalog = state.catalog.clone();
+                    drop(state);
+                    (self.emit)(AgentEvent::Catalog(catalog));
+                }
+            }
             "stream_event" => {
                 // Texto de subagentes não faz parte da resposta ao usuário.
                 let delta = &message["event"]["delta"];
@@ -363,8 +402,15 @@ impl Claude {
                 if message["error"] == "authentication_failed" {
                     return self.fail(SIGNED_OUT.into());
                 }
-                // O texto já chegou via stream_event; aqui interessam só as ferramentas.
+                // O texto já chegou via stream_event, menos o que o próprio Claude Code escreve,
+                // como a resposta de um comando.
+                let printed = message["message"]["model"] == MADE_UP
+                    && message["error"].is_null()
+                    && message["parent_tool_use_id"].is_null();
                 for block in message["message"]["content"].as_array_mut().into_iter().flatten() {
+                    if printed && let Some(text) = block["text"].as_str().filter(|text| *text != NOTHING) {
+                        (self.emit)(AgentEvent::TextDelta(text.to_owned()));
+                    }
                     if block["type"] == "tool_use" {
                         let name = block["name"].as_str().unwrap_or_default().to_owned();
                         let input = block["input"].take();
@@ -437,6 +483,62 @@ fn names(started: &Value) -> HashMap<String, (String, bool)> {
     models.collect()
 }
 
+/// O que o Claude Code informa ao abrir.
+fn read_catalog(started: &Value) -> Catalog {
+    let agents = started["agents"].as_array().into_iter().flatten();
+    let agents = agents.map(|agent| AgentItem {
+        name: text(&agent["name"]),
+        description: text(&agent["description"]),
+    });
+    let styles = started["available_output_styles"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    Catalog {
+        commands: read_commands(&started["commands"]),
+        agents: agents.filter(|agent| !agent.name.is_empty()).collect(),
+        styles: styles.map(text).collect(),
+        style: text(&started["output_style"]),
+    }
+}
+
+fn read_commands(commands: &Value) -> Vec<CommandItem> {
+    let commands = commands.as_array().into_iter().flatten();
+    let command = |command: &Value| {
+        // De um plugin, o Claude Code só diz o nome dele, antes do da skill.
+        let owner = command["name"].as_str().and_then(|name| name.split_once(':'));
+        let owner = owner.filter(|_| command["builtin"] != true);
+        let origin = match (owner, command["source"].as_str()) {
+            (Some((plugin, _)), None) => Origin::Plugin(plugin.to_owned()),
+            (_, Some("user")) => Origin::User,
+            (_, Some("synced")) => Origin::Account,
+            (_, Some("project" | "local")) => Origin::Project,
+            _ => Origin::ClaudeCode,
+        };
+        // A do menu é mais curta, mas nem todos têm. O fim repete a origem.
+        let described = command["description"].as_str().unwrap_or_default();
+        let ending = command["descriptionEnding"].as_str().unwrap_or_default();
+        let described = described.strip_suffix(ending).unwrap_or(described);
+        let short = command["menuDescription"].as_str();
+        let aliases = command["aliases"].as_array().into_iter().flatten();
+        CommandItem {
+            name: text(&command["name"]),
+            aliases: aliases.map(text).collect(),
+            description: short.unwrap_or(described).trim().to_owned(),
+            hint: text(&command["argumentHint"]),
+            origin,
+        }
+    };
+    commands
+        .map(command)
+        .filter(|item| !item.name.is_empty())
+        .collect()
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
 fn read_limits(usage: &Value) -> Vec<Limit> {
     let limits = [("five_hour", "5 horas"), ("seven_day", "Semanal")];
     let limits = limits.into_iter().filter_map(|(id, name)| {
@@ -474,14 +576,13 @@ fn seconds(date: &str) -> Option<u64> {
 /// fim da consulta, mesmo abandonada.
 async fn consult<T>(
     account: &Account,
-    paths: &Paths,
+    mut options: Value,
     link: &Link,
     questions: impl AsyncFnOnce(&Chat, Value) -> Result<T>,
 ) -> Result<T> {
-    let mut options = options(paths.program.as_ref(), &std::env::temp_dir())?;
     options["persistSession"] = false.into();
     // Para uma pergunta, nem os hooks nem os servidores do usuário precisam rodar.
-    options["settings"] = json!({ "disableAllHooks": true });
+    options["settings"]["disableAllHooks"] = true.into();
     options["strictMcpConfig"] = true.into();
     let key = account.api_key.as_deref();
     let consulting = async {
@@ -497,31 +598,43 @@ async fn consult<T>(
 /// Quanto do plano foi usado.
 pub async fn limits(account: &Account, paths: &Paths, link: &Link) -> Result<Vec<Limit>> {
     let questions = async |chat: &Chat, _| Ok(read_limits(&chat.call("usage", usage()).await?));
-    consult(account, paths, link, questions).await
+    let options = options(paths.program.as_ref(), &std::env::temp_dir())?;
+    consult(account, options, link, questions).await
+}
+
+/// O que há para usar em uma pasta, antes de haver uma conversa nela.
+pub async fn catalog(account: &Account, paths: &Paths, work_dir: &Path, link: &Link) -> Result<Catalog> {
+    ensure!(work_dir.is_dir(), "a pasta não existe");
+    let shelf = Shelf::new(paths, work_dir);
+    let options = folder_options(paths, &shelf, &library::delivery(&shelf))?;
+    let questions = async |_: &Chat, started: Value| Ok(read_catalog(&started));
+    consult(account, options, link, questions).await
 }
 
 /// Nunca falha: sem o Claude Code, traz o motivo e nenhum modelo.
 pub async fn describe(account: &Account, paths: &Paths, link: &Link) -> protocol::Account {
-    let found = models(account, paths, link).await.and_then(|known| {
+    let found = models(account, paths, link).await.and_then(|(known, no_fast)| {
         ensure!(!known.is_empty(), "o Claude Code não informou nenhum modelo");
-        Ok(choose(known, &account.models))
+        Ok((choose(known, &account.models), no_fast))
     });
-    let (models, problem) = match found {
-        Ok(models) => (models, None),
+    let (models, no_fast, problem) = match found {
+        Ok((models, no_fast)) => (models, no_fast, None),
         Err(error) => {
             log(format!("Claude indisponível: {error:#}"));
-            (Vec::new(), Some(format!("{error:#}")))
+            (Vec::new(), None, Some(format!("{error:#}")))
         }
     };
     protocol::Account {
         models,
         has_key: account.api_key.is_some(),
         problem,
+        no_fast,
     }
 }
 
-/// Os modelos da conta, com o padrão dela em primeiro, e o esforço que cada um usa.
-async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<Vec<ModelItem>> {
+/// Os modelos da conta, com o padrão dela em primeiro, e o esforço que cada um usa. Diz também
+/// por que ela não pode usar o modo rápido, se não puder.
+async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<(Vec<ModelItem>, Option<String>)> {
     let questions = async |chat: &Chat, started: Value| {
         let mut models = Vec::new();
         for (mut model, thinks) in offered(&started) {
@@ -532,9 +645,13 @@ async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<Vec<Mod
             }
             models.push(model);
         }
-        Ok(models)
+        let no_fast = started["fast_mode_disabled_reason"].as_str();
+        Ok((models, no_fast.map(str::to_owned)))
     };
-    consult(account, paths, link, questions).await
+    let mut options = options(paths.program.as_ref(), &std::env::temp_dir())?;
+    // Só ligado o Claude Code diz se a conta pode usá-lo. Nada é enviado ao modelo.
+    options["settings"] = json!({ "fastMode": true });
+    consult(account, options, link, questions).await
 }
 
 /// Os que o providers.json pede, ou todos. O "default" dele vira o modelo que está por trás,
@@ -582,6 +699,7 @@ fn offered(started: &Value) -> Vec<(ModelItem, bool)> {
             id: id.to_owned(),
             name: name.to_owned(),
             effort: None,
+            fast: model["supportsFastMode"] == true,
         };
         Some((item, model["supportsEffort"] == true))
     };
@@ -663,13 +781,23 @@ impl Claude {
         });
     }
 
-    /// Vale a partir da próxima resposta.
-    pub fn set_effort(self: Arc<Self>, effort: &str) {
-        // Soma-se às configurações dadas ao abrir, e some com o processo.
-        let settings = json!([{ "effortLevel": effort }]);
+    /// Vale a partir da próxima resposta. Soma-se às configurações dadas ao abrir, e some com
+    /// o processo.
+    pub fn tune(self: Arc<Self>, tune: Tune) {
+        let (method, argument) = match tune {
+            Tune::Model(model) => ("setModel", model.into()),
+            Tune::Effort(effort) => ("applySettings", json!({ "effortLevel": effort })),
+            Tune::Style(style) => ("applySettings", json!({ "outputStyle": style })),
+            Tune::Fast(on) => ("applySettings", json!({ "fastMode": on })),
+        };
         tokio::spawn(async move {
-            _ = self.chat.call("applySettings", settings).await;
-            self.ask_status();
+            if let Err(error) = self.chat.call(method, json!([argument])).await {
+                log(format!("a conversa não mudou: {error:#}"));
+            }
+            self.read_status().await;
+            // Mesmo sem mudança: a tela já mostra o que o usuário pediu.
+            let status = self.state().status.clone();
+            (self.emit)(AgentEvent::Status(status));
         });
     }
 

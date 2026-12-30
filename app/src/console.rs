@@ -138,6 +138,8 @@ impl Console {
             work_dir: self.options.work_dir.clone(),
             effort: None,
             mode: Mode::Manual,
+            style: None,
+            fast: false,
         });
         self.state = State::Waiting;
     }
@@ -227,6 +229,7 @@ impl Console {
                 }
             }
             Event::TextDelta { text, .. } => print!("{text}"),
+            Event::Notice { text, .. } => println!("\n{text}"),
             Event::ToolUse { name, input, .. } => {
                 let action = action::describe(&name, &input, &self.options.work_dir);
                 println!("\n[{} {}]", action.verb, action.target);
@@ -271,6 +274,8 @@ impl Console {
             | Event::History { .. }
             | Event::Status { .. }
             | Event::Limits { .. }
+            | Event::Catalog { .. }
+            | Event::Files { .. }
             | Event::Folder { .. }
             | Event::Forked { .. }
             | Event::Exported { .. }

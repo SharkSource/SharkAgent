@@ -8,7 +8,7 @@ use crate::agent::servers::ServerForm;
 use crate::dictation::Heard;
 use crate::protocol::{Event, ItemChange, LibraryChange, Mode, Place};
 use crate::settings::Theme;
-use crate::state::{Dialog, Dictation, Page, ProjectChange, Reply, Talk, Target};
+use crate::state::{Dialog, Dictation, File, Page, ProjectChange, Reply, Talk, Target};
 use crate::update;
 use crate::voice::{Speaker, speakers};
 use windows_reactor::*;
@@ -41,17 +41,21 @@ pub(super) enum Message {
     Nothing,
     Project(String),
     UseSkill(String),
-    /// Muda a skill destacada na lista do "@"; verdadeiro desce.
-    MoveSkill(bool),
-    /// Completa com a skill da posição informada.
-    ChooseSkill(usize),
-    CloseSkills,
+    /// Muda o destaque na lista da "/" ou do "@"; verdadeiro desce.
+    MoveMention(bool),
+    /// Escolhe o item da posição informada.
+    Choose(usize),
+    CloseMention,
     CaretToEnd,
     PickFiles,
     /// Abre o seletor de arquivos sobre a janela informada.
     PickFilesOver(isize),
-    /// Arquivos escolhidos e o motivo de algum ter sido recusado.
-    Attach(Vec<String>, Option<String>),
+    /// Arquivos soltos sobre a conversa.
+    Dropped(DroppedData),
+    /// Anexa o que está na área de transferência.
+    Paste,
+    /// Arquivos conferidos e o motivo de algum ter sido recusado.
+    Attach(Vec<File>, Option<String>),
     Detach(String),
     /// Modelo, pela posição na lista.
     Select(usize),
@@ -175,6 +179,10 @@ pub(super) enum Message {
     ServerKind(Option<usize>),
     /// Um de `protocol::EFFORTS`.
     Effort(String),
+    /// Um dos estilos de resposta do Claude Code.
+    Style(String),
+    /// Liga ou desliga o modo rápido.
+    Fast(bool),
     ViewLimits,
     /// Só desenha de novo, para o tempo que falta andar.
     Tick,
@@ -185,6 +193,20 @@ pub(super) enum Message {
     ChooseImport(bool, usize, bool),
     Refresh,
     ScrollToEnd,
+}
+
+/// Separa os arquivos que podem ser anexados.
+fn checked(files: Vec<String>) -> Message {
+    let protected = Paths::from_env().providers;
+    let mut refused = None;
+    let check = |path: String| match attach::check(&path, &protected) {
+        Ok((size, image)) => Some(File { path, size, image }),
+        Err(error) => {
+            refused = Some(format!("{error:#}"));
+            None
+        }
+    };
+    Message::Attach(files.into_iter().filter_map(check).collect(), refused)
 }
 
 impl Chat {
@@ -259,18 +281,13 @@ impl Chat {
             Message::ShowQuestion(id, index) => state.show_question(&id, index),
             Message::Note(id, text) => state.write_note(&id, text),
             Message::Place(id, place) => state.set_place(&id, place),
-            Message::MoveSkill(down) => {
+            Message::MoveMention(down) => {
                 state.move_mention(down);
                 if let Some(mention) = &state.mention {
-                    self.refs.show_skill(mention.selected);
+                    self.refs.show_choice(mention);
                 }
             }
-            Message::ChooseSkill(index) => {
-                state.complete_mention(index);
-                _ = self.refs.input.request_focus();
-                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
-            }
-            Message::CloseSkills => state.mention = None,
+            Message::CloseMention => state.close_mention(),
             Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
             Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
             Message::AskRemoveServer(name) => state.dialog = Some(Dialog::RemoveServer(name)),
@@ -311,18 +328,19 @@ impl Chat {
                     .current()
                     .map_or(&state.work_dir, |current| &current.item.work_dir);
                 let start = start.clone();
+                _ = context.spawn_background(move |_| checked(crate::picker::files(window, &start)));
+            }
+            Message::Dropped(DroppedData::StorageItems(items)) => {
+                let files = items.into_iter().map(|item| item.path).collect();
+                _ = context.spawn_background(move |_| checked(files));
+            }
+            Message::Paste => {
                 _ = context.spawn_background(move |_| {
-                    let protected = Paths::from_env().providers;
-                    let mut refused = None;
-                    let mut files = crate::picker::files(window, &start);
-                    files.retain(|file| match attach::check(file, &protected) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            refused = Some(format!("{error:#}"));
-                            false
-                        }
-                    });
-                    Message::Attach(files, refused)
+                    let folder = Paths::from_env().providers.with_file_name("pasted");
+                    match crate::paste::files(&folder) {
+                        Ok(files) => checked(files),
+                        Err(error) => Message::Attach(Vec::new(), Some(format!("{error:#}"))),
+                    }
                 });
             }
             Message::Attach(files, refused) => {
@@ -336,7 +354,6 @@ impl Chat {
             }
             Message::DismissError => state.error = None,
             Message::DismissDone => state.done = None,
-            Message::Draft(text) => state.set_draft(text),
             Message::PickFolder => {
                 _ = context.run_window(|window| Message::PickFolderOver(window.as_raw() as isize));
             }

@@ -1,5 +1,6 @@
 //! Conversa nova e conversa em andamento.
 
+use super::adding::size;
 use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice};
 use super::decision;
 use super::sidebar;
@@ -8,9 +9,13 @@ use super::theme::{
     composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
 };
 use super::{Chat, Message, library};
+use crate::agent::paths::is_remote;
 use crate::diff::{Block, Kind};
 use crate::protocol::EFFORTS;
-use crate::state::{Conversation, Dictation, Entry, MAX_FOLDERS, Page, State, Step, folder_name, remaining};
+use crate::state::{
+    ChoiceKind, Conversation, Dictation, Entry, File, MAX_FOLDERS, Mention, Page, State, Step, folder_name,
+    remaining, style_name,
+};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,11 +27,8 @@ const COMPOSER: f64 = 104.0;
 const BUTTONS: f64 = 52.0;
 /// Anexos lado a lado na caixa de mensagem.
 const FILES_PER_ROW: usize = 3;
-/// Altura de uma skill na lista do "@" e quantas aparecem sem rolar.
-const SKILL: f64 = 44.0;
-const VISIBLE_SKILLS: usize = 4;
-/// Começo da chave dos itens de esforço no menu do modelo.
-const EFFORT_KEY: &str = "effort";
+/// Altura das imagens anexadas.
+const PICTURE: f64 = 64.0;
 /// Largura do painel de limites.
 const PANEL: f64 = 240.0;
 
@@ -36,15 +38,16 @@ pub struct Refs {
     pub card: ElementRef<TextBox>,
     pub scroll: ElementRef<ScrollView>,
     pub search: ElementRef<TextBox>,
-    pub skills: ElementRef<ScrollView>,
+    /// A lista da "/" e do "@".
+    pub choices: ElementRef<ScrollView>,
     pub tabs: ElementRef<ScrollView>,
 }
 
 impl Refs {
-    /// Deixa à vista a skill destacada, com uma vizinha de cada lado.
-    pub fn show_skill(&self, index: usize) {
-        let offset = (index as f64 - 1.0).max(0.0) * SKILL;
-        _ = self.skills.request_scroll_to(0.0, offset, false, |_| {});
+    /// Deixa à vista a escolha destacada, com uma vizinha de cada lado.
+    pub fn show_choice(&self, mention: &Mention) {
+        let offset = (mention.selected as f64 - 1.0).max(0.0) * choice_size(mention).0;
+        _ = self.choices.request_scroll_to(0.0, offset, false, |_| {});
     }
 }
 
@@ -102,13 +105,13 @@ pub fn new_conversation(
                     composer(state, focused, palette, refs, context),
                     status_bar(state, palette, context),
                 )),
-            // A lista do "@" fica no espaço livre de baixo, e nada se move.
+            // A lista fica no espaço livre de baixo, e nada se move.
             Grid::new()
                 .grid_row(2)
                 .max_width(READING)
                 .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0))
                 .vertical_alignment(VerticalAlignment::Top)
-                .keyed_children(skill_list(state, palette, refs, context)),
+                .keyed_children(choice_list(state, palette, refs, context)),
         ))
 }
 
@@ -161,7 +164,7 @@ pub fn conversation(
             .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0));
         rows.push(keyed("composer", composer.grid_row(2)));
     }
-    if let Some(list) = skill_list(state, palette, refs, context) {
+    if let Some(list) = choice_list(state, palette, refs, context) {
         // Por cima do fim da conversa, que assim não se move.
         let list = Grid::new()
             .grid_row(0)
@@ -171,7 +174,7 @@ pub fn conversation(
             .margin(Thickness::xy(MARGIN - 8.0, 0.0))
             .vertical_alignment(VerticalAlignment::Bottom)
             .keyed_children([list]);
-        rows.push(keyed("skills", list));
+        rows.push(keyed("choices", list));
     }
     Grid::new()
         .rows([
@@ -350,7 +353,7 @@ fn composer(
         _ if state.talk.is_some() => state.talk_status().unwrap_or_default(),
         Dictation::Listening => "Ouvindo. Enter termina, Esc descarta",
         Dictation::Transcribing => "Transcrevendo",
-        Dictation::Off => "Digite @ para ver as skills",
+        Dictation::Off => "Digite / para comandos e @ para arquivos",
     };
     // Com anexos em cima, só os cantos de baixo são arredondados.
     let top = if draft.files.is_empty() {
@@ -392,6 +395,12 @@ fn composer(
             if next_mode && !choosing {
                 return sender.send(Message::NextMode);
             }
+            let paste = info.key == VirtualKey::V && info.modifiers == InputModifiers::CONTROL
+                || info.key == VirtualKey::INSERT && info.modifiers == InputModifiers::SHIFT;
+            // Um texto copiado é com o próprio campo.
+            if paste && crate::paste::has_files() {
+                return sender.send(Message::Paste);
+            }
             // Shift+Enter continua quebrando a linha.
             if info.modifiers != InputModifiers::NONE {
                 return false;
@@ -400,9 +409,9 @@ fn composer(
                 VirtualKey::ENTER if !card || listening => Message::Enter,
                 VirtualKey::ESCAPE if listening => Message::CancelDictation,
                 VirtualKey::TAB if choosing => Message::Enter,
-                VirtualKey::UP if choosing => Message::MoveSkill(false),
-                VirtualKey::DOWN if choosing => Message::MoveSkill(true),
-                VirtualKey::ESCAPE if choosing => Message::CloseSkills,
+                VirtualKey::UP if choosing => Message::MoveMention(false),
+                VirtualKey::DOWN if choosing => Message::MoveMention(true),
+                VirtualKey::ESCAPE if choosing => Message::CloseMention,
                 VirtualKey::ESCAPE if talking => Message::Talk,
                 // Com um pedido na tela e nada escrito, as teclas são do cartão.
                 _ if card => return decision::key(&info, false).is_some_and(|message| sender.send(message)),
@@ -439,80 +448,183 @@ fn composer(
 }
 
 fn attachments(
-    files: &[String],
+    files: &[File],
     fill: Color,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Option<KeyedView> {
-    let chips = files.iter().enumerate().map(|(index, file)| {
-        let name = folder_name(file);
-        let remove = icon_button(glyph::CLOSE, &format!("Remover {name}"), palette.secondary)
-            .on_click(context.message(Message::Detach(file.clone())))
-            .grid_column(2);
+    let remove = |file: &File| {
+        icon_button(
+            glyph::CLOSE,
+            &format!("Remover {}", folder_name(&file.path)),
+            palette.primary,
+        )
+        .on_click(context.message(Message::Detach(file.path.clone())))
+    };
+    let (images, others): (Vec<_>, Vec<_>) = files
+        .iter()
+        // Um arquivo da rede só é aberto ao enviar.
+        .partition(|file| file.image && !is_remote(Path::new(&file.path)));
+    let pictures = images.iter().filter_map(|file| {
+        let image = Image::new().source_file(&file.path).ok()?;
+        let close = Border::new()
+            .background(palette.flyout)
+            .corner_radius(CORNER)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Top)
+            .margin(4.0)
+            .content(remove(file).width(24.0).height(24.0).padding(0.0));
+        let picture = Border::new()
+            .automation_name(folder_name(&file.path))
+            .background(palette.raised)
+            .corner_radius(CORNER)
+            .width(PICTURE * 1.5)
+            .height(PICTURE)
+            .content(Grid::new().children((image.stretch(Stretch::UniformToFill), close)))
+            .tooltip(&file.path);
+        Some(keyed(file.path.as_str(), picture))
+    });
+    let pictures = ScrollView::new()
+        .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+        .content_orientation(ScrollingContentOrientation::Horizontal)
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .keyed_children(pictures),
+        );
+    let cards = others.iter().enumerate().map(|(index, file)| {
+        let name = folder_name(&file.path);
+        let extension = Path::new(&file.path).extension();
+        let kind = extension.map_or_else(String::new, |kind| kind.to_string_lossy().to_uppercase() + " · ");
         let content = Grid::new()
             .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
-            .column_spacing(8.0)
+            .column_spacing(12.0)
             .children((
-                icon(file_glyph(file), palette.secondary),
-                line(&name, BODY, palette.primary).grid_column(1),
-                remove,
+                icon(file_glyph(&file.path), palette.secondary),
+                StackPanel::new()
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        line(&name, BODY, palette.primary),
+                        line(format!("{kind}{}", size(file.size)), CAPTION, palette.secondary),
+                    )),
+                remove(file).grid_column(2),
             ));
-        let chip = Border::new()
+        let card = Border::new()
             .grid_row((index / FILES_PER_ROW) as i32)
             .grid_column((index % FILES_PER_ROW) as i32)
             .background(palette.raised)
             .corner_radius(CORNER)
-            .padding(Thickness::new(12.0, 0.0, 0.0, 0.0))
+            .padding(Thickness::new(12.0, 8.0, 4.0, 8.0))
             .content(content)
-            .tooltip(file);
-        keyed(file.as_str(), chip)
+            .tooltip(&file.path);
+        keyed(file.path.as_str(), card)
     });
+    let cards = Grid::new()
+        .columns([GridLength::STAR; FILES_PER_ROW])
+        .rows(vec![GridLength::Auto; others.len().div_ceil(FILES_PER_ROW)])
+        .column_spacing(8.0)
+        .row_spacing(8.0)
+        .keyed_children(cards);
+    let rows = [
+        (!images.is_empty()).then(|| keyed("pictures", pictures)),
+        (!others.is_empty()).then(|| keyed("cards", cards)),
+    ];
     let strip = Border::new()
         .background(fill)
         .corner_radius(CornerRadius::new(OVERLAY_CORNER, OVERLAY_CORNER, 0.0, 0.0))
         .padding(Thickness::new(8.0, 8.0, 8.0, 0.0))
         .content(
-            Grid::new()
-                .columns([GridLength::STAR; FILES_PER_ROW])
-                .rows(vec![GridLength::Auto; files.len().div_ceil(FILES_PER_ROW)])
-                .column_spacing(8.0)
-                .row_spacing(8.0)
-                .keyed_children(chips),
+            StackPanel::new()
+                .spacing(8.0)
+                .keyed_children(rows.into_iter().flatten()),
         );
     (!files.is_empty()).then(|| keyed("files", strip))
 }
 
-/// Skills que combinam com o "@" sendo digitado.
-fn skill_list(
+/// Altura de cada linha da lista e quantas aparecem sem rolar.
+fn choice_size(mention: &Mention) -> (f64, usize) {
+    match mention.choices.first().map(|choice| choice.kind) {
+        Some(ChoiceKind::Command) => (56.0, 5),
+        _ => (40.0, 7),
+    }
+}
+
+/// O que combina com a "/" ou o "@" sendo digitado.
+fn choice_list(
     state: &State,
     palette: &Palette,
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> Option<KeyedView> {
-    let selected = state.mention.as_ref()?.selected;
-    let matches = state.matches();
-    let visible = matches.len().min(VISIBLE_SKILLS) as f64;
-    let rows = matches.iter().enumerate().map(|(index, skill)| {
-        let name = format!("@{}", skill.name);
-        let content = Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR])
-            .column_spacing(16.0)
-            .children((
-                line(&name, BODY, palette.primary)
-                    .font_family(with_fallback(code_family()))
-                    .max_width(280.0),
-                line(&skill.description, CAPTION, palette.secondary).grid_column(1),
-            ));
+    let mention = state.mention.as_ref()?;
+    let (height, most) = choice_size(mention);
+    let visible = mention.choices.len().min(most) as f64;
+    let rows = mention.choices.iter().enumerate().map(|(index, choice)| {
+        let origin = line(&choice.origin, CAPTION, palette.secondary)
+            .max_width(200.0)
+            // Na mesma linha de base do nome, que é maior.
+            .margin(Thickness::new(0.0, 2.0, 0.0, 0.0));
+        let content: View = if choice.kind == ChoiceKind::Command {
+            StackPanel::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children((
+                            line(&choice.title, BODY, palette.primary)
+                                .font_family(with_fallback(code_family()))
+                                .max_width(400.0),
+                            origin,
+                        )),
+                    line(&choice.detail, CAPTION, palette.secondary),
+                ))
+                .into()
+        } else {
+            let sign = match choice.kind {
+                ChoiceKind::Folder => Some(glyph::FOLDER),
+                ChoiceKind::Agent => Some(glyph::AGENT),
+                ChoiceKind::File => Some(file_glyph(&choice.title)),
+                ChoiceKind::Option | ChoiceKind::Command => None,
+            };
+            let sign = sign.map(|sign| {
+                keyed(
+                    "icon",
+                    icon(sign, palette.secondary).margin(Thickness::new(0.0, 0.0, 12.0, 0.0)),
+                )
+            });
+            Grid::new()
+                .columns([
+                    GridLength::Auto,
+                    GridLength::Auto,
+                    GridLength::STAR,
+                    GridLength::Auto,
+                ])
+                .children((
+                    Grid::new().keyed_children(sign),
+                    line(&choice.title, BODY, palette.primary)
+                        .max_width(320.0)
+                        .grid_column(1),
+                    line(&choice.detail, CAPTION, palette.secondary)
+                        .margin(Thickness::xy(12.0, 0.0))
+                        .grid_column(2),
+                    origin.grid_column(3),
+                ))
+                .into()
+        };
         let button = Button::new()
             .style(ButtonStyle::Subtle)
-            .height(SKILL)
+            .height(height)
             .padding(Thickness::xy(12.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
-            .automation_name(&name)
+            .automation_name(format!("{}, {}. {}", choice.title, choice.origin, choice.detail))
             .content(content)
-            .on_click(context.message(Message::ChooseSkill(index)));
-        let fill = if index == selected {
+            .on_click(context.message(Message::Choose(index)));
+        let fill = if index == mention.selected {
             palette.raised
         } else {
             Color::transparent()
@@ -521,10 +633,13 @@ fn skill_list(
             .background(fill)
             .corner_radius(CORNER)
             .content(button);
-        keyed(skill.name.clone(), row)
+        keyed(
+            format!("{} {} {}", choice.title, choice.detail, choice.origin),
+            row,
+        )
     });
     let list = Border::new()
-        .automation_name("Skills")
+        .automation_name("Sugestões")
         .background(palette.flyout)
         .border_brush(palette.flyout_stroke)
         .border_thickness(1.0)
@@ -532,11 +647,11 @@ fn skill_list(
         .padding(4.0)
         .content(
             ScrollView::new()
-                .element_ref(&refs.skills)
-                .height(visible * SKILL)
+                .element_ref(&refs.choices)
+                .height(visible * height)
                 .content(StackPanel::new().keyed_children(rows)),
         );
-    Some(keyed("skills", list))
+    Some(keyed("choices", list))
 }
 
 /// Anexar à esquerda; ditar, limites, conversar e parar à direita. Quem envia é o Enter.
@@ -605,19 +720,16 @@ fn controls(state: &State, context: &ViewContext<Chat>) -> Grid {
 
 /// Embaixo da caixa de mensagem: a pasta e o modo à esquerda; o modelo, o esforço e os limites à direita.
 fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
-    let (folder, model): (View, View) = match state.current() {
+    let folder: View = match state.current() {
         Some(conversation) => {
             let folder = &conversation.item.work_dir;
-            let name = line(state.project_name(folder), BODY, palette.secondary)
+            line(state.project_name(folder), BODY, palette.secondary)
                 .margin(Thickness::xy(8.0, 0.0))
-                .tooltip(folder);
-            (name, chosen_model(state, conversation, palette, context))
+                .tooltip(folder)
         }
-        None => (
-            folder_menu(state, palette, context),
-            model_menu(state, palette, context),
-        ),
+        None => folder_menu(state, palette, context),
     };
+    let model = model_menu(state, palette, context);
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
         .column_spacing(8.0)
@@ -762,93 +874,86 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
 
 /// Os modelos e, em um submenu, o esforço.
 fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
-    const CHECK: &str = "account";
-    let name = match state.selected_model() {
-        Some(model) => model.name.as_str(),
-        None if state.checking => "Procurando modelos",
-        None => "Escolher modelo",
+    let name = match (state.current(), state.selected_model()) {
+        (Some(conversation), _) => state.model_name(conversation),
+        (None, Some(model)) => &model.name,
+        (None, None) if state.checking => "Procurando modelos",
+        (None, None) => "Escolher modelo",
     };
+    let shown = state.shown_model();
     let models = state.account.models.iter().enumerate();
-    let models = models.map(|(index, model)| MenuItem::item(index.to_string(), model.name.as_str()));
-    let effort = effort_name(state.shown_effort());
-    let efforts = effort.map(|_| {
-        [
-            MenuItem::separator("effort"),
-            MenuItem::submenu("efforts", "Esforço", effort_items()),
-        ]
+    let models = models.map(|(index, model)| {
+        let name = checked(&model.name, Some(index) == shown);
+        MenuItem::item(format!("model/{index}"), name)
     });
     let none = state.account.models.is_empty();
-    let none = none.then(|| MenuItem::item(CHECK, "Verificar a conta"));
+    let none = none.then(|| MenuItem::item("account/", "Verificar a conta"));
+    let effort = effort_name(state.shown_effort());
+    let efforts = effort.map(|shown| {
+        let items = EFFORTS.iter();
+        let items =
+            items.map(|(id, name)| MenuItem::item(format!("effort/{id}"), checked(name, *name == shown)));
+        MenuItem::submenu("efforts", "Esforço", items)
+    });
+    let style = state.shown_style();
+    let styles = state.styles().iter();
+    let styles: Vec<_> = styles
+        .map(|id| MenuItem::item(format!("style/{id}"), checked(style_name(id), id == style)))
+        .collect();
+    let styles = (!styles.is_empty()).then(|| MenuItem::submenu("styles", "Estilo", styles));
+    let on = state.shown_fast();
+    let fast = state.has_fast().then(|| match state.no_fast() {
+        // Ligado no terminal, ele ainda pode ser desligado aqui.
+        Some(reason) if !on => MenuItem::disabled("fast/", reason),
+        _ => MenuItem::item(
+            format!("fast/{}", !on),
+            checked("Modo rápido (cobrado à parte)", on),
+        ),
+    });
+    let more: Vec<_> = efforts.into_iter().chain(styles).chain(fast).collect();
+    let line_above = (!more.is_empty()).then(|| MenuItem::separator("more"));
     let choose = context.callback(|key: Key| {
-        let key = key.as_str().unwrap_or(CHECK);
-        match key.split_once('/') {
-            Some((_, effort)) => Message::Effort(effort.to_owned()),
-            None => key.parse().map_or(Message::Open(Page::Account), Message::Select),
+        let (kind, id) = key
+            .as_str()
+            .and_then(|key| key.split_once('/'))
+            .unwrap_or_default();
+        match kind {
+            "model" => id.parse().map_or(Message::Nothing, Message::Select),
+            "effort" => Message::Effort(id.to_owned()),
+            "style" => Message::Style(id.to_owned()),
+            "fast" => Message::Fast(id == "true"),
+            _ => Message::Open(Page::Account),
         }
     });
+    let details = [effort, on.then_some("Rápido")];
+    let details = details.into_iter().flatten();
+    let content = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children(
+            [keyed("model", line(name, BODY, palette.primary).max_width(200.0))]
+                .into_iter()
+                .chain(details.map(|detail| keyed(detail, line(detail, BODY, palette.secondary)))),
+        );
     quiet_button()
         .automation_name("Modelo")
-        .content(with_effort(name, effort, palette))
+        .content(content)
         .menu(Menu::new(
-            models.chain(none).chain(efforts.into_iter().flatten()),
+            models.chain(none).chain(line_above).chain(more),
             choose,
         ))
-        .tooltip("Modelo e esforço")
+        .tooltip("Modelo, esforço e estilo. Vale a partir da próxima mensagem")
 }
 
-/// O modelo de uma conversa já iniciada, que não muda mais, e o esforço, que pode mudar.
-fn chosen_model(
-    state: &State,
-    conversation: &Conversation,
-    palette: &Palette,
-    context: &ViewContext<Chat>,
-) -> View {
-    let name = state.model_name(conversation);
-    let effort = effort_name(state.shown_effort());
-    if effort.is_none() {
-        return line(name, BODY, palette.primary)
-            .max_width(200.0)
-            .margin(Thickness::xy(8.0, 0.0))
-            .tooltip("Modelo da conversa");
-    }
-    let choose = context.callback(|key: Key| {
-        let effort = key.as_str().and_then(|key| key.split_once('/'));
-        effort.map_or(Message::Nothing, |(_, effort)| Message::Effort(effort.to_owned()))
-    });
-    let title = [
-        MenuItem::disabled("title", "Esforço"),
-        MenuItem::separator("separator"),
-    ];
-    quiet_button()
-        .automation_name("Esforço")
-        .content(with_effort(name, effort, palette))
-        .menu(Menu::new(title.into_iter().chain(effort_items()), choose))
-        .tooltip("Modelo e esforço")
+/// Um item de menu com a marca de escolhido. Os outros ficam alinhados a ele.
+fn checked(name: &str, chosen: bool) -> String {
+    let mark = if chosen { "✓\u{2002}" } else { "\u{2003}\u{2002}" };
+    format!("{mark}{name}")
 }
 
 fn effort_name(effort: Option<&str>) -> Option<&'static str> {
     let effort = EFFORTS.iter().find(|(id, _)| Some(*id) == effort);
     effort.map(|(_, name)| *name)
-}
-
-fn effort_items() -> impl Iterator<Item = MenuItem> {
-    let item = |(id, name)| MenuItem::item(format!("{EFFORT_KEY}/{id}"), name);
-    EFFORTS.into_iter().map(item)
-}
-
-fn with_effort(model: &str, effort: Option<&str>, palette: &Palette) -> StackPanel {
-    let effort = effort.map(|name| keyed("effort", line(name, BODY, palette.secondary)));
-    StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
-        .keyed_children(
-            [keyed(
-                "model",
-                line(model, BODY, palette.primary).max_width(200.0),
-            )]
-            .into_iter()
-            .chain(effort),
-        )
 }
 
 fn dropdown(content: impl Into<View>, palette: &Palette) -> StackPanel {

@@ -61,14 +61,26 @@ pub enum Command {
         /// Um de `EFFORTS`; sem ele, o padrão do modelo.
         effort: Option<String>,
         mode: Mode,
+        /// Estilo de resposta; sem ele, o do Claude Code.
+        style: Option<String>,
+        fast: bool,
     },
     SetMode {
         session_id: String,
         mode: Mode,
     },
-    SetEffort {
+    /// Vale a partir da próxima resposta, e só nesta conversa.
+    Tune {
         session_id: String,
-        effort: String,
+        tune: Tune,
+    },
+    /// O que o Claude Code oferece na pasta: comandos, agentes e estilos.
+    ListCatalog {
+        work_dir: String,
+    },
+    /// Os arquivos da pasta, para citar.
+    ListFiles {
+        work_dir: String,
     },
     /// Pergunta quanto do plano já foi usado, sem precisar de uma conversa.
     CheckLimits,
@@ -121,6 +133,17 @@ pub enum Command {
     Interrupt {
         session_id: String,
     },
+}
+
+/// Como o Claude responde em uma conversa.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tune {
+    Model(String),
+    /// Um de `EFFORTS`.
+    Effort(String),
+    /// Um de `Catalog::styles`.
+    Style(String),
+    Fast(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +276,9 @@ pub struct ModelItem {
     pub name: String,
     /// O esforço que ele usa se ninguém escolher outro; vazio se não aceita um.
     pub effort: Option<String>,
+    /// Aceita o modo rápido.
+    #[serde(default)]
+    pub fast: bool,
 }
 
 impl ModelItem {
@@ -262,6 +288,7 @@ impl ModelItem {
             name: id.clone(),
             id,
             effort: None,
+            fast: false,
         }
     }
 }
@@ -274,6 +301,49 @@ pub struct Account {
     pub has_key: bool,
     /// Por que não dá para usar agora, ex.: Claude Code não instalado.
     pub problem: Option<String>,
+    /// Por que a conta não pode usar o modo rápido, como o Claude Code o identifica.
+    #[serde(default)]
+    pub no_fast: Option<String>,
+}
+
+/// O que o Claude Code oferece em uma pasta.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub commands: Vec<CommandItem>,
+    pub agents: Vec<AgentItem>,
+    /// Os estilos de resposta, pelo nome que ele usa.
+    pub styles: Vec<String>,
+    /// O estilo de uma conversa em que ninguém escolheu outro.
+    pub style: String,
+}
+
+/// Um comando ou uma skill, que se chama com "/nome".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandItem {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    /// O que escrever depois do nome, ex.: "[instruções]".
+    pub hint: String,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum Origin {
+    #[default]
+    ClaudeCode,
+    User,
+    Project,
+    /// Veio da conta do usuário no claude.ai.
+    Account,
+    Plugin(String),
+}
+
+/// Um agente, que se cita com "@agent-nome".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentItem {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -414,6 +484,9 @@ pub struct Status {
     pub model: String,
     pub effort: Option<String>,
     pub mode: Mode,
+    /// Estilo de resposta, pelo nome do Claude Code.
+    pub style: Option<String>,
+    pub fast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -559,6 +632,22 @@ pub enum Event {
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
         servers: Vec<Server>,
+    },
+    /// Resposta a `Command::ListCatalog`, ou o que uma conversa aberta na pasta informou.
+    /// Ausente: não foi possível perguntar.
+    Catalog {
+        work_dir: String,
+        catalog: Option<Catalog>,
+    },
+    /// Resposta a `Command::ListFiles`: caminhos dentro da pasta, com "/".
+    Files {
+        work_dir: String,
+        files: Vec<String>,
+    },
+    /// Algo que aconteceu na conversa, como um resumo dela.
+    Notice {
+        session_id: String,
+        text: String,
     },
     /// Resposta a `Command::CheckFolder` e `TrustFolder`.
     Folder {

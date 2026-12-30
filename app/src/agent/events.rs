@@ -1,6 +1,6 @@
 //! O que uma conversa com o Claude emite, os pedidos de permissão em aberto e o aviso de parar.
 
-use crate::protocol::{Answer, Answers, Limit, Status, Terms};
+use crate::protocol::{Answer, Answers, Catalog, Limit, Status, Terms};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -35,6 +35,9 @@ pub enum AgentEvent {
     },
     Status(Status),
     Limits(Vec<Limit>),
+    Catalog(Catalog),
+    /// Algo que aconteceu e não é uma fala.
+    Notice(String),
     Error(String),
 }
 
