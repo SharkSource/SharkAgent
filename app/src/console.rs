@@ -1,6 +1,7 @@
 //! Modo console: exercita o agente inteiro sem interface gráfica.
 
 use crate::action::{self, Action};
+use crate::agent::uuid;
 use crate::diff::Kind;
 use crate::protocol::{Answer, Command, Event, Mode, PLAN, QUESTIONS};
 use serde_json::Value;
@@ -192,6 +193,7 @@ impl Console {
                 let (session_id, text) = (self.session_id.clone(), line.to_owned());
                 self.send(Command::UserMessage {
                     session_id,
+                    id: uuid(),
                     text,
                     files: Vec::new(),
                 });
@@ -230,8 +232,8 @@ impl Console {
             }
             Event::TextDelta { text, .. } => print!("{text}"),
             Event::Notice { text, .. } => println!("\n{text}"),
-            Event::ToolUse { name, input, .. } => {
-                let action = action::describe(&name, &input, &self.options.work_dir);
+            Event::ToolUse { call, .. } => {
+                let action = action::describe(&call.name, &call.input, &self.options.work_dir);
                 println!("\n[{} {}]", action.verb, action.target);
             }
             Event::PermissionRequest { id, tool, input, .. } => {
@@ -279,6 +281,13 @@ impl Console {
             | Event::Folder { .. }
             | Event::Forked { .. }
             | Event::Exported { .. }
+            | Event::Thinking { .. }
+            | Event::ToolResult { .. }
+            | Event::Inside { .. }
+            | Event::Helper { .. }
+            | Event::Task { .. }
+            | Event::Reading { .. }
+            | Event::Withdrawn { .. }
             | Event::Exited => {}
         }
     }

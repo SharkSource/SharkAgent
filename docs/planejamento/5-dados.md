@@ -33,9 +33,10 @@ erDiagram
 | `model`, `effort` | texto | Os últimos escolhidos no app |
 | `style`, `fast` | texto, sim/não | Estilo e modo rápido desta conversa, quando diferentes do padrão |
 | `mode` | texto | Último modo de permissão. Manual e "Sem perguntas" não são gravados |
+| `display` | texto | Modo de exibição, quando não é o Resumido |
 | `title` | texto | Nome dado em uma versão 1.x, enquanto o Claude Code não tiver um |
 
-Só entram os campos com valor. Estar aberta no terminal (F19) fica só na memória. O modo de exibição entra aqui na etapa 6.
+Só entram os campos com valor. Estar aberta no terminal (F19) fica só na memória.
 
 O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para valerem também no terminal. Marca de uma sessão que não existe mais é ignorada; ela só sai quando a conversa é apagada no app, porque a lista pode falhar ou vir incompleta.
 

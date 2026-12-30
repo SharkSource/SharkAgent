@@ -6,9 +6,9 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    Answer, Answers, Catalog, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange,
-    LibraryChange, Mode, Offer, Origin, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server,
-    ServerChange, Skill, Source, Terms, Tune,
+    Answer, Answers, Call, Catalog, Command, ConversationItem, Display, Event, FolderTrust, HistoryEntry,
+    ItemChange, LibraryChange, Mode, Offer, Origin, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server,
+    ServerChange, Skill, Source, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -207,20 +207,70 @@ impl Fixture {
         self.agent.as_ref().unwrap().tx.send(command).unwrap();
     }
 
-    fn say(&self, text: &str) {
-        self.say_with(text, &[]);
+    /// Devolve o identificador da mensagem.
+    fn say(&self, text: &str) -> String {
+        self.say_with(text, &[])
     }
 
-    fn say_with(&self, text: &str, files: &[&Path]) {
+    fn say_with(&self, text: &str, files: &[&Path]) -> String {
+        let id = uuid();
         self.send(Command::UserMessage {
             session_id: self.session.clone(),
+            id: id.clone(),
             text: text.into(),
             files: files.iter().map(|file| file.display().to_string()).collect(),
         });
+        id
+    }
+
+    /// Espera um evento e, até lá, permite tudo o que for pedido.
+    async fn allowing<T>(&mut self, mut wanted: impl FnMut(&Event) -> Option<T>) -> T {
+        loop {
+            let found = self
+                .until(|event| match event {
+                    Event::PermissionRequest { id, .. } => Some(Err(id.clone())),
+                    other => wanted(other).map(Ok),
+                })
+                .await;
+            match found {
+                Ok(found) => return found,
+                Err(id) => self.send(Command::PermissionResponse {
+                    session_id: self.session.clone(),
+                    id,
+                    answer: Answer::Allow,
+                }),
+            }
+        }
+    }
+
+    /// Espera o Claude começar a ler uma mensagem ou, sem nenhuma, a responder sozinho.
+    async fn reading(&mut self, wanted: Option<&str>) {
+        self.until(|event| match event {
+            Event::Reading { id, .. } if id.as_deref() == wanted => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn withdrawn(&mut self, wanted: &str) {
+        self.until(|event| match event {
+            Event::Withdrawn { id, .. } if id == wanted => Some(()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Espera uma tarefa chegar a esta situação.
+    async fn task(&mut self, name: &str, stage: TaskStage) -> Task {
+        self.until(|event| match event {
+            Event::Task { task, .. } if task.name == name && task.stage == stage => Some(task.clone()),
+            _ => None,
+        })
+        .await
     }
 
     /// Espera um evento, pulando os outros.
-    async fn until<T>(&mut self, pick: impl Fn(&Event) -> Option<T>) -> T {
+    async fn until<T>(&mut self, mut pick: impl FnMut(&Event) -> Option<T>) -> T {
         let rx = &mut self.agent.as_mut().unwrap().rx;
         loop {
             let event = tokio::time::timeout(TIMEOUT, rx.recv()).await;
@@ -596,7 +646,7 @@ async fn stopping_closes_the_open_request() {
     assert_eq!(fixture.closed(), [true]);
     let entry = fixture.history().await.remove(1);
     assert!(
-        matches!(entry, HistoryEntry::Tool { denied: true, .. }),
+        matches!(entry, HistoryEntry::Tool(Call { denied: true, .. })),
         "{entry:?}"
     );
     fixture.close().await;
@@ -706,16 +756,21 @@ async fn saved_conversation_continues_after_a_restart() {
             text: "primeira\ncom detalhes".into(),
         },
         user("grava"),
-        HistoryEntry::Tool {
+        HistoryEntry::Tool(Call {
             name: "Write".into(),
             input: json!({ "file_path": "a.txt" }),
-            denied: false,
-        },
+            output: "feito".into(),
+            ..Call::default()
+        }),
         HistoryEntry::Agent {
             text: "permitido".into(),
         },
     ];
-    assert_eq!(fixture.history().await, expected);
+    let mut history = fixture.history().await;
+    if let HistoryEntry::Tool(call) = &mut history[3] {
+        assert!(!std::mem::take(&mut call.id).is_empty());
+    }
+    assert_eq!(history, expected);
     assert_eq!(fixture.reply("quem").await, "retomada");
     fixture.close().await;
 }
@@ -1970,7 +2025,7 @@ async fn real_claude_uses_the_library() {
     let reply = fixture.texts().concat();
     assert!(reply.contains("5512") && reply.contains("GOIABADA"), "{reply}");
     assert!(!fixture.asked_permission());
-    let used = |event: &Event| matches!(event, Event::ToolUse { name, .. } if name == "Skill");
+    let used = |event: &Event| matches!(event, Event::ToolUse { call, .. } if call.name == "Skill");
     assert!(fixture.seen.iter().any(used), "a skill não foi chamada");
 
     fixture
@@ -2756,7 +2811,7 @@ async fn questions_and_plans_are_answered_and_stay_in_the_conversation() {
             .await
             .into_iter()
             .filter_map(|entry| match entry {
-                HistoryEntry::Tool { input, denied, .. } => Some((input["answers"].clone(), denied)),
+                HistoryEntry::Tool(call) => Some((call.input["answers"].clone(), call.denied)),
                 _ => None,
             });
         let expected = [
@@ -2904,7 +2959,7 @@ async fn real_claude_asks_questions() {
     fixture.restart().await;
     fixture.session = session;
     let kept = fixture.history().await.into_iter().find_map(|entry| match entry {
-        HistoryEntry::Tool { name, input, .. } if name == QUESTIONS => Some(input["answers"].clone()),
+        HistoryEntry::Tool(call) if call.name == QUESTIONS => Some(call.input["answers"].clone()),
         _ => None,
     });
     assert_eq!(kept, Some(json!(answers)));
@@ -2941,5 +2996,363 @@ async fn real_claude_plans_before_changing() {
     if let Some(file) = approved.1["planFilePath"].as_str() {
         _ = std::fs::remove_file(file);
     }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn thinking_is_told_and_kept() {
+    let mut fixture = Fixture::started().await;
+    assert_eq!(fixture.reply("pensa pronto").await, "pronto");
+    let thought: Vec<_> = fixture
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Thinking { text, seconds, .. } => Some((text.as_str(), *seconds)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thought,
+        [("Primeiro ", None), ("uma coisa.", None), ("", Some(1))]
+    );
+    let kept = |seconds| HistoryEntry::Thinking {
+        text: "Primeiro uma coisa.".into(),
+        seconds,
+    };
+    assert_eq!(fixture.history().await[1], kept(Some(1)));
+    fixture.restart().await;
+    assert_eq!(fixture.history().await[1], kept(None));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_message_is_read_between_two_actions() {
+    let mut fixture = Fixture::started().await;
+    let first = fixture.say("passos");
+    fixture.reading(Some(&first)).await;
+    let second = fixture.say("eco mais");
+    fixture.reading(Some(&second)).await;
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.turn_ends(), 1, "as duas foram respondidas juntas");
+    assert_eq!(fixture.texts(), ["li eco mais. "]);
+    let history = fixture.history().await;
+    assert!(
+        matches!(&history[..], [
+            HistoryEntry::User { .. },
+            HistoryEntry::Tool(Call { output, .. }),
+            HistoryEntry::User { text, .. },
+            HistoryEntry::Agent { .. },
+        ] if output == "saída de um" && text == "eco mais"),
+        "{history:?}"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_waiting_message_gets_its_own_answer() {
+    let mut fixture = Fixture::started().await;
+    fixture.say("grava");
+    let (id, _) = fixture.permission().await;
+    let next = fixture.say("eco depois");
+    // Outra conversa na tela não faz esta fechar com uma mensagem na fila.
+    let first = fixture.session.clone();
+    fixture.start("fake-b").await;
+    fixture.send(Command::PermissionResponse {
+        session_id: first,
+        id,
+        answer: Answer::Allow,
+    });
+    assert!(fixture.turn_end().await);
+    fixture.reading(Some(&next)).await;
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.texts(), ["permitido", "depois"]);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn waiting_messages_can_be_taken_back() {
+    let mut fixture = Fixture::started().await;
+    fixture.begin().await;
+    let (one, two) = (fixture.say("eco um"), fixture.say("eco dois"));
+    fixture.send(Command::Withdraw {
+        session_id: fixture.session.clone(),
+        id: one.clone(),
+    });
+    fixture.withdrawn(&one).await;
+    assert_eq!(fixture.turn_ends(), 0, "a resposta continua");
+    fixture.interrupt();
+    fixture.withdrawn(&two).await;
+    assert!(!fixture.turn_end().await);
+    assert_eq!(fixture.reply("eco três").await, "três");
+    assert_eq!(fixture.turn_ends(), 1);
+    let users = |entry: &HistoryEntry| matches!(entry, HistoryEntry::User { .. });
+    let said = fixture.history().await.into_iter().filter(users).count();
+    assert_eq!(said, 2, "as retiradas não ficam na conversa");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_subagent_tells_what_it_did() {
+    let mut fixture = Fixture::started().await;
+    assert_eq!(fixture.reply("delega vendas").await, "delegado");
+    let ended = |event: &Event| matches!(event, Event::Task { task, .. } if task.stage == TaskStage::Done);
+    assert!(fixture.seen.iter().any(ended));
+    let check = |entry: &HistoryEntry| match entry {
+        HistoryEntry::Tool(call) => {
+            assert_eq!(
+                (call.name.as_str(), call.output.as_str()),
+                ("Agent", "relatório de vendas")
+            );
+            call.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let did = |entries: &[HistoryEntry]| match entries {
+        [
+            HistoryEntry::Agent { text },
+            HistoryEntry::Tool(read),
+            HistoryEntry::Agent { .. },
+        ] => {
+            assert_eq!((text.as_str(), read.output.as_str()), ("vou ler", "conteúdo"));
+        }
+        other => panic!("{other:?}"),
+    };
+    did(&check(&fixture.history().await[1]).inside);
+    // Ao reabrir, o que ele fez só é lido a pedido, mesmo sem saber qual é o dele.
+    fixture.restart().await;
+    let call = check(&fixture.history().await[1]);
+    assert!(call.inside.is_empty() && call.helper != call.id);
+    for helper in [call.helper.clone(), call.id.clone()] {
+        fixture.send(Command::ReadHelper {
+            session_id: fixture.session.clone(),
+            call: call.id.clone(),
+            helper,
+        });
+        let entries = fixture
+            .until(|event| match event {
+                Event::Helper { entries, .. } => Some(entries.clone()),
+                _ => None,
+            })
+            .await;
+        did(&entries);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn background_work_outlives_the_answer() {
+    let mut fixture = Fixture::started().await;
+    fixture.say("fundo vendas custos espera");
+    let vendas = fixture.task("vendas", TaskStage::Running).await;
+    for name in ["custos", "servidor"] {
+        assert!(fixture.task(name, TaskStage::Running).await.background);
+    }
+    fixture
+        .until(|event| matches!(event, Event::TextDelta { .. }).then_some(()))
+        .await;
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+    let first = fixture.session.clone();
+    // Nem outra conversa na tela nem uma mudança que reabre o agente encerram as tarefas.
+    fixture.start("fake-b").await;
+    fixture.session.clone_from(&first);
+    let moved = |fixture: &Fixture| Command::ChangeConversation {
+        session_id: first.clone(),
+        change: ItemChange::Move(fixture.root.display().to_string()),
+    };
+    fixture.send(moved(&fixture));
+    assert!(fixture.error().await.contains("tarefas"));
+    assert_eq!(fixture.reply("eco oi").await, "oi");
+    let stopped = |event: &Event| matches!(event, Event::Task { task, .. } if !task.is_running());
+    assert!(!fixture.seen.iter().any(stopped));
+
+    fixture.send(Command::StopTask {
+        session_id: first.clone(),
+        id: vendas.id,
+    });
+    fixture.task("vendas", TaskStage::Stopped).await;
+
+    // Quando a outra termina, o Claude volta a falar sem ninguém pedir.
+    fixture.say("termina");
+    assert!(fixture.turn_end().await);
+    fixture.task("custos", TaskStage::Done).await;
+    fixture.reading(None).await;
+    assert!(fixture.turn_end().await);
+    let notice = |event: &Event| matches!(event, Event::Notice { text, .. } if text == "Terminou em segundo plano: custos");
+    assert_eq!(fixture.seen.iter().filter(|event| notice(event)).count(), 1);
+    assert_eq!(fixture.texts().last(), Some(&"continuei"));
+    fixture.close().await;
+}
+
+/// O pedido de um subagente em segundo plano não depende da resposta em andamento.
+#[tokio::test]
+async fn a_background_subagent_keeps_its_request() {
+    let mut fixture = Fixture::started().await;
+    fixture.say("fundo pede");
+    let (id, _) = fixture.permission().await;
+    assert!(fixture.turn_end().await);
+    fixture.begin().await;
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+    assert!(fixture.closed().is_empty());
+    fixture.send(Command::PermissionResponse {
+        session_id: fixture.session.clone(),
+        id,
+        answer: Answer::Allow,
+    });
+    let closed = |event: &Event| matches!(event, Event::PermissionClosed { denied: false, .. }).then_some(());
+    fixture.until(closed).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn only_the_last_retry_stays() {
+    let mut fixture = Fixture::started().await;
+    assert_eq!(fixture.reply("insiste").await, "consegui");
+    let notice = |text: &str| HistoryEntry::Notice { text: text.into() };
+    let last = notice("Nova tentativa 2 de 10: o servidor está sobrecarregado");
+    let history = fixture.history().await;
+    assert_eq!((history.len(), &history[1]), (3, &last));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn the_display_stays_with_the_conversation() {
+    let mut fixture = Fixture::started().await;
+    fixture.reply("eco oi").await;
+    fixture.send(Command::ChangeConversation {
+        session_id: fixture.session.clone(),
+        change: ItemChange::Display(Display::Full),
+    });
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    assert_eq!(fixture.conversations().await[0].display, Display::Full);
+    fixture.close().await;
+}
+
+/// Um comando que não faz nada por alguns segundos.
+fn idle(seconds: u32) -> String {
+    format!("node -e \"setTimeout(()=>{{}},{seconds}000)\"")
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_keeps_working_in_the_background() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    fixture.say(&format!(
+        "Faça as três coisas a seguir, todas com run_in_background: true, sem esperar por elas. \
+         1) ferramenta Agent, description \"alfa\", prompt: rode com o Bash, sem run_in_background, {0} \
+         2) ferramenta Agent, description \"beta\", com o mesmo prompt. \
+         3) ferramenta Bash: {0} \
+         Depois escreva por extenso os números de 1 a 400, sem parar.",
+        idle(50)
+    ));
+    let mut running: Vec<Task> = Vec::new();
+    fixture
+        .allowing(|event| {
+            match event {
+                Event::Task { task, .. } if task.background && task.is_running() => {
+                    running.retain(|other| other.id != task.id);
+                    running.push(task.clone());
+                }
+                Event::TextDelta { .. } if running.len() == 3 => return Some(()),
+                Event::TurnEnd { .. } => panic!("acabou antes: {running:?}"),
+                _ => {}
+            }
+            None
+        })
+        .await;
+    assert_eq!(running.iter().filter(|task| task.helper).count(), 2);
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+
+    // Parar a resposta não para nenhuma; parar uma não para as outras.
+    let alfa = running.iter().find(|task| task.name == "alfa").unwrap().clone();
+    fixture.send(Command::StopTask {
+        session_id: fixture.session.clone(),
+        id: alfa.id.clone(),
+    });
+    fixture
+        .allowing(|event| match event {
+            Event::Task { task, .. } if task.id == alfa.id && task.stage == TaskStage::Stopped => Some(()),
+            _ => None,
+        })
+        .await;
+    let ended: Vec<_> = fixture
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Task { task, .. } if !task.is_running() => Some(task.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(ended.iter().all(|name| name == "alfa"), "{ended:?}");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_reads_a_message_while_it_works() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    fixture.say(&format!(
+        "Rode com o Bash, sem run_in_background: {} Depois responda só PRONTO.",
+        idle(6)
+    ));
+    let (tool, ..) = fixture.answer(Answer::Allow).await;
+    assert_eq!(tool, "Bash");
+    let gone = fixture.say("mensagem que não deve ser lida: ABACATE");
+    let kept = fixture.say("Termine a resposta com a palavra BANANA.");
+    fixture.send(Command::Withdraw {
+        session_id: fixture.session.clone(),
+        id: gone.clone(),
+    });
+    fixture.withdrawn(&gone).await;
+    fixture.reading(Some(&kept)).await;
+    assert_eq!(fixture.turn_ends(), 0, "lida no meio da resposta");
+    assert!(fixture.turn_end().await);
+    assert!(fixture.texts().concat().to_uppercase().contains("BANANA"));
+
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    let history = fixture.history().await;
+    let place = |wanted: &dyn Fn(&HistoryEntry) -> bool| history.iter().position(wanted);
+    let run = place(&|entry| matches!(entry, HistoryEntry::Tool(_)));
+    let read = place(&|entry| matches!(entry, HistoryEntry::User { text, .. } if text.contains("BANANA")));
+    assert!(run.is_some() && run < read, "{history:?}");
+    let gone =
+        |entry: &HistoryEntry| matches!(entry, HistoryEntry::User { text, .. } if text.contains("ABACATE"));
+    assert!(!history.iter().any(gone));
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_shows_its_thinking() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    let ask = "Pense com cuidado: de quantas formas dá para trocar 1 real em moedas de 5, 10, 25 e 50 centavos? \
+               Só o número.";
+    fixture.reply(ask).await;
+    let thought = |event: &Event| matches!(event, Event::Thinking { text, .. } if !text.is_empty());
+    let timed = |event: &Event| {
+        matches!(
+            event,
+            Event::Thinking {
+                seconds: Some(1..),
+                ..
+            }
+        )
+    };
+    assert!(fixture.seen.iter().any(thought) && fixture.seen.iter().any(timed));
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    let history = fixture.history().await;
+    let kept =
+        |entry: &HistoryEntry| matches!(entry, HistoryEntry::Thinking { text, .. } if !text.is_empty());
+    assert!(history.iter().any(kept), "{history:?}");
     fixture.close().await;
 }

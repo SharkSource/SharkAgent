@@ -10,25 +10,28 @@ use super::asks;
 use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
 use super::config::{Account, Paths};
-use super::events::{AgentEvent, Emit, PermissionGate};
+use super::events::{AgentEvent, Emit, PermissionGate, Request, now};
 use super::library::{self, Delivery, Shelf};
 use super::log::log;
-use super::sessions::COMPACTED;
+use super::sessions::{COMPACTED, is_interrupted, output};
 use super::trust;
 use crate::protocol::{
-    self, AgentItem, Answer, Catalog, CommandItem, Limit, Mode, ModelItem, Origin, Place, Status, Tune,
+    self, AgentItem, Answer, Call, Catalog, CommandItem, HistoryEntry, Limit, Mode, ModelItem, Origin, Place,
+    RETRYING, Status, Task, TaskStage, Tune,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// O SDK dá uns dois segundos para o Claude Code sair sozinho, e depois o encerra.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Quanto esperar o fim de uma resposta interrompida, que costuma ser imediato.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Como o Claude Code chama o modelo padrão da conta.
 pub const DEFAULT_MODEL: &str = "default";
@@ -73,10 +76,21 @@ struct State {
     begun: bool,
     model: String,
     busy: bool,
+    /// Quantas respostas já começaram.
+    turn: u64,
     interrupted: bool,
+    /// Mensagens entregues que o Claude ainda não leu.
+    waiting: Vec<String>,
+    /// A que começou esta resposta, até o Claude Code dizer que a leu.
+    unconfirmed: Option<String>,
+    /// Desde quando ele pensa, e se já disse algo do que pensou.
+    thinking: Option<(Instant, bool)>,
+    tasks: Vec<Task>,
+    /// As que terminaram em segundo plano depois da última mensagem.
+    finished: Vec<String>,
     /// O usuário fechou a conversa; o fim dela não é um erro.
     leaving: bool,
-    /// Skills que o usuário chamou na última mensagem.
+    /// Skills que o usuário chamou nas mensagens desta resposta.
     called: Vec<String>,
     status: Status,
     /// Nome de cada modelo e se aceita esforço, pelo identificador.
@@ -169,6 +183,11 @@ impl Claude {
         let delivery = library::delivery(&shelf);
         let mut options = folder_options(&config.paths, &shelf, &delivery)?;
         options["includePartialMessages"] = true.into();
+        // Sem isto, o raciocínio viria vazio; quem o desligou continua sem ele.
+        options["settings"]["showThinkingSummaries"] = true.into();
+        options["forwardSubagentText"] = true.into();
+        // Dá para parar uma tarefa de cada vez: assim, interromper a resposta não as encerra.
+        options["perTaskStopAffordance"] = true.into();
         // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
         options["permissionMode"] = json!(config.status.mode);
         let can_unask = config.status.mode == Mode::Unasked;
@@ -221,7 +240,13 @@ impl Claude {
                 begun: config.resume,
                 model: config.model,
                 busy: false,
+                turn: 0,
                 interrupted: false,
+                waiting: Vec::new(),
+                unconfirmed: None,
+                thinking: None,
+                tasks: Vec::new(),
+                finished: Vec::new(),
                 leaving: false,
                 called: Vec::new(),
                 status: config.status,
@@ -345,10 +370,19 @@ impl Claude {
         }
         end.send_replace(true);
         self.permissions.deny_all();
-        let (busy, leaving) = {
-            let state = self.state();
-            (state.busy, state.leaving)
+        let (busy, leaving, unread, tasks) = {
+            let mut state = self.state();
+            let unread = std::mem::take(&mut state.waiting);
+            let tasks = state.tasks.iter().filter(|task| task.is_running());
+            let tasks: Vec<_> = tasks.map(|task| task.id.clone()).collect();
+            (state.busy, state.leaving, unread, tasks)
         };
+        for id in unread {
+            (self.emit)(AgentEvent::Withdrawn(id));
+        }
+        for id in tasks {
+            self.change_task(&id, |task| task.stage = TaskStage::Stopped);
+        }
         if busy && !leaving {
             let detail = reason.map(|reason| format!(" ({reason})")).unwrap_or_default();
             self.fail(format!(
@@ -363,6 +397,10 @@ impl Claude {
             "system" if message["subtype"] == "init" => {
                 self.set_known_mode(&message["permissionMode"]);
                 let model = message["model"].as_str().unwrap_or_default();
+                // Ninguém pediu esta: algo em segundo plano terminou, e o Claude vai responder.
+                if !self.state().busy {
+                    self.answer_alone();
+                }
                 let mut state = self.state();
                 state.begun = true;
                 // Só aqui se sabe o modelo real por trás de "default", "opus" etc.
@@ -378,6 +416,9 @@ impl Claude {
             "system" if message["subtype"] == "compact_boundary" => {
                 (self.emit)(AgentEvent::Notice(COMPACTED.into()));
             }
+            "system" if message["subtype"] == "api_retry" => {
+                (self.emit)(AgentEvent::Notice(retrying(&message)));
+            }
             "system" if message["subtype"] == "commands_changed" => {
                 let commands = read_commands(&message["commands"]);
                 let mut state = self.state();
@@ -388,37 +429,62 @@ impl Claude {
                     (self.emit)(AgentEvent::Catalog(catalog));
                 }
             }
-            "stream_event" => {
-                // Texto de subagentes não faz parte da resposta ao usuário.
-                let delta = &message["event"]["delta"];
-                if message["parent_tool_use_id"].is_null()
-                    && delta["type"] == "text_delta"
-                    && let Some(text) = delta["text"].as_str()
-                {
-                    (self.emit)(AgentEvent::TextDelta(text.to_owned()));
+            "system" => self.follow_task(&message),
+            "command_lifecycle" => {
+                let id = message["command_uuid"].as_str().unwrap_or_default();
+                match message["state"].as_str() {
+                    Some("started") => self.start_reading(id),
+                    Some("cancelled") if self.leave_queue(id) => {
+                        (self.emit)(AgentEvent::Withdrawn(id.to_owned()));
+                    }
+                    // Parou antes de o Claude começar a ler: não haverá um "result".
+                    Some("cancelled") if self.confirm(id) => self.end_turn(false),
+                    _ => {}
                 }
             }
+            // O que um subagente escreve chega inteiro, em "assistant".
+            "stream_event" if message["parent_tool_use_id"].is_null() => self.stream(&message["event"]),
+            "user" => self.take_results(&message),
             "assistant" => {
                 if message["error"] == "authentication_failed" {
                     return self.fail(SIGNED_OUT.into());
                 }
                 // O texto já chegou via stream_event, menos o que o próprio Claude Code escreve,
                 // como a resposta de um comando.
-                let printed = message["message"]["model"] == MADE_UP
-                    && message["error"].is_null()
-                    && message["parent_tool_use_id"].is_null();
+                let parent = message["parent_tool_use_id"].as_str().map(str::to_owned);
+                let printed =
+                    message["message"]["model"] == MADE_UP && message["error"].is_null() && parent.is_none();
                 for block in message["message"]["content"].as_array_mut().into_iter().flatten() {
                     if printed && let Some(text) = block["text"].as_str().filter(|text| *text != NOTHING) {
                         (self.emit)(AgentEvent::TextDelta(text.to_owned()));
                     }
-                    if block["type"] == "tool_use" {
-                        let name = block["name"].as_str().unwrap_or_default().to_owned();
-                        let input = block["input"].take();
-                        (self.emit)(AgentEvent::ToolUse { name, input });
+                    let entry = match block["type"].as_str().unwrap_or_default() {
+                        "tool_use" => HistoryEntry::Tool(Call {
+                            id: text(&block["id"]),
+                            name: text(&block["name"]),
+                            input: block["input"].take(),
+                            ..Call::default()
+                        }),
+                        "text" if parent.is_some() => HistoryEntry::Agent {
+                            text: text(&block["text"]),
+                        },
+                        _ => continue,
+                    };
+                    match (&parent, entry) {
+                        (Some(call), entry) => (self.emit)(AgentEvent::Inside {
+                            call: call.clone(),
+                            entry,
+                        }),
+                        (None, HistoryEntry::Tool(call)) => (self.emit)(AgentEvent::ToolUse(call)),
+                        _ => {}
                     }
                 }
             }
             "result" => {
+                // Se o Claude Code não disse antes que as leu.
+                for id in message["user_message_uuids"].as_array().into_iter().flatten() {
+                    self.begin_queued(id.as_str().unwrap_or_default());
+                }
                 let ok = message["subtype"] == "success" && message["is_error"] != true;
                 let (busy, interrupted) = {
                     let state = self.state();
@@ -434,6 +500,190 @@ impl Claude {
         }
     }
 
+    fn stream(&self, event: &Value) {
+        let delta = &event["delta"];
+        let kind = event["type"].as_str().unwrap_or_default();
+        if delta["type"] == "text_delta"
+            && let Some(text) = delta["text"].as_str()
+        {
+            (self.emit)(AgentEvent::TextDelta(text.to_owned()));
+        } else if kind == "content_block_start" && event["content_block"]["type"] == "thinking" {
+            self.state().thinking = Some((Instant::now(), false));
+        } else if let Some(text) = delta["thinking"].as_str().filter(|text| !text.is_empty()) {
+            if let Some((_, said)) = &mut self.state().thinking {
+                *said = true;
+            }
+            (self.emit)(AgentEvent::Thinking {
+                text: text.to_owned(),
+                seconds: None,
+            });
+        } else if kind == "content_block_stop" {
+            let thought = self.state().thinking.take();
+            // Alguns modelos não contam o que pensaram.
+            if let Some((since, true)) = thought {
+                (self.emit)(AgentEvent::Thinking {
+                    text: String::new(),
+                    seconds: Some(since.elapsed().as_secs().max(1)),
+                });
+            }
+        }
+    }
+
+    /// O que as ações devolveram.
+    fn take_results(&self, message: &Value) {
+        for block in message["message"]["content"].as_array().into_iter().flatten() {
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let failed = block["is_error"] == true;
+            // Um subagente que a resposta esperava; o que está em segundo plano só começou.
+            if message["tool_use_result"]["isAsync"] != true {
+                let task = self.state().tasks.iter().find(|task| task.call == id).cloned();
+                if let Some(task) = task.filter(|task| !task.background) {
+                    let stage = match failed {
+                        true if is_interrupted(&block["content"]) => TaskStage::Stopped,
+                        true => TaskStage::Failed,
+                        false => TaskStage::Done,
+                    };
+                    self.change_task(&task.id, |task| task.stage = stage);
+                }
+            }
+            (self.emit)(AgentEvent::ToolResult {
+                id: id.to_owned(),
+                output: output(&block["content"]),
+                failed,
+            });
+        }
+    }
+
+    /// Mantém `State::tasks` em dia com os avisos do Claude Code.
+    fn follow_task(&self, message: &Value) {
+        let id = message["task_id"].as_str().unwrap_or_default();
+        let ended = |status: &Value| match status.as_str()? {
+            "completed" => Some(TaskStage::Done),
+            "failed" => Some(TaskStage::Failed),
+            "killed" | "stopped" => Some(TaskStage::Stopped),
+            _ => None,
+        };
+        match message["subtype"].as_str().unwrap_or_default() {
+            // As "ambient" são do próprio Claude Code, e não um trabalho pedido.
+            "task_started" if message["ambient"] != true && message["skip_transcript"] != true => {
+                let task = Task {
+                    id: id.to_owned(),
+                    call: text(&message["tool_use_id"]),
+                    helper: message["task_type"] == "local_agent",
+                    name: text(&message["description"]),
+                    background: message["is_backgrounded"] == true,
+                    started: now(),
+                    ..Task::default()
+                };
+                task.clone().keep(&mut self.state().tasks);
+                self.show_task(&task);
+            }
+            "task_progress" => self.change_task(id, |task| {
+                task.actions = message["usage"]["tool_uses"].as_u64().unwrap_or(task.actions);
+            }),
+            "task_updated" => {
+                let patch = &message["patch"];
+                self.change_task(id, |task| {
+                    task.background |= patch["is_backgrounded"] == true;
+                    task.stage = ended(&patch["status"]).unwrap_or(task.stage);
+                });
+            }
+            "task_notification" => self.change_task(id, |task| {
+                task.actions = message["usage"]["tool_uses"].as_u64().unwrap_or(task.actions);
+                task.stage = ended(&message["status"]).unwrap_or(task.stage);
+            }),
+            _ => {}
+        }
+    }
+
+    fn change_task(&self, id: &str, change: impl FnOnce(&mut Task)) {
+        let task = {
+            let mut state = self.state();
+            let state = &mut *state;
+            let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) else {
+                return;
+            };
+            let before = task.clone();
+            change(task);
+            if *task == before {
+                return;
+            }
+            if before.is_running() && !task.is_running() {
+                task.ended = Some(now());
+                if task.background && task.stage != TaskStage::Stopped {
+                    state.finished.push(task.name.clone());
+                }
+            }
+            task.clone()
+        };
+        self.show_task(&task);
+    }
+
+    /// Um comando que a resposta espera já aparece nela, como ação.
+    fn show_task(&self, task: &Task) {
+        if task.helper || task.background {
+            (self.emit)(AgentEvent::Task(task.clone()));
+        }
+    }
+
+    /// Começa uma resposta, se não houver uma em andamento, e avisa.
+    fn begin(&self, message: Option<String>) {
+        {
+            let mut state = self.state();
+            if !state.busy {
+                state.busy = true;
+                state.interrupted = false;
+                state.turn += 1;
+            }
+            state.finished.clear();
+        }
+        (self.emit)(AgentEvent::Reading(message));
+    }
+
+    /// Falso se ela não estava lá.
+    fn leave_queue(&self, id: &str) -> bool {
+        let waiting = &mut self.state().waiting;
+        let at = waiting.iter().position(|waiting| waiting == id);
+        at.map(|at| waiting.remove(at)).is_some()
+    }
+
+    fn begin_queued(&self, id: &str) {
+        if self.leave_queue(id) {
+            self.begin(Some(id.to_owned()));
+        }
+    }
+
+    /// Falso se não era a mensagem que começou esta resposta, ou se já se sabia.
+    fn confirm(&self, id: &str) -> bool {
+        self.state()
+            .unconfirmed
+            .take_if(|unconfirmed| *unconfirmed == id)
+            .is_some()
+    }
+
+    fn start_reading(&self, id: &str) {
+        self.begin_queued(id);
+        self.confirm(id);
+        // Foi enviada no fim de uma resposta que o Claude começou sozinho e que já acabou.
+        if !self.state().busy {
+            self.begin(None);
+        }
+    }
+
+    fn answer_alone(&self) {
+        let finished = std::mem::take(&mut self.state().finished);
+        self.begin(None);
+        // Também separa esta resposta da anterior.
+        let notice = if finished.is_empty() {
+            "O Claude continuou sozinho".to_owned()
+        } else {
+            format!("Terminou em segundo plano: {}", finished.join(", "))
+        };
+        (self.emit)(AgentEvent::Notice(notice));
+    }
+
     /// Responde a um pedido do Claude, perguntando ao usuário quando for preciso.
     fn decide(self: &Arc<Self>, id: String, tool: String, input: Value, details: Value) {
         let this = Arc::clone(self);
@@ -444,8 +694,15 @@ impl Claude {
         let terms = asks::terms(&details, self.shelf.trusted);
         // Registrado antes de a próxima mensagem, que pode ser a desistência, ser lida.
         let asked = (!free).then(|| {
-            self.permissions
-                .ask(id.clone(), tool.clone(), input.clone(), terms.clone())
+            let request = Request {
+                id: id.clone(),
+                call: text(&details["toolUseID"]),
+                tool: tool.clone(),
+                input: input.clone(),
+                terms: terms.clone(),
+            };
+            let helper = details["agentID"].as_str().map(str::to_owned);
+            self.permissions.ask(request, helper)
         });
         tokio::spawn(async move {
             let answer = match asked {
@@ -500,6 +757,18 @@ fn read_catalog(started: &Value) -> Catalog {
         styles: styles.map(text).collect(),
         style: text(&started["output_style"]),
     }
+}
+
+/// O aviso de que um pedido ao servidor falhou e será repetido.
+fn retrying(message: &Value) -> String {
+    let reason = match message["error_status"].as_u64() {
+        None => "sem resposta do servidor".to_owned(),
+        Some(429) => "o servidor recebeu pedidos demais".to_owned(),
+        Some(529) => "o servidor está sobrecarregado".to_owned(),
+        Some(status) => format!("o servidor respondeu com o erro {status}"),
+    };
+    let (attempt, most) = (&message["attempt"], &message["max_retries"]);
+    format!("{RETRYING} {attempt} de {most}: {reason}")
 }
 
 fn read_commands(commands: &Value) -> Vec<CommandItem> {
@@ -729,9 +998,11 @@ fn result_error(message: &Value) -> String {
 }
 
 impl Claude {
-    /// Inicia um turno e retorna sem esperar o fim dele. Todo turno termina com
-    /// exatamente um `TurnEnd`, inclusive em erro ou interrupção.
-    pub fn send(self: Arc<Self>, text: String, attachments: Attachments) {
+    /// Entrega uma mensagem e retorna sem esperar a resposta. Se já houver uma em andamento, ela
+    /// espera na fila do Claude Code, que pode lê-la entre uma ação e outra. Toda mensagem acaba em
+    /// um `Reading` ou em um `Withdrawn`, e toda resposta, em exatamente um `TurnEnd`, inclusive em
+    /// erro ou interrupção.
+    pub fn send(self: &Arc<Self>, id: String, text: String, attachments: Attachments) {
         let (text, called) = library::command(&text, &self.shelf);
         let text = [text, attachments.text].join("\n\n");
         let text = text.trim();
@@ -745,13 +1016,36 @@ impl Claude {
             // O texto por último: é nele que o Claude Code procura um comando.
             images.chain([json!({ "type": "text", "text": text })]).collect()
         };
-        {
+        let queued = {
             let mut state = self.state();
-            (state.busy, state.interrupted, state.called) = (true, false, called);
+            let queued = state.busy || !state.waiting.is_empty();
+            if queued {
+                state.waiting.push(id.clone());
+                state.called.extend(called);
+            } else {
+                state.called = called;
+            }
+            queued
+        };
+        if !queued {
+            self.begin(Some(id.clone()));
+            self.state().unconfirmed = Some(id.clone());
         }
-        if !self.chat.send(content) {
+        if !self.chat.send(content, &id) {
+            if self.leave_queue(&id) {
+                (self.emit)(AgentEvent::Withdrawn(id));
+            }
             self.fail("a conversa com o Claude Code fechou; envie outra mensagem para continuar".into());
         }
+    }
+
+    /// Se o Claude já a tiver lido, nada acontece.
+    pub fn withdraw(&self, id: &str) {
+        self.chat.tell("withdraw", json!([id]));
+    }
+
+    pub fn stop_task(&self, id: &str) {
+        self.chat.tell("stopTask", json!([id]));
     }
 
     /// Falso se o Claude Code caiu: a próxima mensagem precisa abrir outro.
@@ -806,21 +1100,37 @@ impl Claude {
         self.state().begun
     }
 
-    /// Interrompe o turno atual; a conversa continua utilizável.
-    pub fn interrupt(&self) {
-        {
+    /// Interrompe a resposta atual e esvazia a fila; a conversa continua utilizável.
+    pub fn interrupt(self: &Arc<Self>) {
+        let (turn, background) = {
             let mut state = self.state();
-            if !state.busy {
+            if !state.busy && state.waiting.is_empty() {
                 return;
             }
             state.interrupted = true;
-        }
-        self.permissions.deny_all();
-        self.chat.tell("interrupt", json!([]));
+            // O subagente tem o mesmo identificador que a tarefa dele.
+            let background = state.tasks.iter().filter(|task| task.background);
+            let background: Vec<_> = background.map(|task| task.id.clone()).collect();
+            (state.turn, background)
+        };
+        self.permissions.deny_awaited(&background);
+        self.chat.tell("interrupt", json!([{ "cancelQueued": true }]));
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(STOP_TIMEOUT).await;
+            let stuck = {
+                let state = this.state();
+                state.busy && state.turn == turn
+            };
+            if stuck {
+                log("a resposta interrompida não disse que acabou");
+                this.end_turn(false);
+            }
+        });
     }
 
     /// Encerra a conversa e o processo dela.
-    pub async fn dispose(&self) {
+    pub async fn dispose(self: &Arc<Self>) {
         self.interrupt();
         self.permissions.deny_all();
         self.state().leaving = true;

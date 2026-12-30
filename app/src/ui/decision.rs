@@ -449,7 +449,7 @@ pub fn said(said: &Said, stage: Stage, palette: &Palette) -> View {
             let title = match stage {
                 Stage::Waiting => "Plano",
                 Stage::Done => "Plano aprovado",
-                Stage::Denied => "Plano não aprovado",
+                Stage::Denied | Stage::Failed => "Plano não aprovado",
             };
             let plan = AnswerInput {
                 text: plan.clone(),
@@ -464,7 +464,7 @@ pub fn said(said: &Said, stage: Stage, palette: &Palette) -> View {
             let title = match stage {
                 Stage::Waiting => "O Claude espera sua resposta",
                 Stage::Done => "Perguntas do Claude",
-                Stage::Denied => "Você preferiu não responder",
+                Stage::Denied | Stage::Failed => "Você preferiu não responder",
             };
             let questions = questions.iter().enumerate().map(|(index, (question, answer))| {
                 let mut lines = vec![keyed("question", prose(question, BODY, palette.secondary))];

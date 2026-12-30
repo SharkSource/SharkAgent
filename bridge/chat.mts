@@ -9,6 +9,8 @@ export type Sdk = { query: (request: { prompt: AsyncIterable<SDKUserMessage>; op
 /** O que o app pode chamar no SDK, pelo nome que usa. Alguns ainda não estão nos tipos dele. */
 const METHODS: Record<string, string> = {
   interrupt: 'interrupt',
+  withdraw: 'cancelAsyncMessage',
+  stopTask: 'stopTask',
   setModel: 'setModel',
   setMode: 'setPermissionMode',
   applySettings: 'applyFlagSettings',
@@ -24,6 +26,8 @@ export class Chat {
   #query: Query;
   #outbox: SDKUserMessage[] = [];
   #wake: () => void = () => {};
+  /** O SDK ainda não pegou tudo o que está em `#outbox`. */
+  #handing = false;
   #asks = new Map<string, (result: PermissionResult) => void>();
   /** Última linha de diagnóstico do Claude Code, para explicar uma saída inesperada. */
   #complaint = '';
@@ -51,9 +55,11 @@ export class Chat {
     return this.#query.initializationResult();
   }
 
-  send(content: unknown) {
+  /** `uuid` identifica a mensagem nos avisos do Claude Code, enquanto ela espera a vez. */
+  send(content: unknown, uuid?: string) {
     const message = { role: 'user', content } as SDKUserMessage['message'];
-    this.#outbox.push({ type: 'user', message, parent_tool_use_id: null });
+    this.#outbox.push({ type: 'user', message, parent_tool_use_id: null, uuid: uuid as SDKUserMessage['uuid'] });
+    this.#handing = true;
     this.#wake();
   }
 
@@ -62,10 +68,12 @@ export class Chat {
     this.#asks.delete(ask);
   }
 
-  call(name: string, args: unknown[]): unknown {
+  async call(name: string, args: unknown[]): Promise<unknown> {
     const query = this.#query as unknown as Record<string, unknown>;
     const method = Object.hasOwn(METHODS, name) ? query[METHODS[name]!] : undefined;
     if (typeof method !== 'function') throw new Error(`o SDK não tem "${name}"`);
+    // As mensagens vão por outro caminho: sem esperar, "pare" passaria na frente do que parar.
+    for (let turns = 0; this.#handing && turns < 20; turns++) await new Promise(setImmediate);
     return method.apply(query, args);
   }
 
@@ -77,6 +85,7 @@ export class Chat {
   async *#messages(): AsyncGenerator<SDKUserMessage> {
     while (true) {
       yield* this.#outbox.splice(0);
+      this.#handing = this.#outbox.length > 0;
       if (!this.#outbox.length) await new Promise<void>((wake) => (this.#wake = wake));
     }
   }

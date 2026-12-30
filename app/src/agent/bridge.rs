@@ -337,9 +337,9 @@ impl Chat {
     }
 
     /// Entrega uma mensagem do usuário; falso se a conversa já terminou.
-    pub fn send(&self, content: Value) -> bool {
+    pub fn send(&self, content: Value, uuid: &str) -> bool {
         self.bridge.routes().contains_key(&self.id)
-            && self.write(json!({ "type": "send", "content": content }))
+            && self.write(json!({ "type": "send", "content": content, "uuid": uuid }))
     }
 
     /// Responde a um `Incoming::Ask`, no formato `PermissionResult` do SDK.

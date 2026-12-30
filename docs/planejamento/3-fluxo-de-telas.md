@@ -8,7 +8,7 @@
 | **Início** | Página | F6, F7, F16, F17, F23 | Muda |
 | **Conversa** | Página, em abas | F1, F3, F4, F5, F6, F7, F10, F17, F18, F19 | Muda |
 | **Alterações** | Painel à direita da Conversa | F9 | Nova |
-| **Tarefas** | Painel à direita da Conversa | F12 | Nova |
+| **Tarefas** | Lista que se abre do botão no alto da Conversa | F12 | Nova |
 | **Contexto** | Painel à direita da Conversa | F11 | Nova |
 | **Visor** | Painel à direita da Conversa, com botão de ocupar a janela | F24 | Nova |
 | **Procurar** | Página | F8 | Muda |
@@ -71,8 +71,10 @@ Uma lista de verificação, que some quando tudo está certo:
 
 | Ação | Resultado |
 |---|---|
-| `Enter` | Envia. Durante uma resposta, a mensagem entra na fila e aparece como "na fila" |
-| `Esc` ou Parar | Interrompe a resposta. As tarefas em segundo plano continuam |
+| `Enter` | Envia. Durante uma resposta, a mensagem entra na fila e aparece acima da caixa; o Claude a lê entre uma ação e outra |
+| X em uma mensagem da fila | Retira a mensagem, que volta para a caixa |
+| `Esc` ou Parar | Interrompe a resposta. As tarefas em segundo plano continuam, e o que estava na fila volta para a caixa |
+| **Parar** em um subagente ou em uma tarefa | Encerra só aquele |
 | `/` no início | Abre o menu de comandos |
 | `@` | Abre a lista de arquivos e agentes |
 | `Shift+Tab` | Passa ao próximo modo de permissão |

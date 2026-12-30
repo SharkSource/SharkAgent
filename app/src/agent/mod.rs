@@ -34,6 +34,7 @@ mod trust;
 use crate::protocol::{Command, Event};
 use anyhow::Result;
 use config::Paths;
+pub use events::{now, uuid};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};

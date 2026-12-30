@@ -77,6 +77,14 @@ pub(super) enum Message {
     /// Tecla Enter: completa a skill destacada ou envia, se houver o que enviar.
     Enter,
     Stop,
+    StopTask(String),
+    /// Tira da fila a mensagem informada.
+    Withdraw(String),
+    /// Vai ver o que fez um subagente, pela ação que o abriu.
+    OpenHelper(String),
+    ShowEarlier,
+    /// Ctrl+O.
+    NextDisplay,
     /// Responde ao pedido informado.
     Decide(String, Reply),
     /// Move o destaque do cartão; verdadeiro desce.
@@ -429,6 +437,7 @@ impl Chat {
             },
             Message::Listen(entry) => state.toggle_reading(entry),
             Message::Quiet => state.reading = None,
+            Message::ShowEarlier => state.show_earlier(),
             Message::Dictate => {
                 let free = state.talk.is_none() && state.dictation != Dictation::Transcribing;
                 if state.has_dictation && state.has_box() && free {

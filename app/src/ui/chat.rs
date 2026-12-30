@@ -8,10 +8,11 @@ use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
     composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
 };
+use super::work::{self, FullStep, FullStepInput, HelperCard, HelperInput, Thought, ThoughtInput};
 use super::{Chat, Message, library};
 use crate::agent::paths::is_remote;
 use crate::diff::{Block, Kind};
-use crate::protocol::EFFORTS;
+use crate::protocol::{Display, EFFORTS};
 use crate::state::{
     ChoiceKind, Conversation, Dictation, Entry, File, MAX_FOLDERS, Mention, Page, State, Step, folder_name,
     remaining, style_name,
@@ -61,19 +62,28 @@ pub fn about(
     let item = &conversation.item;
     let options = icon_button(glyph::MORE, "Opções da conversa", palette.primary)
         .menu(sidebar::conversation_menu(&state.places(), item, context));
+    let folder = labeled(
+        glyph::FOLDER,
+        state.project_name(&item.work_dir),
+        palette.secondary,
+    );
+    let mut parts = vec![
+        keyed(
+            "folder",
+            folder
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .tooltip(&item.work_dir),
+        ),
+        keyed("options", Border::new().grid_column(2).content(options)),
+    ];
+    if let Some(tasks) = work::tasks_button(conversation, palette, context) {
+        parts.push(keyed("tasks", Border::new().grid_column(1).content(tasks)));
+    }
     Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
+        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .column_spacing(4.0)
         .margin(Thickness::new(MARGIN, 8.0, MARGIN, 8.0))
-        .children((
-            labeled(
-                glyph::FOLDER,
-                state.project_name(&item.work_dir),
-                palette.secondary,
-            )
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .tooltip(&item.work_dir),
-            Border::new().grid_column(1).content(options),
-        ))
+        .keyed_children(parts)
 }
 
 pub fn new_conversation(
@@ -158,11 +168,21 @@ pub fn conversation(
         let card = decision::view(permission, conversation.permissions.len(), palette, refs, context);
         rows.push(keyed(format!("card-{}", permission.id), card.grid_row(1)));
     }
+    let mut writing = Vec::new();
+    if let Some(queue) = work::queue(conversation, palette, context) {
+        writing.push(keyed("queue", queue));
+    }
     if !decision::replaces_box(state, conversation) {
-        let composer = composer(state, focused, palette, refs, context)
+        let composer = composer(state, focused, palette, refs, context);
+        writing.push(keyed("composer", composer));
+    }
+    if !writing.is_empty() {
+        let writing = StackPanel::new()
+            .spacing(8.0)
             .max_width(READING)
-            .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0));
-        rows.push(keyed("composer", composer.grid_row(2)));
+            .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0))
+            .keyed_children(writing);
+        rows.push(keyed("writing", writing.grid_row(2)));
     }
     if let Some(list) = choice_list(state, palette, refs, context) {
         // Por cima do fim da conversa, que assim não se move.
@@ -193,10 +213,17 @@ fn history(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> ScrollView {
-    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool(step) if step.said.is_none());
-    let mut index = 0;
+    let display = conversation.item.display;
+    let (parts, hidden) = conversation.parts();
     let mut views = Vec::new();
-    for chunk in conversation.entries.chunk_by(|a, b| is_tool(a) && is_tool(b)) {
+    if hidden > 0 {
+        let earlier = quiet_button()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .content(line("Mostrar o que veio antes", BODY, palette.primary))
+            .on_click(context.message(Message::ShowEarlier));
+        views.push(keyed("earlier", earlier));
+    }
+    for (index, chunk) in parts {
         let last = index + chunk.len() == conversation.entries.len();
         let view: View = match &chunk[0] {
             Entry::Tool(Step {
@@ -204,6 +231,21 @@ fn history(
                 stage,
                 ..
             }) => decision::said(said, *stage, palette),
+            Entry::Tool(_) if display == Display::Full => {
+                let steps = chunk.iter().enumerate().filter_map(|(index, entry)| match entry {
+                    Entry::Tool(step) => Some(keyed(
+                        index,
+                        View::component::<FullStep>(FullStepInput {
+                            action: Rc::clone(&step.action),
+                            stage: step.stage,
+                            output: Rc::clone(&step.output),
+                            palette: *palette,
+                        }),
+                    )),
+                    _ => None,
+                });
+                StackPanel::new().spacing(8.0).keyed_children(steps).into()
+            }
             Entry::Tool(_) => {
                 let actions = chunk.iter().filter_map(|entry| match entry {
                     Entry::Tool(step) => Some((Rc::clone(&step.action), step.stage)),
@@ -238,6 +280,27 @@ fn history(
                 }),
                 on_listen: context.callback(move |()| Message::Listen(index)),
             }),
+            Entry::Thinking { text, seconds } => View::component::<Thought>(ThoughtInput {
+                text: text.clone(),
+                seconds: *seconds,
+                live: last && conversation.busy,
+                open: display != Display::Brief,
+                palette: *palette,
+            }),
+            Entry::Helper(helper) => {
+                let id = helper.step.id.clone();
+                let task = conversation.task_of(&helper.step);
+                let stop = task.map(|task| task.id.clone()).unwrap_or_default();
+                View::component::<HelperCard>(HelperInput {
+                    helper: Rc::clone(helper),
+                    task: task.cloned(),
+                    live: conversation.busy,
+                    open: display == Display::Full,
+                    palette: *palette,
+                    on_open: context.callback(move |()| Message::OpenHelper(id.clone())),
+                    on_stop: context.callback(move |()| Message::StopTask(stop.clone())),
+                })
+            }
             Entry::Notice(content) => text(content, CAPTION, palette.secondary).into(),
             Entry::Error(content) => InfoBar::new()
                 .severity(InfoBarSeverity::Error)
@@ -246,8 +309,8 @@ fn history(
                 .message(content)
                 .into(),
         };
-        views.push(keyed(index, view));
-        index += chunk.len();
+        // Outro modo de exibição, outro padrão: o que o usuário abriu ou fechou não vale nele.
+        views.push(keyed(format!("{index}/{display:?}"), view));
     }
     if conversation.busy && conversation.permissions.is_empty() {
         let ring = ProgressRing::new().is_active(true).width(16.0).height(16.0);
@@ -946,7 +1009,7 @@ fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
 }
 
 /// Um item de menu com a marca de escolhido. Os outros ficam alinhados a ele.
-fn checked(name: &str, chosen: bool) -> String {
+pub fn checked(name: &str, chosen: bool) -> String {
     let mark = if chosen { "✓\u{2002}" } else { "\u{2003}\u{2002}" };
     format!("{mark}{name}")
 }

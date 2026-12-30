@@ -5,15 +5,15 @@ use super::attach::Attachments;
 use super::bridge::Link;
 use super::claude::{self, Claude, SessionConfig};
 use super::config::{self, Paths};
-use super::events::{AgentEvent, Cancel, uuid};
+use super::events::{AgentEvent, Cancel, Request, now, uuid};
 use super::log::log;
 use super::secrets::redact_event;
-use super::sessions::{Mark, Sessions, title_from};
+use super::sessions::{self, Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
 use super::{attach, collection, export, files, incoming, library, mcp, servers, terminal, trust};
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, ReviewItem, Status, Tune, keep_answers,
-    step_of,
+    Answers, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, Queued, ReviewItem,
+    Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// De quanto em quanto tempo ver quais conversas estão abertas em um terminal.
@@ -37,8 +37,14 @@ struct Session {
     stale: AtomicBool,
     /// Excluída: nada mais do que ela emitir interessa.
     muted: AtomicBool,
-    /// De cada pedido de permissão em aberto, a posição da ação na conversa.
-    asking: Mutex<HashMap<String, Option<usize>>>,
+    /// De cada pedido de permissão em aberto, a ação.
+    asking: Mutex<HashMap<String, String>>,
+    /// De cada ação respondida antes de chegar aqui, se foi negada e o que se respondeu: o pedido
+    /// e a ação vêm do Claude Code por caminhos diferentes.
+    settled: Mutex<HashMap<String, (bool, Answers)>>,
+    /// Mensagens que o Claude ainda não leu.
+    queue: Mutex<Vec<Queued>>,
+    tasks: Mutex<Vec<Task>>,
 }
 
 impl Session {
@@ -56,8 +62,29 @@ impl Session {
         self.busy.load(SeqCst)
     }
 
-    fn asking(&self) -> MutexGuard<'_, HashMap<String, Option<usize>>> {
+    /// Põe em uma ação que acabou de chegar o que já foi respondido sobre ela.
+    fn settle(&self, call: &mut Call) {
+        let mut settled = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((denied, answers)) = settled.remove(&call.id) {
+            apply(call, denied, &answers);
+        }
+    }
+
+    fn asking(&self) -> MutexGuard<'_, HashMap<String, String>> {
         self.asking.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Vec<Queued>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tasks(&self) -> MutexGuard<'_, Vec<Task>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fechar o agente agora perderia uma resposta, uma mensagem ou uma tarefa.
+    fn is_needed(&self) -> bool {
+        self.busy() || !self.queue().is_empty() || self.tasks().iter().any(Task::is_running)
     }
 }
 
@@ -171,8 +198,9 @@ enum Job {
 
 struct Message {
     session_id: String,
-    text: String,
-    files: Vec<String>,
+    content: Queued,
+    /// Foi enviada durante uma resposta, e a tela a mostra na fila.
+    queued: bool,
     /// O usuário mandou parar, talvez antes de haver um agente a interromper.
     cancel: Cancel,
 }
@@ -298,16 +326,19 @@ pub async fn serve(
             }
             Some(Command::UserMessage {
                 session_id,
+                id,
                 text,
                 files,
             }) => {
                 let (stop, cancel) = Cancel::new();
                 sending.retain(|(_, stop)| !stop.is_closed());
+                let queued = sending.iter().any(|(id, _)| *id == session_id)
+                    || find(&live, &session_id).is_some_and(|session| session.busy());
                 sending.push((session_id.clone(), stop));
                 _ = jobs.send(Job::Message(Message {
                     session_id,
-                    text,
-                    files,
+                    content: Queued { id, text, files },
+                    queued,
                     cancel,
                 }));
             }
@@ -319,6 +350,38 @@ pub async fn serve(
                 if let Some(session) = find(&live, &session_id) {
                     session.agent().interrupt();
                 }
+            }
+            Some(Command::StopTask { session_id, id }) => {
+                if let Some(session) = find(&live, &session_id) {
+                    session.agent().stop_task(&id);
+                }
+            }
+            Some(Command::ReadHelper {
+                session_id,
+                call,
+                helper,
+            }) => {
+                let (link, outlet) = (Arc::clone(&link), outlet.clone());
+                tokio::spawn(async move {
+                    let read = sessions::helper(&link, &session_id, &call, &helper).await;
+                    // Sem o que mostrar, o cartão fica só com a resposta.
+                    let entries = read.unwrap_or_else(|error| {
+                        log(format!("subagente não lido: {error:#}"));
+                        Vec::new()
+                    });
+                    outlet.send(Event::Helper {
+                        session_id,
+                        call,
+                        entries,
+                    });
+                });
+            }
+            Some(Command::Withdraw { session_id, id }) => {
+                if let Some(session) = find(&live, &session_id) {
+                    session.agent().withdraw(&id);
+                }
+                // De novo depois das mensagens que ainda não chegaram ao agente.
+                _ = jobs.send(Job::Command(Command::Withdraw { session_id, id }));
             }
             Some(command) => _ = jobs.send(Job::Command(command)),
         }
@@ -597,7 +660,15 @@ impl Host {
                 show_folder(&self.paths, &work_dir, &self.outlet);
                 answered
             }
+            Command::Withdraw { session_id, id } => {
+                if let Some(session) = find(&self.live, &session_id) {
+                    session.agent().withdraw(&id);
+                }
+                Ok(())
+            }
             Command::CheckAccount
+            | Command::StopTask { .. }
+            | Command::ReadHelper { .. }
             | Command::ListLibrary { .. }
             | Command::ListImports
             | Command::Browse { .. }
@@ -645,13 +716,13 @@ impl Host {
         if let Some(session) = &session
             && !session.agent().accepts_mode(mode)
         {
-            if session.busy() {
+            if session.is_needed() {
                 let status = session.conversation().status.clone();
                 self.outlet.send(Event::Status {
                     session_id: id.to_owned(),
                     status,
                 });
-                bail!("espere a resposta terminar para passar para Sem perguntas");
+                bail!("espere a resposta e as tarefas terminarem para passar para Sem perguntas");
             }
             // Só vale em um Claude Code aberto para isso; a próxima mensagem abre outro.
             session.conversation().status.mode = mode;
@@ -690,8 +761,11 @@ impl Host {
                 path.is_absolute() && path.is_dir(),
                 "a pasta não existe: {folder}"
             );
-            let busy = find(&self.live, id).is_some_and(|session| session.busy());
-            ensure!(!busy, "espere a resposta terminar para mover a conversa");
+            let needed = find(&self.live, id).is_some_and(|session| session.is_needed());
+            ensure!(
+                !needed,
+                "espere a resposta e as tarefas terminarem para mover a conversa"
+            );
         }
         if let Some(session) = find(&self.live, id) {
             change.apply(&mut session.conversation().item);
@@ -702,6 +776,7 @@ impl Host {
         match change {
             ItemChange::Pin(on) => self.sessions.change(id, |mark| mark.pinned = on)?,
             ItemChange::Unread(on) => self.sessions.change(id, |mark| mark.unread = on)?,
+            ItemChange::Display(display) => self.sessions.change(id, |mark| mark.display = display)?,
             ItemChange::Section(name) => self.sessions.change(id, |mark| mark.section = name)?,
             ItemChange::Move(folder) => {
                 self.sessions.change(id, |mark| mark.work_dir = folder)?;
@@ -740,8 +815,11 @@ impl Host {
     }
 
     async fn open_terminal(&mut self, id: &str) -> Result<()> {
-        let busy = find(&self.live, id).is_some_and(|session| session.busy());
-        ensure!(!busy, "espere a resposta terminar para abrir no terminal");
+        let needed = find(&self.live, id).is_some_and(|session| session.is_needed());
+        ensure!(
+            !needed,
+            "espere a resposta e as tarefas terminarem para abrir no terminal"
+        );
         self.close(id).await;
         self.sessions.refresh().await?;
         let item = self.sessions.item(id);
@@ -873,17 +951,15 @@ impl Host {
     }
 
     async fn open(&mut self, id: &str) -> Result<()> {
-        let history = |conversation: &Conversation, busy| {
+        if let Some(session) = find(&self.live, id) {
+            // Enviado com a conversa travada, para nenhum evento passar na frente.
+            let conversation = session.conversation();
             self.outlet.send(Event::History {
                 item: conversation.item.clone(),
-                busy,
+                busy: session.busy(),
                 entries: conversation.entries.clone(),
                 status: conversation.status.clone(),
             });
-        };
-        if let Some(session) = find(&self.live, id) {
-            // Enviado com a conversa travada, para nenhum evento passar na frente.
-            history(&session.conversation(), session.busy());
             return Ok(());
         }
         let conversation = self.find(id).await?;
@@ -898,39 +974,14 @@ impl Host {
 
     async fn message(&mut self, message: Message) -> Result<()> {
         let session_id = message.session_id.clone();
-        let busy = find(&self.live, &session_id).is_some_and(|session| session.busy());
-        ensure!(!busy, "ainda há uma resposta em andamento");
-        let ready = match self.prepare(&message).await {
-            Ok(Some(ready)) => Ok(ready),
-            Ok(None) => {
-                let kept = self.keep_unsent(message).await;
-                self.outlet.send(Event::TurnEnd {
-                    session_id,
-                    ok: false,
-                });
-                return kept;
-            }
-            Err(error) => Err(error),
+        let (session, attachments) = match self.prepare(&message).await {
+            Ok(Some(ready)) => ready,
+            failed => return self.give_up(message, failed.err()).await,
         };
-        let Message {
-            text, files, cancel, ..
-        } = message;
-        let (session, attachments) = match ready {
-            Ok(ready) => ready,
-            Err(error) => {
-                self.outlet.send(Event::Error {
-                    session_id: Some(session_id.clone()),
-                    message: format!("{error:#}"),
-                });
-                self.outlet.send(Event::TurnEnd {
-                    session_id,
-                    ok: false,
-                });
-                return Ok(());
-            }
-        };
-        ask(&mut session.conversation(), text.clone(), files);
-        session.busy.store(true, SeqCst);
+        let Message { content, cancel, .. } = message;
+        let (id, text) = (content.id.clone(), content.text.clone());
+        // Sai de lá quando o Claude a lê; se ele estiver livre, `send` já o avisa.
+        session.queue().push(content);
         let (model, status) = {
             let conversation = session.conversation();
             (conversation.item.model.clone(), conversation.status.clone())
@@ -943,12 +994,46 @@ impl Host {
                 (mark.style, mark.fast) = (status.style, status.fast);
             }
         });
-        Arc::clone(session.agent()).send(text, attachments);
+        session.agent().send(id, text, attachments);
         if cancel.is_cancelled() {
             session.agent().interrupt();
         }
         self.list();
         marked
+    }
+
+    /// A mensagem não chegou ao agente: o usuário mandou parar ou houve um erro.
+    async fn give_up(&mut self, message: Message, error: Option<anyhow::Error>) -> Result<()> {
+        let session_id = message.session_id.clone();
+        let id = message.content.id.clone();
+        self.outlet.send(if message.queued {
+            Event::Withdrawn {
+                session_id: session_id.clone(),
+                id,
+            }
+        } else {
+            Event::Reading {
+                session_id: session_id.clone(),
+                id: Some(id),
+            }
+        });
+        let queued = message.queued;
+        let mut kept = Ok(());
+        match error {
+            Some(error) => self.outlet.send(Event::Error {
+                session_id: Some(session_id.clone()),
+                message: format!("{error:#}"),
+            }),
+            None if !queued => kept = self.keep_unsent(message).await,
+            None => {}
+        }
+        if !queued {
+            self.outlet.send(Event::TurnEnd {
+                session_id,
+                ok: false,
+            });
+        }
+        kept
     }
 
     /// O agente e os anexos de uma mensagem; nada, se o usuário mandou parar antes.
@@ -982,7 +1067,7 @@ impl Host {
         if message.cancel.is_cancelled() {
             return Ok(None);
         }
-        let attachments = attach::load(&message.files, &self.paths.providers)?;
+        let attachments = attach::load(&message.content.files, &self.paths.providers)?;
         Ok(Some((session, attachments)))
     }
 
@@ -990,10 +1075,10 @@ impl Host {
     async fn keep_unsent(&mut self, message: Message) -> Result<()> {
         let id = message.session_id;
         if let Some(session) = find(&self.live, &id) {
-            ask(&mut session.conversation(), message.text, message.files);
+            ask(&mut session.conversation(), message.content);
         } else {
             let mut conversation = self.find(&id).await?;
-            ask(&mut conversation, message.text, message.files);
+            ask(&mut conversation, message.content);
             self.kept.insert(id, conversation);
         }
         self.list();
@@ -1031,6 +1116,9 @@ impl Host {
             stale: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             asking: Mutex::default(),
+            settled: Mutex::default(),
+            queue: Mutex::default(),
+            tasks: Mutex::default(),
         });
         // Fraca: o agente guarda `emit`, e a sessão guarda o agente.
         let target = Arc::downgrade(&session);
@@ -1061,7 +1149,7 @@ impl Host {
         // Um plano aprovado, por exemplo, muda o modo sem passar por `SetMode`.
         self.keep_mode(&id, mode)?;
         let unneeded = id != self.active || session.stale.load(SeqCst);
-        if (unneeded || self.is_outside(&id)) && !session.busy() {
+        if (unneeded || self.is_outside(&id)) && !session.is_needed() {
             self.close(&id).await;
         }
         self.refresh().await
@@ -1075,12 +1163,12 @@ impl Host {
         }
     }
 
-    /// Conversas com agente, sem trabalho em andamento e que atendem à condição.
+    /// Conversas com agente, sem trabalho em andamento, nem em segundo plano, e que atendem à condição.
     fn idle(&self, wanted: impl Fn(&Conversation) -> bool) -> Vec<String> {
         let live = self.live();
         let idle = live
             .iter()
-            .filter(|(_, session)| !session.busy() && wanted(&session.conversation()));
+            .filter(|(_, session)| !session.is_needed() && wanted(&session.conversation()));
         idle.map(|(id, _)| id.clone()).collect()
     }
 
@@ -1117,20 +1205,13 @@ fn resumable(id: &str) -> Value {
 }
 
 /// Acrescenta o que o usuário disse.
-fn ask(conversation: &mut Conversation, text: String, files: Vec<String>) {
+fn ask(conversation: &mut Conversation, message: Queued) {
+    let Queued { text, files, .. } = message;
     if conversation.item.title.is_empty() {
         conversation.item.title = title_from(&text, &files);
     }
     conversation.item.updated_at = now();
     conversation.entries.push(HistoryEntry::User { text, files });
-}
-
-/// Marca uma ação como não feita.
-fn deny(entries: &mut [HistoryEntry], index: Option<usize>) {
-    let entry = index.and_then(|index| entries.get_mut(index));
-    if let Some(HistoryEntry::Tool { denied, .. }) = entry {
-        *denied = true;
-    }
 }
 
 /// Registra na conversa e repassa à interface.
@@ -1150,53 +1231,106 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             }
             Event::TextDelta { session_id, text }
         }
-        AgentEvent::ToolUse { name, input } => {
-            entries.push(HistoryEntry::Tool {
-                name: name.clone(),
-                input: input.clone(),
-                denied: false,
-            });
-            Event::ToolUse {
+        AgentEvent::Thinking { text, seconds } => {
+            match entries.last_mut() {
+                Some(HistoryEntry::Thinking {
+                    text: last,
+                    seconds: time @ None,
+                }) => {
+                    last.push_str(&text);
+                    *time = seconds;
+                }
+                _ => entries.push(HistoryEntry::Thinking {
+                    text: text.clone(),
+                    seconds,
+                }),
+            }
+            Event::Thinking {
                 session_id,
-                name,
-                input,
+                text,
+                seconds,
             }
         }
-        AgentEvent::PermissionRequest {
-            id,
-            tool,
-            input,
-            terms,
-        } => {
-            let mut asking = session.asking();
-            let free = entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| match entry {
-                    HistoryEntry::Tool { name, input, .. }
-                        if !asking.values().any(|at| *at == Some(index)) =>
-                    {
-                        Some((index, name.as_str(), input))
-                    }
-                    _ => None,
-                });
-            let step = step_of(free, &tool, &input);
-            asking.insert(id.clone(), step);
+        AgentEvent::ToolUse(mut call) => {
+            session.settle(&mut call);
+            entries.push(HistoryEntry::Tool(call.clone()));
+            Event::ToolUse { session_id, call }
+        }
+        AgentEvent::ToolResult { id, output, failed } => {
+            let Some(call) = find_call(entries, &id) else {
+                return;
+            };
+            sessions::finish(call, output, failed);
+            Event::ToolResult {
+                session_id,
+                id,
+                output: call.output.clone(),
+                failed: call.failed,
+            }
+        }
+        AgentEvent::Inside { call, mut entry } => {
+            if let HistoryEntry::Tool(call) = &mut entry {
+                session.settle(call);
+            }
+            let Some(opener) = find_call(entries, &call) else {
+                return;
+            };
+            opener.inside.push(entry.clone());
+            Event::Inside {
+                session_id,
+                call,
+                entry,
+            }
+        }
+        AgentEvent::Task(task) => {
+            task.clone().keep(&mut session.tasks());
+            // Depois das outras o Claude costuma responder, e é o fim da resposta que conta.
+            if task.stage == TaskStage::Stopped && !session.busy() {
+                _ = jobs.send(Job::AfterTurn(Arc::clone(session)));
+            }
+            Event::Task { session_id, task }
+        }
+        AgentEvent::Reading(id) => {
+            session.busy.store(true, SeqCst);
+            let read = id.as_ref().and_then(|id| {
+                let queue = &mut session.queue();
+                let at = queue.iter().position(|message| message.id == *id)?;
+                Some(queue.remove(at))
+            });
+            if let Some(message) = read {
+                ask(&mut conversation, message);
+            }
+            Event::Reading { session_id, id }
+        }
+        AgentEvent::Withdrawn(id) => {
+            session.queue().retain(|message| message.id != id);
+            Event::Withdrawn { session_id, id }
+        }
+        AgentEvent::PermissionRequest(request) => {
+            let Request {
+                id,
+                call,
+                tool,
+                input,
+                terms,
+            } = request;
+            session.asking().insert(id.clone(), call.clone());
             Event::PermissionRequest {
                 session_id,
                 id,
+                call,
                 tool,
                 input,
                 terms,
             }
         }
         AgentEvent::PermissionClosed { id, denied, answers } => {
-            let step = session.asking().remove(&id).flatten();
-            if denied {
-                deny(entries, step);
-            } else if let Some(HistoryEntry::Tool { input, .. }) = step.and_then(|step| entries.get_mut(step))
-            {
-                keep_answers(input, &answers);
+            let call = session.asking().remove(&id).unwrap_or_default();
+            if let Some(call) = find_call(entries, &call) {
+                apply(call, denied, &answers);
+            } else if !call.is_empty() {
+                let mut settled = session.settled.lock().unwrap_or_else(PoisonError::into_inner);
+                settled.insert(call, (denied, answers));
             }
             Event::PermissionClosed {
                 session_id,
@@ -1223,14 +1357,17 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             catalog: Some(catalog),
         },
         AgentEvent::Notice(text) => {
+            let last = match entries.last() {
+                Some(HistoryEntry::Notice { text }) => Some(text.as_str()),
+                _ => None,
+            };
+            if replaces(&text, last) {
+                entries.pop();
+            }
             entries.push(HistoryEntry::Notice { text: text.clone() });
             Event::Notice { session_id, text }
         }
         AgentEvent::TurnEnd { ok } => {
-            // Pedidos sem resposta não viraram ação.
-            for (_, step) in session.asking().drain() {
-                deny(entries, step);
-            }
             session.busy.store(false, SeqCst);
             _ = jobs.send(Job::AfterTurn(Arc::clone(session)));
             Event::TurnEnd { session_id, ok }
@@ -1238,7 +1375,11 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
     });
 }
 
-fn now() -> u64 {
-    let time = SystemTime::now().duration_since(UNIX_EPOCH);
-    time.map_or(0, |time| time.as_millis() as u64)
+/// Grava em uma ação a resposta do usuário.
+fn apply(call: &mut Call, denied: bool, answers: &Answers) {
+    if denied {
+        call.denied = true;
+    } else {
+        keep_answers(&mut call.input, answers);
+    }
 }

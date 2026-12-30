@@ -200,6 +200,18 @@ Testado em um programa à parte, com três visores na mesma janela:
 - No histórico, `/compact` deixa o resumo com `isCompactSummary` e `is_meta`, e a troca de modelo pelo app aparece como se fosse um `/model` digitado. O app mostra os dois como avisos. O resultado do `/context` não volta ao reabrir: fica em uma mensagem de sistema, que o SDK entrega sem o texto.
 - `applyFlagSettings` muda `outputStyle` e `fastMode` só na conversa, sem gravar arquivo. `available_output_styles` lista os estilos, e `supportsFastMode`, os modelos com modo rápido.
 
+## Descobertas para a etapa 6 (30/12/2026)
+
+- O raciocínio vem vazio, a não ser que se peça. `settings: { showThinkingSummaries: true }` basta, e respeita quem desligou o raciocínio; `thinking: { display: 'summarized' }` o ligaria de volta. Vem como resumo, em geral em inglês, e o histórico guarda o que foi recebido.
+- `interrupt` encerra também os subagentes em segundo plano, a não ser que se declare `perTaskStopAffordance: true`. Com ela, eles continuam, e `stopTask` para um só. Comandos em segundo plano continuam nos dois casos.
+- `background_tasks_changed` traz sempre a lista inteira do que está vivo. `task_started`, `task_progress`, `task_updated` e `task_notification` dão a descrição, o passo atual, o tempo e o fim de cada tarefa.
+- Com `forwardSubagentText`, o texto do subagente vem com `parent_tool_use_id`. Depois, `listSubagents` e `getSubagentMessages` o leem do histórico.
+- Uma mensagem enviada durante a resposta entra na fila do Claude Code. Com `uuid`, `command_lifecycle` diz quando ela é lida (`queued`, `started`, `completed`, `cancelled`), e `cancelAsyncMessage` a retira. O `result` lista em `user_message_uuids` as que atendeu: podem ser várias.
+- O `started` de uma mensagem que começa uma resposta vem antes do `init`; o de uma lida no meio, logo depois do `tool_result`. `cancelled` também chega para a mensagem em andamento, depois do `result`.
+- `interrupt({ cancelQueued: true })` esvazia a fila e avisa cada `cancelled` antes do `result`.
+- O identificador da tarefa de um subagente é o `agentId` do resultado e o `agentID` do `canUseTool`. O resultado vem com uma moldura em inglês em volta do relatório, que o app retira (`read_report`).
+- Quando uma tarefa em segundo plano termina, o Claude Code pode começar uma resposta sozinho. O `result` dela não tem `user_message_uuids`, e não pode virar o `TurnEnd` de uma mensagem.
+
 ## Navegador usado pelo Claude: provado, para a etapa 6C (30/12/2026)
 
 - A ponte pode oferecer ferramentas do app por um servidor MCP dentro do próprio processo (`mcpServers` com `type: "sdk"` e um objeto com `connect`), sem pacote novo. Cada uso passa pelo `canUseTool`.

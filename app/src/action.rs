@@ -25,6 +25,8 @@ pub enum Stage {
     /// Espera a permissão do usuário.
     Waiting,
     Denied,
+    /// Tentou e não conseguiu, ou parou no meio.
+    Failed,
 }
 
 // `Eq` permite a um `Rc` comparar só o endereço, sem percorrer a alteração.
@@ -49,6 +51,21 @@ pub struct Action {
 impl Action {
     pub fn added(&self) -> usize {
         diff::count(&self.change, Kind::Added)
+    }
+
+    /// O que ela está fazendo, ex.: "Lendo a.txt".
+    pub fn doing(&self) -> String {
+        let verb = match self.icon {
+            Icon::Read => "Lendo",
+            Icon::Edit => "Editando",
+            Icon::Create => "Gravando",
+            Icon::Run => "Executando",
+            Icon::Search => "Buscando",
+            Icon::List => "Listando",
+            Icon::Web => "Consultando",
+            Icon::Other => &self.verb,
+        };
+        format!("{verb} {}", self.target).trim_end().to_owned()
     }
 
     pub fn removed(&self) -> usize {
@@ -210,7 +227,7 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
 }
 
 /// Ex.: "2 min" ou "1 min 30 s".
-fn duration(milliseconds: u64) -> String {
+pub fn duration(milliseconds: u64) -> String {
     let (seconds, rest) = (milliseconds / 1000, milliseconds % 1000);
     if rest > 0 {
         return format!("{milliseconds} ms");

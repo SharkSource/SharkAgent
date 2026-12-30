@@ -1,9 +1,10 @@
 //! Testes do estado da interface.
 
 use super::*;
+use crate::action::Stage;
 use crate::protocol::{
-    AgentItem, Always, Answer, Brought, CommandItem, LibraryChange, ModelItem, Origin, PLAN, Place,
-    QUESTIONS, ServerChange, Terms, Tune,
+    AgentItem, Always, Answer, Brought, Call, CommandItem, Display, LibraryChange, ModelItem, Origin, PLAN,
+    Place, QUESTIONS, ServerChange, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -74,14 +75,7 @@ fn first_message_starts_a_session_and_is_sent_after_it() {
         session_id: "s".into(),
         model: "m1".into(),
     });
-    assert_eq!(
-        sent,
-        [Command::UserMessage {
-            session_id: "s".into(),
-            text: "olá\nmundo".into(),
-            files: Vec::new(),
-        }]
-    );
+    assert_eq!(unnamed(sent), [message("olá\nmundo")]);
     assert_eq!(state.page, Page::Conversation("s".into()));
     assert_eq!(state.signal("s"), Signal::Working);
 }
@@ -182,6 +176,18 @@ fn spoken(state: &mut State) -> (String, bool) {
     (texts.join("|"), done)
 }
 
+fn tool(id: &str, name: &str, input: Value) -> Event {
+    Event::ToolUse {
+        session_id: "s".into(),
+        call: Call {
+            id: id.into(),
+            name: name.into(),
+            input,
+            ..Call::default()
+        },
+    }
+}
+
 #[test]
 fn reads_along_while_the_agent_works() {
     let mut state = started();
@@ -199,11 +205,7 @@ fn reads_along_while_the_agent_works() {
         ("".into(), false),
         "a frase ainda não terminou"
     );
-    state.event(Event::ToolUse {
-        session_id: "s".into(),
-        name: "Read".into(),
-        input: json!({}),
-    });
+    state.event(tool("1", "Read", json!({})));
     assert_eq!(spoken(&mut state), ("Depois eu corrijo.".into(), false));
     state.event(delta("Está tudo pronto"));
     state.event(end(true));
@@ -271,9 +273,20 @@ fn dictation_goes_to_the_message_where_it_started() {
 fn message(text: &str) -> Command {
     Command::UserMessage {
         session_id: "s".into(),
+        id: String::new(),
         text: text.into(),
         files: Vec::new(),
     }
+}
+
+/// Os comandos sem o identificador das mensagens, que é sorteado.
+fn unnamed(mut commands: Commands) -> Commands {
+    for command in &mut commands {
+        if let Command::UserMessage { id, .. } = command {
+            id.clear();
+        }
+    }
+    commands
 }
 
 #[test]
@@ -297,7 +310,7 @@ fn talking_sends_each_sentence_and_reads_the_answer() {
         session_id: "s".into(),
         model: "m1".into(),
     });
-    assert_eq!(sent, [message("Olá. Tudo bem?")]);
+    assert_eq!(unnamed(sent), [message("Olá. Tudo bem?")]);
     state.event(delta("Está tudo ótimo por aqui. Depois eu corr"));
     assert_eq!(spoken(&mut state), ("Está tudo ótimo por aqui.".into(), false));
 
@@ -308,7 +321,10 @@ fn talking_sends_each_sentence_and_reads_the_answer() {
     assert_eq!(state.said("Espere."), [stop]);
     assert_eq!(state.reading, None);
     assert_eq!(state.said("Faça outra coisa."), [], "não interrompe duas vezes");
-    assert_eq!(state.event(end(false)), [message("Espere. Faça outra coisa.")]);
+    assert_eq!(
+        unnamed(state.event(end(false))),
+        [message("Espere. Faça outra coisa.")]
+    );
     assert!(state.reading.is_some() && state.composing().is_empty());
 
     state.show(Page::Settings);
@@ -326,6 +342,7 @@ fn voice_never_grants_a_permission() {
     state.event(Event::PermissionRequest {
         session_id: "s".into(),
         id: "p".into(),
+        call: String::new(),
         tool: "Bash".into(),
         input: json!({}),
         terms: Terms::default(),
@@ -431,16 +448,12 @@ fn failed_start_gives_the_text_back() {
 #[test]
 fn a_step_shows_whether_it_was_done() {
     let mut state = started();
-    let tool = |command: &str| Event::ToolUse {
-        session_id: "s".into(),
-        name: "Bash".into(),
-        input: json!({ "command": command }),
-    };
-    let ask = |id: &str, command: &str| Event::PermissionRequest {
+    let ask = |id: &str, call: &str| Event::PermissionRequest {
         session_id: "s".into(),
         id: id.into(),
+        call: call.into(),
         tool: "Bash".into(),
-        input: json!({ "command": command }),
+        input: json!({}),
         terms: Terms::default(),
     };
     let close = |id: &str, denied| Event::PermissionClosed {
@@ -448,11 +461,11 @@ fn a_step_shows_whether_it_was_done() {
         id: id.into(),
         denied,
     };
-    for command in ["a", "b", "c", "d"] {
-        state.event(tool(command));
+    for call in ["a", "b", "c", "d"] {
+        state.event(tool(call, "Bash", json!({})));
     }
-    for (id, command) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "outro")] {
-        state.event(ask(id, command));
+    for (id, call) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "d")] {
+        state.event(ask(id, call));
     }
     let stages = |state: &State| -> Vec<Stage> {
         let entries = state.current().unwrap().entries.iter();
@@ -462,11 +475,7 @@ fn a_step_shows_whether_it_was_done() {
         });
         steps.collect()
     };
-    assert_eq!(
-        stages(&state),
-        [Stage::Waiting; 4],
-        "o alterado fica com o que sobrou"
-    );
+    assert_eq!(stages(&state), [Stage::Waiting; 4]);
     permit(&mut state, Reply::Allow);
     permit(&mut state, Reply::Deny);
     // A confirmação do agente não mexe no pedido seguinte.
@@ -476,10 +485,17 @@ fn a_step_shows_whether_it_was_done() {
     // Resolvido sem o usuário: o cartão some.
     state.event(close("3", false));
     assert_eq!(state.current().unwrap().permissions.len(), 1);
+    state.event(Event::ToolResult {
+        session_id: "s".into(),
+        id: "c".into(),
+        output: "não deu".into(),
+        failed: true,
+    });
+    state.event(close("4", true));
     state.event(end(false));
     assert_eq!(
         stages(&state),
-        [Stage::Done, Stage::Denied, Stage::Done, Stage::Denied]
+        [Stage::Done, Stage::Denied, Stage::Failed, Stage::Denied]
     );
     assert!(state.current().unwrap().permissions.is_empty());
 }
@@ -499,6 +515,7 @@ fn background_conversation_keeps_receiving_and_signals() {
     let request = |id: &str| Event::PermissionRequest {
         session_id: "s".into(),
         id: id.into(),
+        call: String::new(),
         tool: "run_command".into(),
         input: json!({"command": "x"}),
         terms: Terms::default(),
@@ -643,7 +660,7 @@ fn a_slash_at_the_start_lists_the_commands() {
         session_id: "s".into(),
         ok: true,
     });
-    assert_eq!(state.send(), [message("/cotar rolamento")]);
+    assert_eq!(unnamed(state.send()), [message("/cotar rolamento")]);
 
     for text in ["veja /co", "a/co", "/nada"] {
         state.set_draft(String::new());
@@ -664,7 +681,7 @@ fn a_whole_command_is_sent_by_the_same_enter() {
     let mut state = with_catalog(started());
     state.event(end(true));
     state.set_draft("/compact".into());
-    assert_eq!(state.choose(0), [message("/compact")]);
+    assert_eq!(unnamed(state.choose(0)), [message("/compact")]);
 }
 
 #[test]
@@ -744,7 +761,7 @@ fn planning_by_command_sends_the_request() {
         session_id: "s".into(),
         model: "m1".into(),
     });
-    assert_eq!(sent, [message("trocar o banco")]);
+    assert_eq!(unnamed(sent), [message("trocar o banco")]);
 }
 
 #[test]
@@ -1314,6 +1331,8 @@ fn asks(state: &mut State, id: &str, tool: &str, input: Value, always: Option<Al
     state.event(Event::PermissionRequest {
         session_id: "s".into(),
         id: id.into(),
+        // Cada pedido é de uma ação.
+        call: format!("ação {id}"),
         tool: tool.into(),
         input,
         terms: Terms {
@@ -1438,11 +1457,7 @@ fn questions_are_answered_one_at_a_time() {
 fn a_plan_stays_in_the_conversation() {
     let mut state = started();
     let input = json!({ "plan": "# Plano" });
-    state.event(Event::ToolUse {
-        session_id: "s".into(),
-        name: PLAN.into(),
-        input: input.clone(),
-    });
+    state.event(tool("ação 1", PLAN, input.clone()));
     asks(&mut state, "1", PLAN, input.clone(), None);
     let stages = |state: &State| -> Vec<Stage> {
         let entries = state.current().unwrap().entries.iter();
@@ -1517,4 +1532,235 @@ fn the_mode_follows_the_conversation_on_screen() {
         status,
     });
     assert_eq!((state.shown_mode(), state.mode), (Mode::Plan, Mode::Manual));
+}
+
+#[test]
+fn messages_wait_until_the_claude_reads_them() {
+    let mut state = started();
+    let queue = |state: &State| -> Vec<String> {
+        let queue = state.current().unwrap().queue.iter();
+        queue.map(|queued| queued.message.text.clone()).collect()
+    };
+    let ask = |state: &mut State, text: &str| {
+        state.set_draft(text.into());
+        match &state.send()[..] {
+            [Command::UserMessage { id, .. }] => id.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (first, second) = (ask(&mut state, "um"), ask(&mut state, "dois"));
+    let third = ask(&mut state, "três");
+    assert_eq!(queue(&state), ["um", "dois", "três"]);
+    assert_eq!(
+        state.current().unwrap().entries.len(),
+        1,
+        "ainda não faz parte da conversa"
+    );
+
+    let read = |id: &str| Event::Reading {
+        session_id: "s".into(),
+        id: Some(id.into()),
+    };
+    state.event(delta("respondendo"));
+    state.event(read(&first));
+    assert_eq!(queue(&state), ["dois", "três"]);
+    let user = |text: &str| Entry::User {
+        text: text.into(),
+        files: Vec::new(),
+    };
+    assert_eq!(state.current().unwrap().entries[2], user("um"));
+    // Uma que já está na conversa não se repete.
+    state.event(read(&first));
+    assert_eq!(state.current().unwrap().entries.len(), 3);
+
+    // Ao parar, o que não foi lido volta para a caixa, sem apagar o que há nela.
+    state.set_draft("quatro".into());
+    for id in [second, third] {
+        state.event(Event::Withdrawn {
+            session_id: "s".into(),
+            id,
+        });
+    }
+    state.event(end(false));
+    assert!(queue(&state).is_empty());
+    assert_eq!(state.composing().text, "quatro\n\ndois\n\ntrês");
+}
+
+#[test]
+fn an_answer_nobody_asked_for_is_shown() {
+    let mut state = started();
+    state.event(delta("pronto"));
+    state.event(end(true));
+    let reading = Event::Reading {
+        session_id: "s".into(),
+        id: None,
+    };
+    state.event(reading);
+    assert_eq!(state.signal("s"), Signal::Working);
+    state.event(Event::Notice {
+        session_id: "s".into(),
+        text: "Terminou em segundo plano: x".into(),
+    });
+    state.event(delta("mais"));
+    state.event(end(true));
+    let current = state.current().unwrap();
+    assert!(current.ends_turn(1) && current.ends_turn(3));
+    assert_eq!(state.signal("s"), Signal::None);
+}
+
+#[test]
+fn thinking_is_one_line_until_it_ends() {
+    let mut state = started();
+    let think = |text: &str, seconds| Event::Thinking {
+        session_id: "s".into(),
+        text: text.into(),
+        seconds,
+    };
+    for event in [think("um ", None), think("dois", None), think("", Some(3))] {
+        state.event(event);
+    }
+    state.event(think("outro", None));
+    let entry = |text: &str, seconds| Entry::Thinking {
+        text: text.into(),
+        seconds,
+    };
+    let entries = &state.current().unwrap().entries[1..];
+    assert_eq!(entries, [entry("um dois", Some(3)), entry("outro", None)]);
+}
+
+#[test]
+fn a_subagent_has_its_own_card() {
+    let mut state = started();
+    state.event(tool("a", "Agent", json!({ "description": "Ler vendas" })));
+    let inside = |call: &str, entry| Event::Inside {
+        session_id: "s".into(),
+        call: call.into(),
+        entry,
+    };
+    let call = |id: &str, name: &str| {
+        HistoryEntry::Tool(Call {
+            id: id.into(),
+            name: name.into(),
+            input: json!({ "file_path": "a.csv" }),
+            ..Call::default()
+        })
+    };
+    let said = |text: &str| HistoryEntry::Agent { text: text.into() };
+    state.event(inside("a", said("vou ler")));
+    state.event(inside("a", call("b", "Read")));
+    state.event(inside("a", call("c", "Agent")));
+    // O que fez um subagente dele conta como dele, mas o que disse, não.
+    state.event(inside("c", call("d", "Read")));
+    state.event(inside("c", said("de dentro")));
+    let task = |stage, ended| Event::Task {
+        session_id: "s".into(),
+        task: Task {
+            id: "t".into(),
+            call: "a".into(),
+            helper: true,
+            stage,
+            ended,
+            ..Task::default()
+        },
+    };
+    state.event(task(TaskStage::Running, None));
+    let helper = |state: &State| match state.current().unwrap().entries.last() {
+        Some(Entry::Helper(helper)) => helper.clone(),
+        other => panic!("{other:?}"),
+    };
+    let current = state.current().unwrap();
+    assert_eq!(current.entries.len(), 2, "o que ele fez não aparece na conversa");
+    assert!(current.task_of(&helper(&state).step).unwrap().is_running());
+    assert_eq!(
+        (helper(&state).name(), helper(&state).inside.len()),
+        ("Ler vendas", 3)
+    );
+    assert_eq!(helper(&state).report(true), "");
+    assert_eq!(helper(&state).report(false), "vou ler");
+
+    state.event(Event::ToolResult {
+        session_id: "s".into(),
+        id: "a".into(),
+        output: "relatório".into(),
+        failed: false,
+    });
+    assert_eq!(helper(&state).report(false), "relatório");
+    // Terminada, a tarefa some da lista com a mensagem seguinte.
+    state.event(task(TaskStage::Done, Some(1)));
+    state.event(end(true));
+    state.set_draft("outra".into());
+    state.send();
+    assert_eq!(state.current().unwrap().shown_tasks().count(), 0);
+}
+
+#[test]
+fn what_an_old_subagent_did_is_read_on_demand() {
+    let mut state = ready();
+    let call = Call {
+        id: "a".into(),
+        name: "Agent".into(),
+        helper: "x".into(),
+        ..Call::default()
+    };
+    state.show(Page::Conversation("s".into()));
+    state.event(Event::History {
+        item: item("s", r"C:\proj"),
+        busy: false,
+        entries: vec![HistoryEntry::Tool(call)],
+        status: Status::default(),
+    });
+    let read = Command::ReadHelper {
+        session_id: "s".into(),
+        call: "a".into(),
+        helper: "x".into(),
+    };
+    assert_eq!(state.open_helper("a"), [read]);
+    assert_eq!(state.open_helper("a"), [], "uma vez só");
+    state.event(Event::Helper {
+        session_id: "s".into(),
+        call: "a".into(),
+        entries: vec![HistoryEntry::Agent { text: "fim".into() }],
+    });
+    match &state.current().unwrap().entries[0] {
+        Entry::Helper(helper) => assert_eq!((helper.report(false), helper.loading), ("fim", false)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn long_conversations_start_from_the_end() {
+    let mut state = started();
+    for index in 0..200 {
+        state.event(tool(&format!("a{index}"), "Read", json!({})));
+        state.event(tool(&format!("b{index}"), "Read", json!({})));
+        state.event(delta("x"));
+    }
+    let shown = |state: &State| {
+        let (parts, hidden) = state.current().unwrap().parts();
+        (parts.len(), hidden, parts[0].0)
+    };
+    let (count, hidden, first) = shown(&state);
+    // A mensagem do usuário e, a cada volta, as ações juntas e a resposta.
+    assert_eq!(count + hidden, 401);
+    assert_eq!(first, state.current().unwrap().entries.len() - count / 2 * 3);
+    state.show_earlier();
+    assert_eq!(shown(&state).0, count * 2);
+    (0..10).for_each(|_| state.show_earlier());
+    assert_eq!(shown(&state), (401, 0, 0));
+}
+
+#[test]
+fn each_conversation_has_its_display() {
+    let mut state = started();
+    let change = |display| {
+        vec![Command::ChangeConversation {
+            session_id: "s".into(),
+            change: ItemChange::Display(display),
+        }]
+    };
+    assert_eq!(state.next_display(), change(Display::Thinking));
+    assert_eq!(state.next_display(), change(Display::Full));
+    assert_eq!(state.next_display(), change(Display::Brief));
+    state.show(Page::Settings);
+    assert_eq!(state.next_display(), []);
 }

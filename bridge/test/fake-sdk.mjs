@@ -38,6 +38,8 @@ export async function listSessions({ includeProgrammatic = true } = {}) {
 }
 
 export const getSessionMessages = async (id) => read(id).messages;
+export const listSubagents = async (id) => Object.keys(read(id).helpers ?? {});
+export const getSubagentMessages = async (id, helper) => read(id).helpers?.[helper] ?? [];
 export const renameSession = async (id, title) => change(id, ({ info }) => (info.customTitle = title));
 export const archiveSession = async (id) => change(id, ({ info }) => (info.archived = true));
 export const unarchiveSession = async (id) => change(id, ({ info }) => (info.archived = false));
@@ -63,11 +65,35 @@ export function query({ prompt, options }) {
   const closing = new Promise((done) => (stop = done)).then(() => (closed = true));
   let interrupt = () => {};
 
-  function save(type, content) {
+  // O que sai: a resposta em andamento e, ao mesmo tempo, os avisos da fila e das tarefas.
+  const out = [];
+  let ring = () => {};
+  const emit = (message) => {
+    out.push({ session_id, ...message });
+    ring();
+  };
+  // O que entra: as mensagens que ainda não foram lidas.
+  const inbox = [];
+  let arrived = () => {};
+  const lifecycle = (command_uuid, state) => {
+    if (command_uuid) emit({ type: 'command_lifecycle', command_uuid, state });
+  };
+  const cancel = (uuid) => {
+    const at = inbox.findIndex((message) => message.uuid === uuid);
+    if (at < 0) return false;
+    inbox.splice(at, 1);
+    lifecycle(uuid, 'cancelled');
+    return true;
+  };
+  const tasks = new Map();
+
+  function save(type, content, { helper, parent_tool_use_id = null } = {}) {
     const message = { role: type, content, ...(type === 'assistant' && { model: state.model }) };
     change(session_id, (session) => {
       session.info.lastModified = Date.now();
-      session.messages.push({ type, uuid: randomUUID(), session_id, message, parent_tool_use_id: null });
+      const saved = { type, uuid: randomUUID(), session_id, message, parent_tool_use_id };
+      if (helper) ((session.helpers ??= {})[helper] ??= []).push(saved);
+      else session.messages.push(saved);
     });
   }
 
@@ -90,14 +116,14 @@ export function query({ prompt, options }) {
   async function* tool(name, input, details) {
     const id = randomUUID();
     save('assistant', [{ type: 'tool_use', id, name, input }]);
-    yield { type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] }, session_id };
+    yield { type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] }, parent_tool_use_id: null };
     const abort = new AbortController();
-    const asked = options.canUseTool(name, input, { signal: abort.signal, toolUseID: 't1', ...details });
+    const asked = options.canUseTool(name, input, { signal: abort.signal, toolUseID: id, ...details });
     if (input.withdrawn) abort.abort(); // Logo em seguida, que é o caso mais difícil.
     const answer = await asked;
     const denied = answer.behavior !== 'allow';
     const content = denied ? answer.message : (results[name]?.(answer.updatedInput) ?? 'feito');
-    save('user', [{ type: 'tool_result', tool_use_id: id, content, is_error: denied }]);
+    yield result(id, content, denied);
     for (const update of answer.updatedPermissions ?? []) {
       if (update.type !== 'setMode') continue;
       mode = update.mode;
@@ -107,17 +133,93 @@ export function query({ prompt, options }) {
     if (answer.updatedPermissions) yield* text(` ${JSON.stringify(answer.updatedPermissions)}`);
   }
 
-  async function* turn(content) {
+  function result(id, content, is_error = false, tool_use_result = undefined) {
+    const blocks = [{ type: 'tool_result', tool_use_id: id, content, is_error }];
+    save('user', blocks);
+    return { type: 'user', message: { role: 'user', content: blocks }, parent_tool_use_id: null, tool_use_result };
+  }
+
+  async function* think(...parts) {
+    const shown = options.settings?.showThinkingSummaries;
+    const thinking = shown ? parts.join('') : '';
+    const event = (event) => ({ type: 'stream_event', event, parent_tool_use_id: null });
+    save('assistant', [{ type: 'thinking', thinking, signature: 'x' }]);
+    yield event({ type: 'content_block_start', content_block: { type: 'thinking', thinking: '' } });
+    if (shown) for (const thinking of parts) yield event({ type: 'content_block_delta', delta: { type: 'thinking_delta', thinking } });
+    yield event({ type: 'content_block_delta', delta: { type: 'signature_delta', signature: 'x' } });
+    yield event({ type: 'content_block_stop' });
+  }
+
+  /** Abre um subagente, que lê um arquivo. Devolve o que o termina. */
+  function helper(description, background, asks) {
+    const id = randomUUID();
+    const task_id = `a${id.slice(0, 8)}`;
+    const input = { description, prompt: 'leia', subagent_type: 'general-purpose', run_in_background: background };
+    save('assistant', [{ type: 'tool_use', id, name: 'Agent', input }]);
+    emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input }] }, parent_tool_use_id: null });
+    const system = (subtype, fields) => emit({ type: 'system', subtype, task_id, tool_use_id: id, ...fields });
+    system('task_started', { description, task_type: 'local_agent', is_backgrounded: background });
+    const inside = (type, content) => {
+      save(type, content, { helper: task_id, parent_tool_use_id: id });
+      emit({ type, message: { role: type, content }, parent_tool_use_id: id });
+    };
+    inside('user', [{ type: 'text', text: 'leia' }]);
+    inside('assistant', [{ type: 'text', text: 'vou ler' }]);
+    const read = randomUUID();
+    const path = { file_path: `${description}.csv` };
+    inside('assistant', [{ type: 'tool_use', id: read, name: 'Read', input: path }]);
+    system('task_progress', { description: 'Reading', usage: { tool_uses: 1 } });
+    if (asks) {
+      const { signal } = new AbortController();
+      const asked = options.canUseTool('Read', path, { signal, toolUseID: read, agentID: task_id });
+      asked.then((answer) => inside('user', [{ type: 'tool_result', tool_use_id: read, content: answer.behavior }]));
+    } else inside('user', [{ type: 'tool_result', tool_use_id: read, content: 'conteúdo' }]);
+    const report = `relatório de ${description}`;
+    const end = (status) => {
+      tasks.delete(task_id);
+      if (status === 'completed') inside('assistant', [{ type: 'text', text: report }]);
+      if (!background) return;
+      system('task_notification', { status, summary: `Agent "${description}" ${status}`, usage: { tool_uses: 1 } });
+    };
+    tasks.set(task_id, { background, end });
+    if (background) {
+      const content = [{ type: 'text', text: `Async agent launched successfully.\nagentId: ${task_id} (internal ID)` }];
+      emit(result(id, content, false, { isAsync: true, agentId: task_id }));
+    }
+    const framed = `[Subagent hand-back] The report follows:\n  ${report}\nagentId: ${task_id} (use SendMessage)`;
+    return { task_id, end, finish: () => emit(result(id, [{ type: 'text', text: framed }])) };
+  }
+
+  /** Começa um comando em segundo plano. */
+  function command(description) {
+    const id = randomUUID();
+    const task_id = `b${id.slice(0, 8)}`;
+    const input = { command: description, run_in_background: true };
+    save('assistant', [{ type: 'tool_use', id, name: 'Bash', input }]);
+    emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input }] }, parent_tool_use_id: null });
+    const system = (subtype, fields) => emit({ type: 'system', subtype, task_id, tool_use_id: id, ...fields });
+    system('task_started', { description, task_type: 'local_bash', is_backgrounded: true });
+    const end = (status) => {
+      tasks.delete(task_id);
+      system('task_updated', { patch: { status: status === 'stopped' ? 'killed' : status } });
+    };
+    tasks.set(task_id, { background: true, end });
+    emit(result(id, `Command running in background with ID: ${task_id}`));
+  }
+
+  async function* turn({ uuid, content, alone }) {
+    const uuids = uuid ? [uuid] : undefined;
     const message = typeof content === 'string' ? content : content.at(-1).text;
     const [, word, said] = message.match(/^(\S*)\s?([^]*)$/);
-    let result = { subtype: 'success', is_error: false, result: '' };
+    let outcome = { subtype: 'success', is_error: false, result: '' };
     try {
       read(session_id);
     } catch {
       const info = { sessionId: session_id, firstPrompt: message, cwd: options.cwd, programmatic: true };
       write(session_id, { info, messages: [] });
     }
-    save('user', content);
+    // A resposta que ele começa sozinho não tem uma mensagem.
+    if (!alone) save('user', content);
     yield { type: 'system', subtype: 'init', model: state.model, permissionMode: mode, session_id };
     let stopped = false;
     const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
@@ -158,29 +260,103 @@ export function query({ prompt, options }) {
     else if (word === 'desiste') yield* tool('Write', { withdrawn: true });
     else if (word === 'sem-conta') {
       yield { type: 'assistant', error: 'authentication_failed', message: { content: [] }, session_id };
-      result = { subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' };
+      outcome = { subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' };
     } else if (word === 'cai') {
       yield* text('metade');
+      await wait(20);
       process.kill(process.pid, 'SIGKILL');
       await wait(5000);
     } else if (word === 'sai') {
       options.stderr('falta memória\n');
       throw new Error('Claude Code process exited with code 3');
+    } else if (word === 'insiste') {
+      for (const attempt of [1, 2])
+        yield { type: 'system', subtype: 'api_retry', attempt, max_retries: 10, retry_delay_ms: 5, error_status: 529 };
+      yield* text('consegui');
+    } else if (word === 'pensa') {
+      yield* think('Primeiro ', 'uma coisa.');
+      yield* text(said);
+    } else if (word === 'delega') {
+      // Um subagente que a resposta espera.
+      const { task_id, end, finish } = helper(said, false);
+      if (said === 'para') while (tasks.has(task_id) && !stopped) await wait(5);
+      else {
+        end('completed');
+        finish();
+      }
+      yield* text('delegado');
+    } else if (word === 'fundo') {
+      for (const name of said.split(' ').filter((name) => name !== 'espera')) helper(name, true, name === 'pede');
+      command('servidor');
+      yield* text('lançados');
+      if (said.endsWith('espera')) await Promise.race([interrupted, closing]);
+    } else if (word === 'termina') {
+      // Os subagentes terminam quando a resposta já acabou, e o Claude volta a falar sozinho.
+      setTimeout(() => {
+        for (const [id, { end }] of tasks) if (id.startsWith('a')) end('completed');
+        inbox.push({ content: 'eco continuei', alone: true });
+        arrived();
+      }, 20);
+      yield* text('vai terminar');
+    } else if (word === 'passos') {
+      // Entre uma ação e outra, lê o que chegou.
+      const id = randomUUID();
+      save('assistant', [{ type: 'tool_use', id, name: 'Bash', input: { command: 'um' } }]);
+      yield { type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'um' } }] }, parent_tool_use_id: null };
+      while (!inbox.length && !stopped) await wait(5);
+      yield result(id, 'saída de um');
+      for (const { uuid, content } of stopped ? [] : inbox.splice(0)) {
+        save('user', content);
+        uuids.push(uuid);
+        lifecycle(uuid, 'started');
+        yield* text(`li ${content}. `);
+      }
     } else if (word === 'demora') {
       yield* text('começou');
       await Promise.race([interrupted, closing]);
       stopped = true;
     }
-    if (stopped) result = { subtype: 'error_during_execution', is_error: true, errors: [] };
-    yield { type: 'result', ...result, session_id };
+    if (stopped) outcome = { subtype: 'error_during_execution', is_error: true, errors: [] };
+    yield { type: 'result', ...outcome, user_message_uuids: uuids, session_id };
+    for (const uuid of uuids ?? []) lifecycle(uuid, stopped ? 'cancelled' : 'completed');
+  }
+
+  async function receive() {
+    for await (const { uuid, message } of prompt) {
+      inbox.push({ uuid, content: message.content });
+      lifecycle(uuid, 'queued');
+      arrived();
+    }
+  }
+
+  async function work() {
+    while (!closed) {
+      const next = inbox.shift();
+      if (!next) {
+        await Promise.race([new Promise((done) => (arrived = done)), closing]);
+        continue;
+      }
+      lifecycle(next.uuid, 'started');
+      for await (const message of turn(next)) emit(message);
+    }
   }
 
   async function* run() {
-    const messages = prompt[Symbol.asyncIterator]();
-    while (!closed) {
-      const next = await Promise.race([messages.next(), closing.then(() => ({ done: true }))]);
-      if (next.done) return;
-      yield* turn(next.value.message.content);
+    let ended = false;
+    let failure;
+    receive();
+    work()
+      .catch((error) => (failure = error))
+      .finally(() => {
+        ended = true;
+        ring();
+      });
+    while (true) {
+      yield* out.splice(0);
+      if (out.length) continue;
+      if (failure) throw failure;
+      if (ended) return;
+      await new Promise((done) => (ring = done));
     }
   }
 
@@ -207,7 +383,17 @@ export function query({ prompt, options }) {
   const claude_code_version = program.endsWith('antigo') ? '2.0.0' : '9.0.0';
   return Object.assign(run(), {
     initializationResult: async () => ({ models, account, claude_code_version, ...catalog }),
-    interrupt: async () => interrupt(),
+    interrupt: async ({ cancelQueued = false } = {}) => {
+      const cancelled = cancelQueued ? inbox.map(({ uuid }) => uuid).filter(cancel) : [];
+      // Sem a opção, ele também encerra o que está em segundo plano.
+      for (const { background, end } of tasks.values()) {
+        if (!background || !options.perTaskStopAffordance) end('stopped');
+      }
+      interrupt();
+      return { still_queued: inbox.map(({ uuid }) => uuid), cancelled };
+    },
+    cancelAsyncMessage: async (uuid) => cancel(uuid),
+    stopTask: async (id) => tasks.get(id)?.end('stopped'),
     setModel: async (model) => void (state.model = model),
     setPermissionMode: async (asked) => {
       const allowed = asked !== 'bypassPermissions' || options.allowDangerouslySkipPermissions;

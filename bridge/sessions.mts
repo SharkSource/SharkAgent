@@ -4,6 +4,8 @@
 const FUNCTIONS = new Set([
   'listSessions',
   'getSessionMessages',
+  'getSubagentMessages',
+  'listSubagents',
   'renameSession',
   'forkSession',
   'archiveSession',

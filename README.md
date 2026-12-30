@@ -63,7 +63,7 @@ app/src/
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
 ├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas, voz
-├── ui/               janela: tema, navegação, conversa, listas e ajustes
+├── ui/               janela: tema, navegação, conversa, tarefas, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
 │   ├── model.rs      modelo de voz: texto em códigos, códigos em som
@@ -176,6 +176,7 @@ conversa da lateral, ou o botão direito nela, permite:
 - **Mover para projeto**: o agente passa a trabalhar na pasta escolhida, a partir da próxima
   mensagem. Nenhum arquivo é movido.
 - **Mover para a seção**: agrupa conversas na lateral com um nome seu.
+- **Exibição**: o quanto a conversa mostra (veja [O que o Claude está fazendo](#o-que-o-claude-está-fazendo)).
 - **Ramificar**: cria uma cópia, para seguir por outro caminho sem mudar a original.
 - **Abrir no terminal**: continua a conversa no Claude Code. Enquanto ela estiver lá, o app só a mostra,
   porque escrever nos dois lugares a dividiria em duas. Ao fechar o terminal, ela volta a ser daqui.
@@ -195,6 +196,32 @@ recolhida e, quando aberta, fica por cima da página.
 O `/resume` do terminal só lista as conversas que começaram nele. Para abrir lá uma que começou aqui, use
 **Abrir no terminal**. O Claude Code apaga sozinho as conversas antigas (veja `cleanupPeriodDays` na
 documentação dele).
+
+## O que o Claude está fazendo
+
+A conversa mostra tudo na ordem em que aconteceu. As ações seguidas ficam juntas em uma linha, como "Leu 3
+arquivos", que se abre com um clique. O raciocínio também é uma linha, "Pensou por 12 segundos"; ele vem do
+Claude Code como um resumo, em geral em inglês. `Ctrl+O`, ou **Exibição** no menu `…`, muda o quanto aparece
+naquela conversa:
+
+- **Resumido**: as respostas, com as ações e o raciocínio fechados.
+- **Raciocínio**: o mesmo, com o raciocínio aberto.
+- **Completo**: cada ação, com o que foi pedido e o que ela devolveu.
+
+De uma conversa longa aparece o final; **Mostrar o que veio antes**, no alto, traz o resto aos poucos.
+
+**Subagentes.** Cada um tem um cartão, com o que está fazendo e há quanto tempo. Abra-o para ver as ações e o
+relatório dele. **Parar** encerra só aquele.
+
+**Tarefas.** Quando há subagentes ou comandos em segundo plano, um botão no alto da conversa mostra quantos são
+e abre a lista, com a situação de cada um. Eles continuam depois da resposta, mesmo que você a interrompa, e
+enquanto durarem a conversa não muda de pasta nem vai para o terminal. Fechar o app encerra todos. Quando um
+termina, o Claude pode voltar a falar sozinho, e a conversa diz por quê.
+
+**Fila.** Dá para enviar mensagens enquanto o Claude trabalha. Elas ficam acima da caixa até ele as ler, em geral
+entre uma ação e outra. O X retira uma, que volta para a caixa; interromper a resposta devolve todas.
+
+Se o servidor falhar, o Claude Code tenta de novo, e a conversa mostra em que tentativa está.
 
 ## Comandos e citações
 

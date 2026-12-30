@@ -1,8 +1,8 @@
 //! Navegação: páginas, conversas fixadas, projetos e recentes.
 
 use super::theme::{BODY, Palette, glyph, icon, icon_button, line, text};
-use super::{Chat, Message};
-use crate::protocol::{ConversationItem, ItemChange};
+use super::{Chat, Message, chat::checked};
+use crate::protocol::{ConversationItem, Display, ItemChange};
 use crate::state::{MAX_FOLDERS, Page, Places, Project, ProjectChange, Signal, State, Target, same_folder};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_reactor::*;
@@ -388,6 +388,7 @@ pub fn project_menu(places: &Places, project: &Project, context: &ViewContext<Ch
 /// O que dá para fazer com uma conversa.
 pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &ViewContext<Chat>) -> Menu {
     const FOLDER: &str = "folder:";
+    const DISPLAY: &str = "display:";
     let others = places.folders.iter();
     let others = others.filter(|(folder, _)| !same_folder(folder, &item.work_dir));
     let others = others
@@ -415,6 +416,13 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
     ];
     // Só o Claude Code sabe continuar uma conversa, e as antigas não são dele.
     if !item.old {
+        let displays = Display::ALL.iter().enumerate().map(|(index, (display, name))| {
+            MenuItem::item(
+                format!("{DISPLAY}{index}"),
+                checked(name, *display == item.display),
+            )
+        });
+        items.push(MenuItem::submenu("display", "Exibição", displays));
         items.push(MenuItem::item("fork", "Ramificar"));
         if !item.outside {
             items.push(MenuItem::item("terminal", "Abrir no terminal"));
@@ -435,6 +443,15 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
         }
         if let Some(name) = key.strip_prefix(SECTION) {
             return Message::Change(id, ItemChange::Section(name.to_owned()));
+        }
+        if let Some(index) = key.strip_prefix(DISPLAY) {
+            let display = index
+                .parse()
+                .ok()
+                .and_then(|index: usize| Display::ALL.get(index));
+            return display.map_or(Message::Nothing, |(display, _)| {
+                Message::Change(id, ItemChange::Display(*display))
+            });
         }
         match key {
             "unread" => Message::Change(id, ItemChange::Unread(!item.unread)),

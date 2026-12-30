@@ -69,6 +69,8 @@ Regras para todas as etapas:
 - **Depende de:** etapa 4.
 - **Conferir:** pedir dois subagentes e um comando em segundo plano. Interromper a resposta e ver que continuam. Parar um só.
 - **Pronto:** uma conversa longa do terminal, aberta no app, mostra tudo na ordem certa e rola sem travar.
+- **Escolhas do usuário (30/12/2026):** o raciocínio é uma linha que se abre ("Pensou por 12 segundos"); cada subagente tem um cartão, com **Parar**; as mensagens na fila ficam acima da caixa, com um X; as tarefas ficam em um botão no alto da conversa, com uma lista.
+- **Situação:** feita em 30/12/2026. Conferido com o Claude Code: com dois subagentes e um comando em segundo plano, interromper a resposta não encerra nenhum, e parar um só deixa os outros; uma mensagem enviada durante uma ação é lida logo depois dela, e a retirada não chega ao Claude. Uma conversa fictícia de 3.000 mensagens abre em 0,6 s e rola sem travar: aparecem as 60 partes finais, e as anteriores vêm a pedido.
 
 ## Etapa 6B — Visor
 

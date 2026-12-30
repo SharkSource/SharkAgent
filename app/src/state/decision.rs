@@ -58,8 +58,8 @@ pub struct Permission {
     pub choice: Option<usize>,
     /// O que fazer em vez da ação, ou o que mudar no plano.
     pub note: String,
-    /// Posição da ação em `Conversation::entries`.
-    pub(super) entry: Option<usize>,
+    /// `Call::id` da ação.
+    pub(super) call: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -374,7 +374,7 @@ impl State {
             Answer::Answers(answers) => answers.clone(),
             _ => Answers::new(),
         };
-        conversation.settle(permission.entry, answer.is_denied(), &answers);
+        conversation.settle(&permission.call, answer.is_denied(), &answers);
         vec![Command::PermissionResponse {
             session_id: conversation.item.session_id.clone(),
             id: permission.id,

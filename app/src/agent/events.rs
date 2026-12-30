@@ -1,10 +1,11 @@
 //! O que uma conversa com o Claude emite, os pedidos de permissão em aberto e o aviso de parar.
 
-use crate::protocol::{Answer, Answers, Catalog, Limit, Status, Terms};
+use crate::protocol::{Answer, Answers, Call, Catalog, HistoryEntry, Limit, Status, Task, Terms};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
 
 /// O host acrescenta a conversa a que pertence.
@@ -14,16 +15,27 @@ pub enum AgentEvent {
         model: String,
     },
     TextDelta(String),
-    ToolUse {
-        name: String,
-        input: Value,
+    Thinking {
+        text: String,
+        seconds: Option<u64>,
     },
-    PermissionRequest {
+    ToolUse(Call),
+    ToolResult {
         id: String,
-        tool: String,
-        input: Value,
-        terms: Terms,
+        output: String,
+        failed: bool,
     },
+    /// O que um subagente disse ou fez.
+    Inside {
+        call: String,
+        entry: HistoryEntry,
+    },
+    Task(Task),
+    /// Começou a ler a mensagem ou, sem nenhuma, a responder sozinho.
+    Reading(Option<String>),
+    /// A mensagem saiu da fila sem ser lida.
+    Withdrawn(String),
+    PermissionRequest(Request),
     PermissionClosed {
         id: String,
         denied: bool,
@@ -64,10 +76,26 @@ impl Cancel {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub id: String,
+    /// `Call::id` da ação.
+    pub call: String,
+    pub tool: String,
+    pub input: Value,
+    pub terms: Terms,
+}
+
 /// Pedidos de permissão em aberto.
 pub struct PermissionGate {
     emit: Emit,
-    waiting: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
+    waiting: Mutex<HashMap<String, Waiting>>,
+}
+
+struct Waiting {
+    reply: oneshot::Sender<Reply>,
+    /// O subagente que pediu, se foi um.
+    helper: Option<String>,
 }
 
 /// Ausente se quem pediu não precisa mais da resposta.
@@ -100,21 +128,17 @@ impl PermissionGate {
         }
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Reply>>> {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, Waiting>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Pergunta ao usuário. Vale já ao voltar: o pedido pode ser retirado antes de alguém
     /// começar a esperar a resposta. Precisa ser seguida de `wait`.
-    pub fn ask(&self, id: String, tool: String, input: Value, terms: Terms) -> oneshot::Receiver<Reply> {
-        let (sender, answer) = oneshot::channel();
-        self.waiting().insert(id.clone(), sender);
-        (self.emit)(AgentEvent::PermissionRequest {
-            id,
-            tool,
-            input,
-            terms,
-        });
+    pub fn ask(&self, request: Request, helper: Option<String>) -> oneshot::Receiver<Reply> {
+        let (reply, answer) = oneshot::channel();
+        self.waiting()
+            .insert(request.id.clone(), Waiting { reply, helper });
+        (self.emit)(AgentEvent::PermissionRequest(request));
         answer
     }
 
@@ -145,15 +169,28 @@ impl PermissionGate {
     }
 
     fn close(&self, id: &str, reply: Reply) {
-        let sender = self.waiting().remove(id);
-        if let Some(sender) = sender {
-            _ = sender.send(reply);
+        let waiting = self.waiting().remove(id);
+        if let Some(waiting) = waiting {
+            _ = waiting.reply.send(reply);
         }
+    }
+
+    /// Os que seguram a resposta; os de subagentes em segundo plano continuam valendo.
+    pub fn deny_awaited(&self, background: &[String]) {
+        let stays = |helper: &String| background.contains(helper);
+        self.waiting()
+            .retain(|_, waiting| waiting.helper.as_ref().is_some_and(stays));
     }
 
     pub fn deny_all(&self) {
         self.waiting().clear();
     }
+}
+
+/// Milissegundos desde 1970.
+pub fn now() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| time.as_millis() as u64)
 }
 
 /// UUID v4. Identifica conversas e pedidos; não serve como segredo.

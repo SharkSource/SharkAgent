@@ -8,7 +8,10 @@ use super::config::Paths;
 use super::disk;
 use super::log::log;
 use super::store::{CLAUDE, Conversation};
-use crate::protocol::{Answers, ConversationItem, HistoryEntry, Mode, PLAN, QUESTIONS, Status, keep_answers};
+use crate::protocol::{
+    Answers, Call, ConversationItem, Display, HistoryEntry, Mode, PLAN, QUESTIONS, Status, find_call,
+    keep_answers, opens_helper,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,10 +29,13 @@ pub const DENIED: &str = "O usuário negou esta ação.";
 /// O mesmo, para um plano e para perguntas.
 pub const PLAN_DENIED: &str = "O usuário não aprovou o plano.";
 pub const UNANSWERED: &str = "O usuário preferiu não responder.";
+/// Quanto guardar do que uma ação devolveu, em letras: o começo e o fim.
+const MAX_OUTPUT: usize = 20_000;
 /// No lugar do resumo, que é longo e escrito para o Claude.
 pub const COMPACTED: &str = "O Claude Code resumiu a conversa até aqui";
 /// O mesmo, no terminal.
 const DENIED_THERE: &str = "The user doesn't want to";
+const INTERRUPTED: &str = "[Request interrupted by user";
 
 /// O que o app sabe de uma conversa e o Claude Code não guarda.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +65,8 @@ pub struct Mark {
     /// O último modo; "Sem perguntas" nunca fica aqui.
     #[serde(skip_serializing_if = "Mode::is_manual")]
     pub mode: Mode,
+    #[serde(skip_serializing_if = "Display::is_brief")]
+    pub display: Display,
     /// Nome dado em uma versão 1.x. Vale enquanto o Claude Code não tiver um.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -161,6 +169,7 @@ impl Sessions {
             archived: known.archived,
             unread: mark.unread,
             automatic: known.automatic && !mark.used,
+            display: mark.display,
             updated_at: known.updated_at,
             ..ConversationItem::default()
         })
@@ -355,15 +364,17 @@ struct History {
 
 /// As mensagens do Claude Code no formato do app.
 fn history(messages: &[Value]) -> History {
+    let messages = messages
+        .iter()
+        // O que um subagente fez é lido à parte, por `helper`.
+        .filter(|message| message["parent_tool_use_id"].is_null());
+    translate(messages)
+}
+
+fn translate<'a>(messages: impl Iterator<Item = &'a Value>) -> History {
     let mut entries: Vec<HistoryEntry> = Vec::new();
     let mut model = String::new();
-    // De cada ação, a posição dela: o resultado vem depois e diz se foi negada.
-    let mut steps: HashMap<String, usize> = HashMap::new();
     for message in messages {
-        // O que um subagente fez não faz parte da conversa com o usuário.
-        if !message["parent_tool_use_id"].is_null() {
-            continue;
-        }
         if message["isCompactSummary"] == true {
             entries.push(notice(COMPACTED));
             continue;
@@ -386,13 +397,31 @@ fn history(messages: &[Value]) -> History {
             for mut block in blocks {
                 match block["type"].as_str().unwrap_or_default() {
                     "text" => answer(&mut entries, block["text"].as_str().unwrap_or_default(), made_up),
-                    "tool_use" => {
-                        steps.insert(text(&block["id"]), entries.len());
-                        entries.push(HistoryEntry::Tool {
-                            name: text(&block["name"]),
-                            input: block["input"].take(),
-                            denied: false,
+                    // Vazio quando o Claude Code não foi aberto para mostrá-lo.
+                    "thinking"
+                        if block["thinking"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty()) =>
+                    {
+                        entries.push(HistoryEntry::Thinking {
+                            text: text(&block["thinking"]),
+                            seconds: None,
                         });
+                    }
+                    "tool_use" => {
+                        let (id, name) = (text(&block["id"]), text(&block["name"]));
+                        entries.push(HistoryEntry::Tool(Call {
+                            // Nem todo subagente diz qual é o dele; `helper` então o procura.
+                            helper: if opens_helper(&name) {
+                                id.clone()
+                            } else {
+                                String::new()
+                            },
+                            id,
+                            name,
+                            input: block["input"].take(),
+                            ..Call::default()
+                        }));
                     }
                     _ => {}
                 }
@@ -409,19 +438,18 @@ fn history(messages: &[Value]) -> History {
                 "text" => said.push(text(&block["text"])),
                 "image" => images += 1,
                 "tool_result" => {
-                    let step = steps.get(block["tool_use_id"].as_str().unwrap_or_default());
-                    if let Some(HistoryEntry::Tool { name, input, denied }) =
-                        step.and_then(|step| entries.get_mut(*step))
-                    {
+                    let id = block["tool_use_id"].as_str().unwrap_or_default();
+                    if let Some(call) = find_call(&mut entries, id) {
                         let failed = block["is_error"] == true;
                         let result = result_text(&block["content"]);
-                        let asked = name == QUESTIONS;
+                        let asked = call.name == QUESTIONS;
                         // Estas duas só terminam bem com o sim do usuário.
-                        *denied = failed && (asked || name == PLAN || refused(result));
+                        call.denied = failed && (asked || call.name == PLAN || refused(result));
                         if asked && !failed {
-                            let answers = read_answers(&input["questions"], result);
-                            keep_answers(input, &answers);
+                            let answers = read_answers(&call.input["questions"], result);
+                            keep_answers(&mut call.input, &answers);
                         }
+                        finish(call, output(&block["content"]), failed);
                     }
                 }
                 _ => {}
@@ -430,6 +458,100 @@ fn history(messages: &[Value]) -> History {
         entries.extend(said_by_user(&said.join("\n\n"), images));
     }
     History { entries, model }
+}
+
+/// O que fez um subagente. `helper` é o identificador dele ou, sem um, o da ação que o abriu.
+pub async fn helper(link: &Link, session: &str, call: &str, helper: &str) -> Result<Vec<HistoryEntry>> {
+    let read = async |id: &str| link.sessions("getSubagentMessages", json!([session, id])).await;
+    let messages = if helper == call {
+        let all = link.sessions("listSubagents", json!([session])).await?;
+        let mut found = Value::Null;
+        for id in all.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let messages = read(id).await?;
+            if messages[0]["parent_tool_use_id"] == call {
+                found = messages;
+                break;
+            }
+        }
+        found
+    } else {
+        read(helper).await?
+    };
+    let mut entries = translate(messages.as_array().into_iter().flatten()).entries;
+    // A primeira mensagem é o pedido, que já está na ação.
+    if matches!(entries.first(), Some(HistoryEntry::User { .. })) {
+        entries.remove(0);
+    }
+    Ok(entries)
+}
+
+/// Guarda o que a ação devolveu.
+pub fn finish(call: &mut Call, output: String, failed: bool) {
+    call.failed = failed && !call.denied;
+    if call.denied {
+        return;
+    }
+    call.output = output;
+    if opens_helper(&call.name) {
+        let (report, helper) = read_report(&call.output);
+        call.output = report;
+        // Já se sabe o que ele fez quando o app acompanhou.
+        if let Some(helper) = helper.filter(|_| call.inside.is_empty()) {
+            call.helper = helper;
+        }
+    }
+}
+
+/// O que um subagente respondeu e o identificador dele, do texto que o Claude Code monta.
+fn read_report(text: &str) -> (String, Option<String>) {
+    let helper = text.split_once("agentId: ").map(|(_, rest)| {
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric());
+        rest[..end.unwrap_or(rest.len())].to_owned()
+    });
+    // O que está em segundo plano só começou.
+    if text.starts_with("Async agent launched") {
+        return (String::new(), helper);
+    }
+    let framed = text.split_once("The report follows:\n");
+    let (_, report) = framed.unwrap_or(("", text));
+    let report = report.split("\nagentId: ").next().unwrap_or_default();
+    let lines = report.lines().map(|line| match framed {
+        Some(_) => line.strip_prefix("  ").unwrap_or(line),
+        None => line,
+    });
+    (lines.collect::<Vec<_>>().join("\n").trim().to_owned(), helper)
+}
+
+/// O que uma ação devolveu, como texto e sem o que não interessa a quem lê.
+pub fn output(result: &Value) -> String {
+    if is_interrupted(result) {
+        return "Interrompida".into();
+    }
+    let text = match result {
+        Value::Array(blocks) => {
+            let blocks = blocks.iter().map(|block| match block["type"].as_str() {
+                Some("image") => "(imagem)",
+                _ => block["text"].as_str().unwrap_or_default(),
+            });
+            blocks.collect::<Vec<_>>().join("\n")
+        }
+        _ => result.as_str().unwrap_or_default().to_owned(),
+    };
+    let text = without_colors(&without_reminders(&text));
+    let count = text.chars().count();
+    if count <= MAX_OUTPUT {
+        return text;
+    }
+    let half = MAX_OUTPUT / 2;
+    let start: String = text.chars().take(half).collect();
+    let end: String = text.chars().skip(count - half).collect();
+    format!("{start}\n… {} letras não mostradas …\n{end}", count - 2 * half)
+}
+
+/// A ação parou no meio porque alguém mandou.
+pub fn is_interrupted(result: &Value) -> bool {
+    let result = result_text(result);
+    refused(result) || result.starts_with(INTERRUPTED)
 }
 
 fn text(value: &Value) -> String {
@@ -496,7 +618,7 @@ fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 fn said_by_user(text: &str, images: usize) -> Option<HistoryEntry> {
     let text = without_reminders(text);
     let text = text.trim();
-    if text.starts_with("[Request interrupted by user") {
+    if text.starts_with(INTERRUPTED) {
         return Some(notice("Resposta interrompida"));
     }
     let user = |text: String, files| Some(HistoryEntry::User { text, files });
@@ -585,6 +707,7 @@ mod tests {
         let messages = json!([
             said(json!("arrume o teste<system-reminder>\nnão mostrar</system-reminder>")),
             answered(json!([{ "type": "thinking", "thinking": "x" }])),
+            answered(json!([{ "type": "thinking", "thinking": "" }])),
             answered(json!([{ "type": "text", "text": "Vou ver." }])),
             answered(json!([
                 { "type": "tool_use", "id": "1", "name": "Bash", "input": { "command": "a" } },
@@ -614,17 +737,27 @@ mod tests {
             answered(json!([{ "type": "text", "text": "um" }])),
             answered(json!([{ "type": "text", "text": "dois" }])),
         ]);
-        let step = |command: &str, denied| HistoryEntry::Tool {
-            name: "Bash".into(),
-            input: json!({ "command": command }),
-            denied,
+        let step = |id: &str, command: &str, output: &str| {
+            HistoryEntry::Tool(Call {
+                id: id.into(),
+                name: "Bash".into(),
+                input: json!({ "command": command }),
+                denied: output.is_empty(),
+                failed: !output.is_empty(),
+                output: output.into(),
+                ..Call::default()
+            })
         };
         let expected = [
             user("arrume o teste", &[]),
+            HistoryEntry::Thinking {
+                text: "x".into(),
+                seconds: None,
+            },
             agent("Vou ver."),
-            step("a", false),
-            step("b", true),
-            step("c", true),
+            step("1", "a", "erro 1"),
+            step("2", "b", ""),
+            step("3", "c", ""),
             notice("Resposta interrompida"),
             notice("O Claude Code resumiu a conversa até aqui"),
             user("/compact", &[]),
@@ -639,6 +772,30 @@ mod tests {
             agent("um\n\ndois"),
         ];
         assert_eq!(read(messages), expected);
+    }
+
+    #[test]
+    fn a_subagent_keeps_only_its_report() {
+        let framed = "[Subagent hand-back] The text below… The report follows:\n  # Fim\n    x\nagentId: a1b2 (use SendMessage)";
+        let id = Some("a1b2".to_owned());
+        assert_eq!(read_report(framed), ("# Fim\n  x".into(), id.clone()));
+        let started = "Async agent launched successfully.\nagentId: a1b2 (internal ID)";
+        assert_eq!(read_report(started), (String::new(), id));
+        assert_eq!(read_report("só um texto"), ("só um texto".into(), None));
+    }
+
+    #[test]
+    fn outputs_are_readable_and_not_endless() {
+        let blocks = json!([{ "type": "text", "text": "a\u{1b}[1mb\u{1b}[0m" }, { "type": "image" }]);
+        assert_eq!(output(&blocks), "ab\n(imagem)");
+        assert_eq!(output(&json!("[Request interrupted by user]")), "Interrompida");
+        let long = output(&json!(format!("início{}fim", "é".repeat(MAX_OUTPUT))));
+        assert!(long.starts_with("início") && long.ends_with("fim"));
+        assert!(
+            long.contains("… 9 letras não mostradas …"),
+            "{}",
+            &long[long.len() / 2..]
+        );
     }
 
     #[test]

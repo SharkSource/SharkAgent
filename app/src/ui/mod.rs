@@ -13,6 +13,7 @@ mod sidebar;
 mod speech;
 mod tabs;
 mod theme;
+mod work;
 
 use crate::agent::config::{self, Paths};
 use crate::agent::servers;
@@ -292,7 +293,12 @@ impl Component for Chat {
         // Estes botões somem com o clique, e o foco iria parar em outro controle.
         let vanishing = matches!(
             message,
-            Message::Stop | Message::Decide(..) | Message::Confirm | Message::Respond(_) | Message::Decline
+            Message::Stop
+                | Message::Withdraw(_)
+                | Message::Decide(..)
+                | Message::Confirm
+                | Message::Respond(_)
+                | Message::Decline
         );
         let asked = deciding(&self.state);
         let state = &mut self.state;
@@ -399,6 +405,10 @@ impl Component for Chat {
                 commands
             }
             Message::Stop => state.stop(),
+            Message::StopTask(id) => state.stop_task(id),
+            Message::Withdraw(id) => state.withdraw(id),
+            Message::OpenHelper(call) => state.open_helper(&call),
+            Message::NextDisplay => state.next_display(),
             Message::Decide(id, reply) => state.decide(&id, reply),
             Message::Confirm => state.confirm(),
             Message::Respond(id) => state.respond(&id),
@@ -630,6 +640,8 @@ impl Component for Chat {
                 let message = match info.key {
                     VirtualKey::W if control && !back => Message::CloseTab(None),
                     VirtualKey::TAB if control => Message::NextTab(back),
+                    // O windows-reactor não tem o O entre os atalhos.
+                    VirtualKey::O if control && !back => Message::NextDisplay,
                     _ => return false,
                 };
                 sender.send(message)

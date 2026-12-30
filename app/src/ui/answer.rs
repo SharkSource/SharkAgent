@@ -319,44 +319,51 @@ impl Component for Steps {
     fn view(&self, input: &StepsInput, context: &mut ViewContext<Self>) -> View {
         let palette = &input.palette;
         let open = self.open.unwrap_or(input.live);
-        let arrow = if open { glyph::EXPANDED } else { glyph::COLLAPSED };
-        let summary = summary(&input.actions);
-        let header = quiet_button()
-            .automation_name(&summary)
-            .margin(Thickness::new(-8.0, 0.0, 0.0, 0.0))
-            .on_click(context.message(!open))
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children((
-                        text(summary, BODY, palette.secondary),
-                        icon(arrow, palette.secondary).font_size(12.0),
-                    )),
-            );
+        let header = fold(&summary(&input.actions), open, palette).on_click(context.message(!open));
         let mut parts = vec![keyed("header", header)];
         if open {
             let rows = input.actions.iter().enumerate();
             let rows = rows.map(|(index, (action, stage))| keyed(index, step(action, *stage, palette)));
-            parts.push(keyed(
-                "steps",
-                Border::new()
-                    .border_brush(palette.hairline)
-                    .border_thickness(Thickness::new(1.0, 0.0, 0.0, 0.0))
-                    .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
-                    .padding(Thickness::new(16.0, 0.0, 0.0, 0.0))
-                    .content(StackPanel::new().spacing(4.0).keyed_children(rows)),
-            ));
+            let rows = StackPanel::new().spacing(4.0).keyed_children(rows);
+            parts.push(keyed("steps", inset(rows, palette)));
         }
         StackPanel::new().spacing(4.0).keyed_children(parts).into()
     }
 }
 
-fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
+/// Linha que abre e fecha o que vem embaixo dela.
+pub fn fold(title: &str, open: bool, palette: &Palette) -> Button {
+    let arrow = if open { glyph::EXPANDED } else { glyph::COLLAPSED };
+    quiet_button()
+        .automation_name(title)
+        .margin(Thickness::new(-8.0, 0.0, 0.0, 0.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children((
+                    text(title, BODY, palette.secondary),
+                    icon(arrow, palette.secondary).font_size(12.0),
+                )),
+        )
+}
+
+/// O que uma dessas linhas abre, com um traço à esquerda.
+pub fn inset(content: impl Into<View>, palette: &Palette) -> Border {
+    Border::new()
+        .border_brush(palette.hairline)
+        .border_thickness(Thickness::new(1.0, 0.0, 0.0, 0.0))
+        .margin(Thickness::new(7.0, 0.0, 0.0, 0.0))
+        .padding(Thickness::new(16.0, 0.0, 0.0, 0.0))
+        .content(content)
+}
+
+pub fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
     let end: View = match stage {
         Stage::Done => counts(action, palette).into(),
         Stage::Waiting => text("Aguardando", CAPTION, palette.secondary).into(),
         Stage::Denied => text("Negada", CAPTION, palette.removed).into(),
+        Stage::Failed => text("Falhou", CAPTION, palette.removed).into(),
     };
     Grid::new()
         .height(28.0)
@@ -440,6 +447,7 @@ fn summary(actions: &[(Rc<Action>, Stage)]) -> String {
     let pending = [
         (Stage::Waiting, "ação aguarda", "ações aguardam", "sua permissão"),
         (Stage::Denied, "ação negada", "ações negadas", ""),
+        (Stage::Failed, "ação falhou", "ações falharam", ""),
     ];
     let pending = pending.into_iter().filter_map(|(stage, one, many, rest)| {
         let count = actions.iter().filter(|(_, other)| *other == stage).count();

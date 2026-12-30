@@ -13,20 +13,20 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
-use crate::action::Stage;
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
     Account, Catalog, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Mode,
-    Plugin, Server, Skill, Status,
+    Plugin, Server, Skill, Status, replaces,
 };
 use crate::settings::ProjectMark;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::Instant;
 
 pub use account::remaining;
 pub use commands::style_name;
-pub use conversation::{Conversation, Entry, Said, Signal, Step};
+pub use conversation::{Conversation, Entry, Helper, Said, Signal, Step};
+use conversation::{INTERRUPTED, shown};
 pub use decision::{Form, Kind, MODES, Permission, Reply, Row, place_name};
 use draft::{Cited, append, cited, title};
 pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
@@ -276,7 +276,7 @@ impl State {
             Page::New => self.starting.is_none() && !self.draft.is_empty() && self.selected_model().is_some(),
             Page::Conversation(_) => self
                 .current()
-                .is_some_and(|c| c.can_write() && !c.busy && !c.draft.is_empty()),
+                .is_some_and(|c| c.can_write() && !c.draft.is_empty()),
             _ => false,
         }
     }
@@ -420,6 +420,13 @@ impl State {
             }
             Event::Notice { session_id, text } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
+                    let last = match conversation.entries.last() {
+                        Some(Entry::Notice(text)) => Some(text.as_str()),
+                        _ => None,
+                    };
+                    if replaces(&text, last) {
+                        conversation.entries.pop();
+                    }
                     conversation.entries.push(Entry::Notice(text));
                 }
             }
@@ -476,25 +483,80 @@ impl State {
                     }
                 }
             }
-            Event::ToolUse {
+            Event::Thinking {
                 session_id,
-                name,
-                input,
+                text,
+                seconds,
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    let step = Step::new(name, input, &conversation.item.work_dir, Stage::Done);
-                    conversation.entries.push(Entry::Tool(step));
+                    conversation.think(&text, seconds);
+                }
+            }
+            Event::ToolUse { session_id, call } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.act(call);
+                }
+            }
+            Event::ToolResult {
+                session_id,
+                id,
+                output,
+                failed,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.finish(&id, output, failed);
+                }
+            }
+            Event::Inside {
+                session_id,
+                call,
+                entry,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.act_inside(&call, entry);
+                }
+            }
+            Event::Helper {
+                session_id,
+                call,
+                entries,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.fill_helper(&call, entries);
+                }
+            }
+            Event::Task { session_id, task } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    task.keep(&mut conversation.tasks);
+                }
+            }
+            Event::Reading { session_id, id } => {
+                let Some(conversation) = self.open.get_mut(&session_id) else {
+                    return Vec::new();
+                };
+                let starts = !conversation.busy;
+                conversation.read(id.as_deref());
+                // Ninguém pediu esta resposta agora, mas ela também é lida em voz alta.
+                let shown = self.page == Page::Conversation(session_id);
+                if starts && shown && self.reading.is_none() {
+                    self.read_along();
+                }
+            }
+            Event::Withdrawn { session_id, id } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.withdraw(&id);
                 }
             }
             Event::PermissionRequest {
                 session_id,
                 id,
+                call,
                 tool,
                 input,
                 terms,
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.ask(id, &tool, &input, &terms);
+                    conversation.ask(id, call, &tool, &input, &terms);
                 }
             }
             Event::PermissionClosed {
@@ -509,11 +571,10 @@ impl State {
             }
             Event::TurnEnd { session_id, ok } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.stop_waiting();
+                    // Os pedidos que ficam são de subagentes que continuam em segundo plano.
+                    conversation.busy = false;
                     if !ok && !matches!(conversation.entries.last(), Some(Entry::Error(_))) {
-                        conversation
-                            .entries
-                            .push(Entry::Notice("Resposta interrompida".into()));
+                        conversation.entries.push(Entry::Notice(INTERRUPTED.into()));
                     }
                 }
                 let this = |reading: &Reading| reading.live && reading.session_id == session_id;
@@ -549,7 +610,7 @@ impl State {
                 self.give_back();
                 self.talk = None;
                 for conversation in self.open.values_mut() {
-                    conversation.stop_waiting();
+                    conversation.abandon();
                 }
             }
         }
@@ -575,16 +636,8 @@ impl State {
         entries: Vec<HistoryEntry>,
         status: Status,
     ) {
-        let entries = entries.into_iter().map(|entry| match entry {
-            HistoryEntry::User { text, files } => Entry::User { text, files },
-            HistoryEntry::Agent { text } => Entry::Agent(text),
-            HistoryEntry::Error { text } => Entry::Error(text),
-            HistoryEntry::Notice { text } => Entry::Notice(text),
-            HistoryEntry::Tool { name, input, denied } => {
-                let stage = if denied { Stage::Denied } else { Stage::Done };
-                Entry::Tool(Step::new(name, input, &item.work_dir, stage))
-            }
-        });
+        let work_dir = item.work_dir.clone();
+        let entries = entries.into_iter().map(|entry| shown(entry, &work_dir));
         match self.open.get_mut(&item.session_id) {
             // Já aberta nesta execução: o que está na tela tem também os avisos.
             Some(conversation) if !conversation.outdated => {
@@ -597,20 +650,10 @@ impl State {
                 (conversation.item, conversation.outdated) = (item, false);
             }
             None => {
-                let entries = entries.collect();
-                let conversation = Conversation {
-                    active_model: item.model.clone(),
-                    status,
-                    entries,
-                    permissions: VecDeque::new(),
-                    front_since: Instant::now(),
-                    busy,
-                    draft: Draft::default(),
-                    outdated: false,
-                    item,
-                };
-                self.open
-                    .insert(conversation.item.session_id.clone(), conversation);
+                let session_id = item.session_id.clone();
+                let mut conversation = Conversation::new(item, status, entries.collect());
+                conversation.busy = busy;
+                self.open.insert(session_id, conversation);
             }
         }
     }
@@ -623,29 +666,21 @@ impl State {
         let Some(message) = self.starting.take() else {
             return Vec::new();
         };
-        let mut conversation = Conversation {
-            item: ConversationItem {
-                session_id: session_id.clone(),
-                title: title(&message),
-                model: model.clone(),
-                work_dir: self.work_dir.trim().to_owned(),
-                ..ConversationItem::default()
-            },
-            active_model: model,
-            status: Status {
-                effort: self.effort.clone(),
-                mode: self.mode,
-                style: self.style.take(),
-                fast: std::mem::take(&mut self.fast),
-                ..Status::default()
-            },
-            entries: Vec::new(),
-            permissions: VecDeque::new(),
-            front_since: Instant::now(),
-            busy: false,
-            draft: Draft::default(),
-            outdated: false,
+        let item = ConversationItem {
+            session_id: session_id.clone(),
+            title: title(&message),
+            model,
+            work_dir: self.work_dir.trim().to_owned(),
+            ..ConversationItem::default()
         };
+        let status = Status {
+            effort: self.effort.clone(),
+            mode: self.mode,
+            style: self.style.take(),
+            fast: std::mem::take(&mut self.fast),
+            ..Status::default()
+        };
+        let mut conversation = Conversation::new(item, status, Vec::new());
         if self.mode == Mode::Unasked {
             // Vale só para esta conversa.
             self.mode = Mode::Manual;

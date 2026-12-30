@@ -4,7 +4,7 @@ use super::disk;
 use super::secrets::redact;
 use super::store::Conversation;
 use crate::action;
-use crate::protocol::{HistoryEntry, PLAN, QUESTIONS};
+use crate::protocol::{Call, HistoryEntry, PLAN, QUESTIONS};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -45,9 +45,16 @@ fn markdown(conversation: &Conversation) -> String {
                 ("Você", text.chain(files).collect::<Vec<_>>().join("\n\n"))
             }
             HistoryEntry::Agent { text } => ("Claude", text.clone()),
-            HistoryEntry::Tool { name, input, denied } => {
+            // Como na tela, só um resumo; não faz parte da resposta.
+            HistoryEntry::Thinking { .. } => continue,
+            HistoryEntry::Tool(call) => {
+                let Call { name, input, .. } = call;
                 let action = action::describe(name, input, &item.work_dir);
-                let denied = if *denied { " (negado)" } else { "" };
+                let denied = match call {
+                    Call { denied: true, .. } => " (negado)",
+                    Call { failed: true, .. } => " (falhou)",
+                    _ => "",
+                };
                 let text = format!("{} {}", action.verb, action.target.replace('\n', " "));
                 let said = said(name, input).map(|said| format!("\n\n{said}"));
                 let said = said.unwrap_or_default();

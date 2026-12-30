@@ -17,6 +17,7 @@ type Request = {
   options?: Record<string, unknown>;
   apiKey?: string;
   content?: unknown;
+  uuid?: string;
   ask?: string;
   result?: unknown;
   method?: string;
@@ -56,7 +57,7 @@ async function handle(request: Request): Promise<unknown> {
   }
   switch (request.type) {
     case 'send':
-      return chat.send(request.content);
+      return chat.send(request.content, request.uuid);
     case 'answer':
       return chat.answer(request.ask!, request.result);
     case 'call':

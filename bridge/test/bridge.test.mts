@@ -102,7 +102,7 @@ test('a permissão vai ao app e volta', limit, async () => {
   bridge.tell({ type: 'send', chat: 'a', content: 'grava' });
   const { ask, tool, input, details } = await bridge.next((m) => m.type === 'ask');
   assert.deepEqual([tool, input], ['Write', { file_path: 'a.txt' }]);
-  assert.deepEqual(details, { toolUseID: 't1' });
+  assert.equal(typeof details.toolUseID, 'string');
   bridge.tell({ type: 'answer', chat: 'a', ask, result: { behavior: 'allow' } });
   assert.equal(await bridge.text('a'), 'permitido');
 
@@ -130,7 +130,7 @@ test('lista e muda as conversas guardadas', limit, async () => {
   const call = async (method: string, ...args: unknown[]) => bridge.request({ type: 'sessions', method, args });
   await bridge.start('guardada', { cwd: 'C:/projeto' });
   bridge.tell({ type: 'send', chat: 'guardada', content: 'eco oi' });
-  await bridge.text('guardada');
+  assert.equal(await bridge.text('guardada'), 'oi');
   await call('renameSession', 'guardada', 'nome');
   const { result } = await call('listSessions', { includeProgrammatic: true });
   const found = result.find((info: any) => info.sessionId === 'guardada');
@@ -156,5 +156,22 @@ test('sai junto com o app, mesmo no meio de uma resposta', limit, async () => {
   await bridge.start('a');
   bridge.tell({ type: 'send', chat: 'a', content: 'demora' });
   assert.equal(await bridge.text('a'), 'começou');
+  await bridge.leave();
+});
+
+test('a mensagem espera na fila e pode ser retirada', limit, async () => {
+  const bridge = new Bridge();
+  await bridge.start('a', { perTaskStopAffordance: true });
+  const state = (uuid: string, state: string) =>
+    bridge.next((m) => m.message?.type === 'command_lifecycle' && m.message.command_uuid === uuid && m.message.state === state);
+  bridge.tell({ type: 'send', chat: 'a', content: 'demora', uuid: 'um' });
+  await state('um', 'started');
+  bridge.tell({ type: 'send', chat: 'a', content: 'eco dois', uuid: 'dois' });
+  await state('dois', 'queued');
+  const call = (method: string, ...args: unknown[]) => bridge.request({ type: 'call', chat: 'a', method, args });
+  assert.equal((await call('withdraw', 'dois')).result, true);
+  assert.equal((await call('withdraw', 'dois')).result, false);
+  await call('interrupt', { cancelQueued: true });
+  await state('um', 'cancelled');
   await bridge.leave();
 });

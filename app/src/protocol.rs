@@ -119,8 +119,11 @@ pub enum Command {
         work_dir: String,
         trusted: bool,
     },
+    /// Durante uma resposta, espera a vez; `Event::Reading` diz quando ela chega.
     UserMessage {
         session_id: String,
+        /// Um UUID.
+        id: String,
         text: String,
         /// Caminhos dos anexos.
         files: Vec<String>,
@@ -130,8 +133,26 @@ pub enum Command {
         id: String,
         answer: Answer,
     },
+    /// Para a resposta. As mensagens na fila voltam por `Event::Withdrawn`, e o que está em
+    /// segundo plano continua.
     Interrupt {
         session_id: String,
+    },
+    /// Tira uma mensagem da fila, se ainda der tempo.
+    Withdraw {
+        session_id: String,
+        id: String,
+    },
+    /// Para uma só tarefa.
+    StopTask {
+        session_id: String,
+        id: String,
+    },
+    /// Lê o que fez um subagente de uma conversa antiga: `Call::id` e `Call::helper`.
+    ReadHelper {
+        session_id: String,
+        call: String,
+        helper: String,
     },
 }
 
@@ -156,6 +177,7 @@ pub enum ItemChange {
     Section(String),
     /// Pasta em que o agente passa a trabalhar.
     Move(String),
+    Display(Display),
 }
 
 impl ItemChange {
@@ -167,6 +189,7 @@ impl ItemChange {
             Self::Archive(on) => item.archived = *on,
             Self::Section(name) => item.section.clone_from(name),
             Self::Move(folder) => item.work_dir.clone_from(folder),
+            Self::Display(display) => item.display = *display,
         }
     }
 }
@@ -371,6 +394,8 @@ pub struct ConversationItem {
     /// Foi feita por um programa que usou o Claude Code, e não por alguém.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
+    #[serde(default, skip_serializing_if = "Display::is_brief")]
+    pub display: Display,
     /// Milissegundos desde 1970.
     pub updated_at: u64,
 }
@@ -403,6 +428,14 @@ impl Mode {
     pub fn is_manual(&self) -> bool {
         *self == Self::Manual
     }
+}
+
+/// Como começa o aviso de um pedido repetido ao servidor.
+pub const RETRYING: &str = "Nova tentativa";
+
+/// Só a última de várias tentativas seguidas fica na conversa.
+pub fn replaces(notice: &str, last: Option<&str>) -> bool {
+    notice.starts_with(RETRYING) && last.is_some_and(|last| last.starts_with(RETRYING))
 }
 
 /// As ferramentas com que o Claude pergunta ao usuário e apresenta um plano.
@@ -517,30 +550,135 @@ pub enum HistoryEntry {
     Notice {
         text: String,
     },
-    Tool {
-        name: String,
-        input: Value,
-        /// O usuário negou, ou a resposta parou antes de ele permitir: não foi feita.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        denied: bool,
+    /// O resumo do que o modelo pensou.
+    Thinking {
+        text: String,
+        /// Quanto tempo levou, em segundos.
+        seconds: Option<u64>,
     },
+    Tool(Call),
 }
 
-/// A ação a que um pedido de permissão se refere: a última igual ou, se algo mudou
-/// nos dados, a última da mesma ferramenta. `steps` traz a posição de cada uma.
-pub fn step_of<'a>(
-    steps: impl DoubleEndedIterator<Item = (usize, &'a str, &'a Value)>,
-    tool: &str,
-    input: &Value,
-) -> Option<usize> {
-    let mut similar = None;
-    for (index, _, data) in steps.rev().filter(|(_, name, _)| *name == tool) {
-        if data == input {
-            return Some(index);
-        }
-        similar = similar.or(Some(index));
+/// Uma ação do agente.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Call {
+    /// Dado pelo Claude Code; vazio nas conversas das versões 1.x.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+    /// O usuário negou, ou a resposta parou antes de ele permitir: não foi feita.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub denied: bool,
+    /// O que ela devolveu, encurtado se for longo.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    /// O que fez o subagente que ela abriu.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inside: Vec<HistoryEntry>,
+    /// O subagente, para `Command::ReadHelper`, quando `inside` ainda não foi lido.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub helper: String,
+}
+
+/// As ferramentas que abrem um subagente.
+pub fn opens_helper(tool: &str) -> bool {
+    matches!(tool, "Agent" | "Task")
+}
+
+/// Uma ação da conversa, também dentro de um subagente.
+pub fn find_call<'a>(entries: &'a mut [HistoryEntry], id: &str) -> Option<&'a mut Call> {
+    if id.is_empty() {
+        return None;
     }
-    similar
+    entries.iter_mut().rev().find_map(|entry| {
+        let HistoryEntry::Tool(call) = entry else {
+            return None;
+        };
+        if call.id == id {
+            return Some(call);
+        }
+        find_call(&mut call.inside, id)
+    })
+}
+
+/// Algo que o Claude Code faz enquanto a conversa segue: um subagente ou um comando.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    /// `Call::id` da ação que a começou.
+    pub call: String,
+    /// É um subagente, e não um comando.
+    pub helper: bool,
+    pub name: String,
+    /// A resposta não espera por ela.
+    pub background: bool,
+    pub stage: TaskStage,
+    /// Milissegundos desde 1970.
+    pub started: u64,
+    pub ended: Option<u64>,
+    /// Quantas ações o subagente já fez.
+    pub actions: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStage {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    /// Alguém mandou parar.
+    Stopped,
+}
+
+impl Task {
+    pub fn is_running(&self) -> bool {
+        self.stage == TaskStage::Running
+    }
+
+    /// Troca a de mesmo identificador ou acrescenta ao fim.
+    pub fn keep(self, tasks: &mut Vec<Self>) {
+        match tasks.iter_mut().find(|task| task.id == self.id) {
+            Some(task) => *task = self,
+            None => tasks.push(self),
+        }
+    }
+}
+
+/// Uma mensagem que o Claude ainda não leu.
+#[derive(Debug, Clone)]
+pub struct Queued {
+    pub id: String,
+    pub text: String,
+    pub files: Vec<String>,
+}
+
+/// Quanto da conversa aparece.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Display {
+    /// Respostas inteiras, com as ações juntas em uma linha.
+    #[default]
+    Brief,
+    /// O mesmo, com o raciocínio aberto.
+    Thinking,
+    /// Cada ação, com o que entrou e o que saiu.
+    Full,
+}
+
+impl Display {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Brief, "Resumido"),
+        (Self::Thinking, "Raciocínio"),
+        (Self::Full, "Completo"),
+    ];
+
+    pub fn is_brief(&self) -> bool {
+        *self == Self::Brief
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -716,14 +854,56 @@ pub enum Event {
         session_id: String,
         text: String,
     },
+    /// Mais um pedaço do raciocínio. Com o tempo, ele acabou.
+    Thinking {
+        session_id: String,
+        text: String,
+        seconds: Option<u64>,
+    },
     ToolUse {
         session_id: String,
-        name: String,
-        input: Value,
+        call: Call,
+    },
+    /// O fim de uma ação, pelo `Call::id`.
+    ToolResult {
+        session_id: String,
+        id: String,
+        output: String,
+        failed: bool,
+    },
+    /// O que um subagente disse ou fez, pelo `Call::id` da ação que o abriu.
+    Inside {
+        session_id: String,
+        call: String,
+        entry: HistoryEntry,
+    },
+    /// Resposta a `Command::ReadHelper`.
+    Helper {
+        session_id: String,
+        call: String,
+        entries: Vec<HistoryEntry>,
+    },
+    /// Uma tarefa começou ou mudou.
+    Task {
+        session_id: String,
+        task: Task,
+    },
+    /// O Claude começou a ler esta mensagem ou, sem nenhuma, a responder sozinho, porque algo
+    /// em segundo plano terminou.
+    Reading {
+        session_id: String,
+        id: Option<String>,
+    },
+    /// A mensagem saiu da fila sem ser lida.
+    Withdrawn {
+        session_id: String,
+        id: String,
     },
     PermissionRequest {
         session_id: String,
         id: String,
+        /// `Call::id` da ação.
+        call: String,
         tool: String,
         input: Value,
         terms: Terms,

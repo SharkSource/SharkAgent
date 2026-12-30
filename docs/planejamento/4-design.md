@@ -64,8 +64,11 @@ O usuário ainda pode trocar a letra do texto e a do código.
 |---|---|---|
 | **Cartão de decisão** | `Border` com cor de menu | Serve à permissão, à pergunta, ao plano e à confiança. Fica acima da caixa. A ação principal é o único botão com destaque |
 | **Seletor de modo** | Botão com menu, na faixa | Ícone e nome. "Sem perguntas" usa a cor de atenção |
-| **Linha de ação** | A atual, de `ui/answer.rs` | Verbo, alvo e resultado em uma linha. Ações de subagente ficam recuadas sob ele |
-| **Raciocínio** | `Expander` | Fechado por padrão, em texto secundário |
+| **Linha de ação** | A atual, de `ui/answer.rs` | Verbo, alvo e resultado em uma linha |
+| **Cartão de subagente** | `Border` com cor de cartão | Situação, nome, tempo e o que faz agora; **Parar** enquanto trabalha. Aberto, as ações dele em grupos e o relatório |
+| **Fila** | Linhas acima da caixa | "Na fila", o texto em uma linha e um X |
+| **Tarefas** | Botão ao lado do `…`, com `Flyout` | Só aparece quando há alguma. Subagentes e comandos, com situação, tempo e **Parar** |
+| **Raciocínio** | Linha com seta, como a das ações | "Pensou por 12 segundos". Fechado no modo Resumido e aberto nos outros, em texto secundário |
 | **Menu de comandos** | `Border` com cor de menu | Nome com a origem ao lado, em texto pequeno, e a descrição embaixo. Arquivos, pastas e agentes ficam em uma linha, com ícone |
 | **Painel lateral** | Coluna à direita | Título, botão de fechar e conteúdo com rolagem própria |
 | **Visor** | `WebView2` no painel lateral | Em cima: nome ou endereço, ocupar a janela, abrir fora e fechar. `Esc` fecha |
@@ -79,7 +82,7 @@ O usuário ainda pode trocar a letra do texto e a do código.
 | Modo | O que mostra |
 |---|---|
 | **Resumido** (padrão) | Respostas inteiras; ações juntas em uma linha por grupo |
-| **Raciocínio** | O mesmo, com o raciocínio do modelo |
+| **Raciocínio** | O mesmo, com o raciocínio do modelo aberto |
 | **Completo** | Cada ação, com entrada e saída |
 
 ## Textos
