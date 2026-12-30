@@ -3,7 +3,8 @@
 
 use super::models::{Events, http_error, network_error};
 use super::secrets;
-use super::shell::{find_program, hidden, kill_tree};
+use super::shell::{find_program, hidden};
+use super::tree::Tree;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, header};
 use serde_json::{Value, json};
@@ -144,9 +145,10 @@ impl Server {
 
     pub async fn stop(&self) {
         if let Wire::Process(process) = &self.wire {
-            let child = lock(&process.child).take();
-            if let Some(child) = child {
-                end(child).await;
+            let running = lock(&process.running).take();
+            if let Some((mut child, tree)) = running {
+                drop(tree);
+                _ = child.wait().await;
             }
         }
     }
@@ -227,20 +229,22 @@ type Waiting = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Value>>>>>;
 
 /// Servidor local: uma mensagem JSON por linha.
 struct Process {
-    child: Mutex<Option<Child>>,
+    /// Descartada, a árvore é encerrada.
+    running: Mutex<Option<(Child, Tree)>>,
     input: mpsc::UnboundedSender<String>,
     waiting: Waiting,
 }
 
 impl Process {
     fn new(mut child: Child) -> Self {
+        let tree = Tree::of(&child);
         let (input, lines) = mpsc::unbounded_channel();
         let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
         tokio::spawn(write_lines(child.stdin.take().expect("pipe"), lines));
         let output = child.stdout.take().expect("pipe");
         tokio::spawn(read_lines(output, Arc::clone(&waiting), input.clone()));
         Self {
-            child: Mutex::new(Some(child)),
+            running: Mutex::new(Some((child, tree))),
             input,
             waiting,
         }
@@ -260,25 +264,6 @@ impl Process {
         self.write(message)?;
         reply.await.context("o servidor encerrou antes de responder")
     }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // Só há processo aqui se a conexão falhou ou foi abandonada.
-        if let Some(mut child) = lock(&self.child).take() {
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn(end(child))),
-                Err(_) => _ = child.start_kill(),
-            }
-        }
-    }
-}
-
-async fn end(mut child: Child) {
-    if let Some(pid) = child.id() {
-        kill_tree(pid).await;
-    }
-    _ = child.wait().await;
 }
 
 async fn write_lines(mut input: ChildStdin, mut lines: mpsc::UnboundedReceiver<String>) {

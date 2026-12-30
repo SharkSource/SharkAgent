@@ -15,23 +15,27 @@ use crate::agent::attach;
 use crate::agent::config::{self, Paths};
 use crate::agent::servers::{self, ServerForm};
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event, LibraryChange, ServerChange};
-use crate::settings::{Settings, Theme};
-use crate::state::{Commands, Dialog, Dictation, Link, Page, Reading, State, Talk};
+use crate::protocol::{Command, Event, ItemChange, LibraryChange, ServerChange};
+use crate::settings::{ProjectMark, Settings, Theme};
+use crate::state::{Commands, Dialog, Dictation, Link, Page, ProjectChange, Reading, State, Talk, Target};
 use crate::update;
-use crate::voice::Narrator;
 use crate::voice::script::Part;
+use crate::voice::{Narrator, Speaker, speakers};
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use theme::{BODY, MARGIN, glyph, line};
+use theme::{BODY, MARGIN, line};
 use tokio::sync::mpsc;
 use windows_reactor::*;
 
 /// Tamanho inicial da janela.
 const SIZE: (f64, f64) = (1240.0, 820.0);
 const LAYOUT_DELAY: Duration = Duration::from_millis(50);
+const MINUTE: Duration = Duration::from_secs(60);
+/// Com os ajustes abertos, de quanto em quanto tempo se procuram fones e caixas ligados ou
+/// desligados.
+const SPEAKERS_PACE: Duration = Duration::from_secs(2);
 /// Uma repetição costuma bastar; o limite só impede que os pedidos continuem para sempre.
 const TAB_TRIES: u8 = 20;
 /// Abaixo desta largura a lateral se recolhe e, quando aberta, fica por cima da página.
@@ -57,6 +61,10 @@ struct Chat {
     state: State,
     settings: Settings,
     narrator: Narrator,
+    /// Saídas de som conectadas; em dia só com os ajustes abertos.
+    speakers: Vec<Speaker>,
+    /// Ligado enquanto os ajustes estão abertos, também durante a busca.
+    speakers_timer: Option<ComponentTimer>,
     /// Vez da leitura atual.
     turn: u64,
     /// Por onde a leitura atual recebe o que falar; fechar diz que não há mais nada.
@@ -75,15 +83,18 @@ struct Chat {
     /// Página para onde voltar ao sair da busca.
     before_search: Option<Page>,
     /// Conversas na ordem em que a lateral as mostra.
-    order: Vec<(String, bool)>,
+    order: Order,
     /// Falso só enquanto a lateral se reorganiza: o WinUI esquece qual item estava
     /// selecionado quando ele muda de lugar, e a marca precisa ser refeita depois.
     marked: bool,
     mark_timer: Option<ComponentTimer>,
+    clock: Option<ComponentTimer>,
     focus_timer: Option<ComponentTimer>,
     caret_timer: Option<ComponentTimer>,
     tab_timer: Option<ComponentTimer>,
     hovered_tab: Option<Page>,
+    /// Conversa da lateral sob o mouse.
+    hovered_item: Option<String>,
     /// Modelos de letra e de letra do código à mostra nos ajustes.
     open_fonts: [bool; 2],
     update: update::State,
@@ -112,12 +123,12 @@ enum Message {
     CloseTab(Option<Page>),
     /// Vai para a aba ao lado; verdadeiro é para a esquerda.
     NextTab(bool),
-    /// Rola as abas até a que está na tela.
     /// Rola as abas até a da tela; o número diz quantas vezes ainda tentar de novo.
     ShowTab(u8),
     TabHidden(u8),
     /// Aba sob o mouse, que mostra o botão de fechar.
     HoverTab(Page, bool),
+    HoverItem(String, bool),
     /// O clique não era com o botão do meio.
     Nothing,
     Project(String),
@@ -137,8 +148,8 @@ enum Message {
     /// Provedor e modelo, pela posição na lista.
     Select(usize, usize),
     Query(String),
-    /// Leva o foco à busca.
-    FocusSearch,
+    /// Abre a página de busca, com o foco no campo.
+    Search,
     /// Abre a primeira conversa encontrada.
     OpenFirst,
     LeaveSearch,
@@ -150,15 +161,18 @@ enum Message {
     /// Abre o seletor de pastas sobre a janela informada.
     PickFolderOver(isize),
     Folder(Option<String>),
-    Suggest(usize),
     Draft(String),
     /// Tecla Enter: completa a skill destacada ou envia, se houver o que enviar.
     Enter,
-    Send,
     Stop,
     Permit(bool),
-    Pin(String),
-    AskRename(String),
+    Change(String, ItemChange),
+    ChangeProject(String, ProjectChange),
+    AskDeleteProject(String),
+    AskSection(Target),
+    PickMove(String),
+    PickMoveOver(isize, String),
+    AskRename(Target),
     AskDelete(String),
     /// Posição na lista de modelos de provedor.
     AddProvider(usize),
@@ -197,6 +211,10 @@ enum Message {
     ReadAloud(bool),
     /// Posição em `settings::SPEEDUPS`.
     VoiceSpeedup(Option<usize>),
+    /// Saída de som da voz; nada é a padrão do Windows.
+    Speaker(Option<Speaker>),
+    FindSpeakers,
+    Speakers(Vec<Speaker>),
     AutoUpdate(bool),
     /// O botão da atualização, que procura, baixa ou abre a página.
     Update,
@@ -220,6 +238,11 @@ enum Message {
     AskRemoveServer(String),
     /// Programa ou endereço, pela posição na lista.
     ServerKind(Option<usize>),
+    /// Um de `protocol::EFFORTS`.
+    Effort(String),
+    ViewLimits,
+    /// Só desenha de novo, para o tempo que falta andar.
+    Tick,
     /// Escolhe a pasta de onde adicionar.
     PickSource,
     PickSourceOver(isize),
@@ -264,7 +287,7 @@ impl Chat {
             .state
             .selected_model()
             .filter(|_| self.state.page == Page::New)
-            .map(|(provider, model)| (provider.id.clone(), model.clone()));
+            .map(|(provider, model)| (provider.id.clone(), model.id.clone()));
         let commands = act(&mut self.state);
         if let Some((provider, model)) = choice.filter(|_| !commands.is_empty()) {
             let work_dir = self.state.work_dir.clone();
@@ -375,13 +398,19 @@ fn reading_key(state: &State) -> Option<(String, usize)> {
     state.reading.as_ref().map(key)
 }
 
+/// O que decide a ordem dos itens da lateral: de cada conversa, se está fixada, se está
+/// arquivada e a seção; e as escolhas para os projetos.
+type Order = (Vec<(String, bool, bool, String)>, Vec<ProjectMark>);
+
 /// Faz o que o diálogo propôs.
 fn accept(state: &mut State, dialog: Dialog) -> Commands {
     let path = Paths::from_env().providers;
     // A chave vai direto para o arquivo, sem passar pelos canais de mensagens.
     let saved = match dialog {
         Dialog::Delete { session_id, .. } => return state.delete(session_id),
-        Dialog::Rename { session_id, title } => return state.rename(session_id, &title),
+        Dialog::DeleteProject { folder, .. } => return state.delete_project(&folder),
+        Dialog::Rename { target, title } => return state.rename(target, &title),
+        Dialog::Section { target, name } => return state.add_section(target, &name),
         Dialog::Provider(form) => config::save(&path, &form.edit()),
         Dialog::RemoveProvider { id, .. } => config::remove(&path, &id),
         Dialog::Import(form) => return state.change_library(form.change()),
@@ -413,20 +442,26 @@ impl Component for Chat {
         let mut state = State::new(bridge.work_dir.clone());
         state.preferred = (settings.provider.clone(), settings.model.clone());
         let narrator = Narrator::new(Paths::from_env().providers.with_file_name("voice"));
+        narrator.use_speaker(settings.speaker.clone().map(|speaker| speaker.id));
         state.has_voice = narrator.is_installed();
-        if state.has_voice {
-            // Aberto desde já, para a primeira leitura não esperar.
+        if state.has_voice && settings.read_aloud {
+            // Aberto desde já, para a primeira leitura não esperar. Ocupa perto de 1 GB, por
+            // isso só para quem usa.
             narrator.prepare();
         }
         let listener = Listener::new(Paths::from_env().providers.with_file_name("dictation"));
         state.has_dictation = listener.is_installed();
         state.read_aloud = settings.read_aloud;
+        state.effort = Some(settings.effort.clone()).filter(|effort| !effort.is_empty());
+        state.marks = settings.projects.clone();
         state.restoring = Some(settings.tabs.clone());
         let chat = Self {
             bridge: bridge.clone(),
             state,
             settings,
             narrator,
+            speakers: Vec::new(),
+            speakers_timer: None,
             turn: 0,
             script: None,
             listener,
@@ -437,13 +472,15 @@ impl Component for Chat {
             peeking: false,
             composer_focused: false,
             before_search: None,
-            order: Vec::new(),
+            order: Order::default(),
             marked: true,
             mark_timer: None,
+            clock: Some(context.set_timeout(MINUTE, Message::Tick)),
             focus_timer: None,
             caret_timer: None,
             tab_timer: None,
             hovered_tab: None,
+            hovered_item: None,
             open_fonts: [false; 2],
             update: update::State::default(),
             window: 0,
@@ -472,8 +509,8 @@ impl Component for Chat {
         let dictation = self.state.dictation;
         let talking = self.state.talk.is_some();
         let (mut scroll, mut resume) = (false, false);
-        // Estes botões somem com o clique, e o foco iria parar no campo da busca.
-        let vanishing = matches!(message, Message::Send | Message::Stop | Message::Permit(_));
+        // Estes botões somem com o clique, e o foco iria parar em outro controle.
+        let vanishing = matches!(message, Message::Stop | Message::Permit(_));
         let state = &mut self.state;
         let commands = match message {
             Message::Agent(events) => {
@@ -491,19 +528,18 @@ impl Component for Chat {
                 self.mark_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::Mark));
                 state.new_conversation(Some(tag[sidebar::PROJECT.len()..].to_owned()))
             }
-            Message::Navigate(Some(tag)) if tag == sidebar::FIND || tag == sidebar::PANE => {
+            Message::Navigate(Some(tag)) if tag == sidebar::PANE => {
                 self.marked = false;
                 self.mark_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::Mark));
-                let find = tag == sidebar::FIND;
-                self.change(
-                    if find {
-                        Message::FocusSearch
-                    } else {
-                        Message::TogglePane
-                    },
-                    context,
-                );
+                self.change(Message::TogglePane, context);
                 Vec::new()
+            }
+            Message::Navigate(Some(tag)) if tag == sidebar::ALL => {
+                self.peeking = false;
+                // Quem fica selecionado é "Procurar", que leva à mesma página.
+                self.marked = false;
+                self.mark_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::Mark));
+                state.show(Page::Search)
             }
             Message::Navigate(tag) => match tag.as_deref().and_then(sidebar::page) {
                 // A seleção também muda quando é o app que troca de página.
@@ -528,12 +564,12 @@ impl Component for Chat {
             }
             Message::Query(text) => {
                 state.query = text;
-                if !state.query.trim().is_empty() && state.page != Page::Search {
-                    self.before_search = Some(state.page.clone());
-                    state.talk = None;
-                    state.page = Page::Search;
-                }
                 Vec::new()
+            }
+            Message::Search => {
+                self.peeking = false;
+                _ = self.refs.search.request_focus();
+                state.show(Page::Search)
             }
             Message::OpenFirst if state.page == Page::Search => {
                 self.peeking = false;
@@ -564,7 +600,7 @@ impl Component for Chat {
                 Vec::new()
             }
             Message::Folder(Some(work_dir)) => state.set_folder(work_dir),
-            Message::Enter | Message::Send => {
+            Message::Enter => {
                 let commands = self.sending(State::send);
                 scroll = !commands.is_empty();
                 commands
@@ -577,9 +613,21 @@ impl Component for Chat {
             }
             Message::Stop => state.stop(),
             Message::Permit(allow) => state.permit(allow),
-            Message::Pin(id) => state.toggle_pin(id),
+            Message::Change(id, change) => state.change(id, change),
+            Message::ChangeProject(folder, change) => state.change_project(folder, change),
             Message::SetPlugin(plugin, on) => state.set_plugin(plugin, on),
             Message::SetServer(name, on) => state.set_server(name, on),
+            Message::Select(provider, model) => state.select(provider, model),
+            Message::ViewLimits => state.view_limits(),
+            Message::Tick => {
+                self.clock = Some(context.set_timeout(MINUTE, Message::Tick));
+                Vec::new()
+            }
+            Message::Effort(effort) => {
+                let commands = state.set_effort(effort.clone());
+                self.change_settings(|settings| settings.effort = effort);
+                commands
+            }
             Message::CheckServer(name) => state.check_server(name),
             Message::Library(change) => state.change_library(change),
             Message::FindImports => vec![Command::ListImports],
@@ -597,8 +645,20 @@ impl Component for Chat {
         for command in commands {
             _ = self.bridge.tx.send(command);
         }
+        if self.state.page == Page::Search && page != Page::Search {
+            self.before_search = Some(page.clone());
+        }
+        if self.state.marks != self.settings.projects {
+            let marks = self.state.marks.clone();
+            self.change_settings(|settings| settings.projects = marks);
+        }
         if let Some(tabs) = self.state.saved_tabs() {
             self.change_settings(|settings| settings.tabs = tabs);
+        }
+        if self.state.page != Page::Settings {
+            self.speakers_timer = None;
+        } else if self.speakers_timer.is_none() {
+            self.speakers_timer = Some(context.set_timeout(Duration::ZERO, Message::FindSpeakers));
         }
         self.follow_reading(reading, context);
         self.follow_dictation(dictation, context);
@@ -615,7 +675,13 @@ impl Component for Chat {
             _ = self.refs.input.request_focus();
         }
         let order = self.state.list.iter();
-        let order: Vec<_> = order.map(|item| (item.session_id.clone(), item.pinned)).collect();
+        let order: Vec<_> = order
+            .map(|item| {
+                let section = item.section.clone();
+                (item.session_id.clone(), item.pinned, item.archived, section)
+            })
+            .collect();
+        let order = (order, self.state.marks.clone());
         if order != self.order {
             self.order = order;
             self.marked = false;
@@ -625,8 +691,9 @@ impl Component for Chat {
             // A aba pode ter acabado de surgir.
             self.tab_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ShowTab(TAB_TRIES)));
         }
-        if scroll && self.state.has_voice && !self.state.read_aloud {
-            // Pode ter saído da memória; assim volta antes de a resposta terminar.
+        if scroll && self.turn > 0 && !self.state.read_aloud {
+            // Quem já ouviu uma resposta deve querer outra. O modelo pode ter saído da memória;
+            // assim volta antes de ela terminar.
             self.narrator.prepare();
         }
         if scroll || self.shown() != shown {
@@ -660,9 +727,12 @@ impl Component for Chat {
 
         let loaded = state.current().is_some();
         let page_key = sidebar::tag(&state.page) + if loaded { "+" } else { "" };
-        let input = self.refs.input.clone();
+        let input = match state.page {
+            Page::Search => self.refs.search.clone(),
+            _ => self.refs.input.clone(),
+        };
         context.use_effect("page-shown", page_key.clone(), move || {
-            // Nas páginas sem caixa de mensagem não há o que focar.
+            // Nas páginas sem campo não há o que focar.
             _ = input.request_focus();
             None
         });
@@ -678,7 +748,7 @@ impl Component for Chat {
                 // O conteúdo chega em instantes, na mensagem `history`.
                 None => Grid::new(),
             },
-            Page::Search => library::search(state, palette, context),
+            Page::Search => library::search(state, self.search_box(context), palette, context),
             Page::Projects => library::projects(state, palette, context),
             Page::Skills => library::skills(state, palette, context),
             Page::Plugins => library::plugins(state, palette, context),
@@ -691,6 +761,7 @@ impl Component for Chat {
                 state,
                 &self.settings,
                 self.open_fonts,
+                &self.speakers,
                 &self.update,
                 palette,
                 context,
@@ -738,8 +809,11 @@ impl Component for Chat {
                     state,
                     open,
                     narrow,
-                    self.marked,
-                    self.search_box(context),
+                    sidebar::Highlight {
+                        // Por cima da página, devolver a seleção faria o WinUI fechar a lateral.
+                        marked: self.marked && !self.peeking,
+                        hovered: self.hovered_item.as_deref(),
+                    },
                     palette,
                     context,
                 )
@@ -748,7 +822,7 @@ impl Component for Chat {
         Grid::new()
             .key_accelerators(KeyAccelerators::new([
                 shortcut(AcceleratorKey::N, Message::NewChat),
-                shortcut(AcceleratorKey::P, Message::FocusSearch),
+                shortcut(AcceleratorKey::P, Message::Search),
                 shortcut(AcceleratorKey::R, Message::Dictate),
             ]))
             .rows([GridLength::Auto, GridLength::STAR])
@@ -804,10 +878,9 @@ impl Chat {
         }
     }
 
-    /// Busca e o botão de recolher, no topo da lateral aberta.
-    fn search_box(&self, context: &ViewContext<Self>) -> Grid {
+    fn search_box(&self, context: &ViewContext<Self>) -> Border {
         let sender = context.sender();
-        let search = Border::new()
+        Border::new()
             .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
                 let message = match info.key {
                     VirtualKey::ENTER => Message::OpenFirst,
@@ -823,20 +896,11 @@ impl Chat {
                 TextBox::new()
                     .element_ref(&self.refs.search)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .placeholder_text("Buscar conversas")
-                    .automation_name("Buscar conversas")
+                    .placeholder_text("Procurar por título ou pasta")
+                    .automation_name("Procurar conversas")
                     .text(&self.state.query)
                     .on_text_changed(context.callback(|text: Rc<str>| Message::Query(text.to_string()))),
-            );
-        let palette = &theme::palette(self.scheme);
-        let collapse = theme::icon_button(glyph::PANE, "Recolher a lateral", palette.primary)
-            .on_click(context.message(Message::TogglePane))
-            .tooltip("Recolher a lateral");
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(4.0)
-            .margin(Thickness::new(4.0, 4.0, 4.0, 8.0))
-            .children((search, Border::new().grid_column(1).content(collapse)))
+            )
     }
 
     /// Título da página, quantos itens ela tem e as ações à direita.
@@ -863,7 +927,7 @@ impl Chat {
             Page::Conversation(_) => {
                 return state
                     .current()
-                    .map_or_else(Grid::new, |current| chat::about(current, palette, context));
+                    .map_or_else(Grid::new, |current| chat::about(state, current, palette, context));
             }
             Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
             Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
@@ -973,6 +1037,12 @@ impl Chat {
             Message::ComposerFocus(focused) => self.composer_focused = focused,
             Message::ScrollToEnd => self.scroll_to_end(),
             Message::Mark => self.marked = true,
+            Message::HoverItem(id, true) => self.hovered_item = Some(id),
+            Message::HoverItem(id, false) => {
+                if self.hovered_item.as_ref() == Some(&id) {
+                    self.hovered_item = None;
+                }
+            }
             Message::HoverTab(page, true) => self.hovered_tab = Some(page),
             Message::HoverTab(page, false) => {
                 if self.hovered_tab.as_ref() == Some(&page) {
@@ -1000,31 +1070,16 @@ impl Chat {
             Message::TabHidden(tries) => {
                 self.tab_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ShowTab(tries)));
             }
-            // Ao abrir, o Windows daria o foco ao primeiro campo, que é o da busca.
+            // Ao abrir, o Windows daria o foco a outro controle.
             Message::WindowReady(window) => {
                 self.window = window;
+                if let Err(code) = crate::menus::open_below() {
+                    crate::agent::log::log(format!("menus abrem para cima: erro {code:#010x}"));
+                }
                 self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
             }
             Message::FocusInput => {
                 _ = self.refs.input.request_focus();
-            }
-            Message::FocusSearch => {
-                let narrow = self.width < NARROW;
-                let closed = if narrow {
-                    !self.peeking
-                } else {
-                    self.settings.pane_closed
-                };
-                if !closed {
-                    _ = self.refs.search.request_focus();
-                    return;
-                }
-                // O campo só existe depois que a lateral abrir; aí o foco é pedido de novo.
-                self.peeking = narrow;
-                if !narrow {
-                    self.change_settings(|settings| settings.pane_closed = false);
-                }
-                self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusSearch));
             }
             Message::MoveSkill(down) => {
                 state.move_mention(down);
@@ -1102,13 +1157,7 @@ impl Chat {
                 _ = self.refs.input.request_focus();
             }
             Message::DismissError => state.error = None,
-            Message::Select(provider, model) => state.select(provider, model),
             Message::Draft(text) => state.set_draft(text),
-            Message::Suggest(index) => {
-                state.set_draft(chat::suggestion(index).to_owned());
-                _ = self.refs.input.request_focus();
-                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
-            }
             Message::PickFolder => {
                 _ = context.run_window(|window| Message::PickFolderOver(window.as_raw() as isize));
             }
@@ -1131,8 +1180,26 @@ impl Chat {
                     }
                 });
             }
-            Message::AskRename(id) => state.ask_rename(id),
+            Message::AskRename(target) => state.ask_rename(target),
+            Message::AskDeleteProject(folder) => state.ask_delete_project(folder),
             Message::AskDelete(id) => state.ask_delete(id),
+            Message::AskSection(target) => {
+                let name = String::new();
+                state.dialog = Some(Dialog::Section { target, name });
+            }
+            Message::PickMove(id) => {
+                let over = |window: isize| Message::PickMoveOver(window, id);
+                _ = context.run_window(|window| over(window.as_raw() as isize));
+            }
+            Message::PickMoveOver(window, id) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    match crate::picker::folder(window, &start, "Escolher pasta do projeto") {
+                        Some(folder) => Message::Change(id, ItemChange::Move(folder)),
+                        None => Message::Nothing,
+                    }
+                });
+            }
             Message::AddProvider(template) => {
                 state.dialog = settings::new_provider(template).map(Dialog::Provider);
             }
@@ -1145,6 +1212,7 @@ impl Chat {
             }
             Message::FormName(text) => match &mut state.dialog {
                 Some(Dialog::Rename { title, .. }) => *title = text,
+                Some(Dialog::Section { name, .. }) => *name = text,
                 Some(Dialog::Provider(form)) => form.name = text,
                 Some(Dialog::Server(form)) => form.name = text,
                 _ => {}
@@ -1213,6 +1281,18 @@ impl Chat {
             Message::VoiceSpeedup(Some(index)) => {
                 let speedup = settings::SPEEDUPS[index.min(settings::SPEEDUPS.len() - 1)];
                 self.change_settings(|settings| settings.voice_speedup = speedup);
+            }
+            Message::Speaker(speaker) => {
+                self.narrator
+                    .use_speaker(speaker.clone().map(|speaker| speaker.id));
+                self.change_settings(|settings| settings.speaker = speaker);
+            }
+            Message::FindSpeakers => {
+                _ = context.spawn_background(|_| Message::Speakers(speakers()));
+            }
+            Message::Speakers(found) => {
+                self.speakers = found;
+                self.speakers_timer = Some(context.set_timeout(SPEAKERS_PACE, Message::FindSpeakers));
             }
             Message::AutoUpdate(on) => self.change_settings(|settings| settings.updates_off = !on),
             Message::Update => {

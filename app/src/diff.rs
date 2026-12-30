@@ -1,6 +1,6 @@
 //! Comparação linha a linha para mostrar o que uma edição altera.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Same,
     Removed,
@@ -8,7 +8,7 @@ pub enum Kind {
 }
 
 /// Linhas seguidas do mesmo tipo, unidas por `\n`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub kind: Kind,
     pub text: String,

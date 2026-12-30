@@ -24,10 +24,16 @@ unsafe extern "system" {
     fn GlobalFree(memory: Handle) -> Handle;
 }
 
+/// O texto pode já vir de um arquivo do Windows.
+fn with_windows_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 /// Precisa rodar na thread da janela. Retorna `false` se outro programa estiver
 /// usando a área de transferência; nesse caso ela fica como estava.
 pub fn copy(text: &str) -> bool {
-    let text: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    let text = with_windows_breaks(text);
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     // SAFETY: `memory` tem exatamente o tamanho de `text` e fica travada durante
     // a cópia. Se SetClipboardData der certo, a memória passa a ser do Windows;
     // se não, ela é liberada aqui.
@@ -50,5 +56,13 @@ pub fn copy(text: &str) -> bool {
         }
         GlobalFree(memory);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn line_breaks_are_not_doubled() {
+        assert_eq!(super::with_windows_breaks("a\r\nb\nc"), "a\r\nb\r\nc");
     }
 }

@@ -1,62 +1,35 @@
 //! Conversa nova e conversa em andamento.
 
 use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice, counts};
-use super::sidebar::signal;
+use super::sidebar::{self, signal};
 use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
-    composer_button, conversation_menu, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button,
-    text, with_fallback,
+    composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
 };
 use super::{Chat, Message};
-use crate::action::{self, Action, Icon};
 use crate::diff::{Block, Kind};
-use crate::state::{Conversation, Dictation, Entry, Page, Signal, State, folder_name, short_path};
+use crate::protocol::EFFORTS;
+use crate::state::{
+    Conversation, Dictation, Entry, MAX_FOLDERS, Page, Permission, Signal, State, folder_name, remaining,
+};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_reactor::*;
 
-const MAX_FOLDERS: usize = 10;
 /// Altura da caixa de mensagem com uma linha.
-const COMPOSER: f64 = 52.0;
+const COMPOSER: f64 = 104.0;
+/// Faixa dos botões dela, embaixo do texto.
+const BUTTONS: f64 = 52.0;
 /// Anexos lado a lado na caixa de mensagem.
 const FILES_PER_ROW: usize = 3;
 /// Altura de uma skill na lista do "@" e quantas aparecem sem rolar.
 const SKILL: f64 = 44.0;
 const VISIBLE_SKILLS: usize = 4;
-/// Espaço do modelo e dos botões de ditar, conversar e enviar, à direita do texto.
-const CONTROLS: f64 = 352.0;
-
-/// Ícone, nome, resumo e pedido completo das sugestões da tela inicial.
-const SUGGESTIONS: [(&str, &str, &str, &str); 4] = [
-    (
-        glyph::LIBRARY,
-        "Entender o projeto",
-        "Explicar como este projeto está organizado",
-        "Explique como este projeto está organizado: o que ele faz, quais são as partes principais e por onde começar a ler.",
-    ),
-    (
-        glyph::BUG,
-        "Achar um bug",
-        "Procurar um bug e propor a correção",
-        "Procure um bug neste projeto. Mostre onde ele está e explique a correção antes de alterar qualquer arquivo.",
-    ),
-    (
-        glyph::CHECKLIST,
-        "Escrever testes",
-        "Escrever os testes que mais fazem falta",
-        "Veja quais partes importantes deste projeto não têm testes e escreva os que mais fazem falta.",
-    ),
-    (
-        glyph::SEARCH,
-        "Revisar alterações",
-        "Revisar as alterações que ainda não têm commit",
-        "Revise as alterações deste projeto que ainda não têm commit e aponte os problemas que encontrar.",
-    ),
-];
-
-pub fn suggestion(index: usize) -> &'static str {
-    SUGGESTIONS[index].3
-}
+/// Começo da chave dos itens de esforço no menu do modelo.
+const EFFORT_KEY: &str = "effort";
+/// Largura do painel de limites.
+const PANEL: f64 = 240.0;
 
 pub struct Refs {
     pub input: ElementRef<TextBox>,
@@ -75,20 +48,26 @@ impl Refs {
 }
 
 /// A pasta da conversa e o menu dela, no alto da página.
-pub fn about(conversation: &Conversation, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+pub fn about(
+    state: &State,
+    conversation: &Conversation,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> Grid {
     let item = &conversation.item;
-    let options = icon_button(glyph::MORE, "Opções da conversa", palette.primary).menu(conversation_menu(
-        &item.session_id,
-        item.pinned,
-        context,
-    ));
+    let options = icon_button(glyph::MORE, "Opções da conversa", palette.primary)
+        .menu(sidebar::conversation_menu(&state.places(), item, context));
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .margin(Thickness::new(MARGIN, 8.0, MARGIN, 8.0))
         .children((
-            labeled(glyph::FOLDER, folder_name(&item.work_dir), palette.secondary)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .tooltip(&item.work_dir),
+            labeled(
+                glyph::FOLDER,
+                state.project_name(&item.work_dir),
+                palette.secondary,
+            )
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .tooltip(&item.work_dir),
             Border::new().grid_column(1).content(options),
         ))
 }
@@ -100,67 +79,36 @@ pub fn new_conversation(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> Grid {
-    // Com texto digitado elas somem sem liberar o espaço, para nada pular.
-    let visible = state.draft.text.is_empty();
-    let suggestions = SUGGESTIONS
-        .iter()
-        .enumerate()
-        .map(|(index, (glyph, name, summary, _))| {
-            let content = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(16.0)
-                .children((
-                    icon(glyph, palette.secondary),
-                    line(*summary, BODY, palette.secondary),
-                ));
-            let suggestion = quiet_button()
-                .height(44.0)
-                .padding(Thickness::xy(16.0, 0.0))
-                .is_enabled(visible)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Left)
-                .automation_name(*name)
-                .content(content)
-                .on_click(context.message(Message::Suggest(index)));
-            keyed(index, suggestion)
-        });
-    let title = match folder_name(&state.work_dir) {
+    let title = match state.project_name(&state.work_dir) {
         folder if folder.is_empty() => "O que vamos fazer?".to_owned(),
         folder => format!("O que vamos fazer em {folder}?"),
     };
     let title = line(title, TITLE, palette.primary)
         .font_weight(FontWeight::SEMI_BOLD)
         .horizontal_alignment(HorizontalAlignment::Center)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 24.0))
         .automation_heading_level(AutomationHeadingLevel::Level1);
-    let folder = Border::new()
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .margin(Thickness::new(0.0, 4.0, 0.0, 20.0))
-        .content(folder_menu(state, palette, context));
     // Um pouco acima do centro, onde o olho espera o começo da página.
     Grid::new()
         .rows([GridLength::Star(2.0), GridLength::Auto, GridLength::Star(3.0)])
-        .children((StackPanel::new()
-            .grid_row(1)
-            .max_width(READING)
-            .margin(Thickness::xy(MARGIN, 0.0))
-            .children((
-                title,
-                folder,
-                composer(state, focused, palette, refs, context),
-                // A lista do "@" ocupa o lugar das sugestões, e nada se move.
-                Grid::new()
-                    .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-                    .height(SKILL * VISIBLE_SKILLS as f64 + 16.0)
-                    .children((
-                        StackPanel::new()
-                            .margin(Thickness::xy(0.0, 8.0))
-                            .opacity(if visible { 1.0 } else { 0.0 })
-                            .keyed_children(suggestions),
-                        Grid::new()
-                            .vertical_alignment(VerticalAlignment::Top)
-                            .keyed_children(skill_list(state, palette, refs, context)),
-                    )),
-            )),))
+        .children((
+            StackPanel::new()
+                .grid_row(1)
+                .max_width(READING)
+                .margin(Thickness::xy(MARGIN, 0.0))
+                .children((
+                    title,
+                    composer(state, focused, palette, refs, context),
+                    status_bar(state, palette, context),
+                )),
+            // A lista do "@" fica no espaço livre de baixo, e nada se move.
+            Grid::new()
+                .grid_row(2)
+                .max_width(READING)
+                .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0))
+                .vertical_alignment(VerticalAlignment::Top)
+                .keyed_children(skill_list(state, palette, refs, context)),
+        ))
 }
 
 pub fn conversation(
@@ -171,31 +119,26 @@ pub fn conversation(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> Grid {
-    let item = &conversation.item;
     let mut rows = vec![
         keyed("history", history(state, conversation, palette, refs, context)),
         keyed(
             "composer",
             composer(state, focused, palette, refs, context)
                 .max_width(READING)
-                .margin(Thickness::new(MARGIN, 8.0, MARGIN, 20.0))
+                .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0))
                 .grid_row(2),
+        ),
+        keyed(
+            "status",
+            Grid::new()
+                .max_width(READING)
+                .margin(Thickness::new(MARGIN, 0.0, MARGIN, 8.0))
+                .grid_row(3)
+                .children((status_bar(state, palette, context),)),
         ),
     ];
     if let Some(permission) = conversation.permissions.front() {
-        let mut action = action::describe(&permission.tool, &permission.input, &item.work_dir);
-        if matches!(permission.tool.as_str(), "Skill" | "use_skill") {
-            action.verb = "O agente sugere a skill".to_owned();
-        }
-        let replaces =
-            action.icon == Icon::Create && Path::new(&item.work_dir).join(&action.target).is_file();
-        let sheet = change_sheet(
-            &action,
-            replaces,
-            conversation.permissions.len(),
-            palette,
-            context,
-        );
+        let sheet = change_sheet(permission, conversation.permissions.len(), palette, context);
         rows.push(keyed("permission", sheet.grid_row(1)));
     }
     if let Some(list) = skill_list(state, palette, refs, context) {
@@ -211,7 +154,12 @@ pub fn conversation(
         rows.push(keyed("skills", list));
     }
     Grid::new()
-        .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .rows([
+            GridLength::STAR,
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
         .keyed_children(rows)
 }
 
@@ -222,17 +170,15 @@ fn history(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> ScrollView {
-    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool { .. });
+    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool(_));
     let mut index = 0;
     let mut views = Vec::new();
     for chunk in conversation.entries.chunk_by(|a, b| is_tool(a) && is_tool(b)) {
         let last = index + chunk.len() == conversation.entries.len();
         let view: View = match &chunk[0] {
-            Entry::Tool { .. } => {
+            Entry::Tool(_) => {
                 let actions = chunk.iter().filter_map(|entry| match entry {
-                    Entry::Tool { name, input } => {
-                        Some(action::describe(name, input, &conversation.item.work_dir))
-                    }
+                    Entry::Tool(step) => Some((Rc::clone(&step.action), step.stage)),
                     _ => None,
                 });
                 View::component::<Steps>(StepsInput {
@@ -331,19 +277,27 @@ fn file_glyph(file: &str) -> &'static str {
 
 /// O pedido de permissão, mostrado como uma folha de alteração.
 fn change_sheet(
-    action: &Action,
-    replaces: bool,
+    permission: &Permission,
     waiting: usize,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Border {
+    let action = &permission.action;
     let title = match (&action.command, action.target.is_empty()) {
         (Some(_), _) => "Executar comando".to_owned(),
         (None, true) => action.verb.clone(),
         (None, false) => format!("{} {}", action.verb, action.target),
     };
     let mut body: Vec<KeyedView> = Vec::new();
-    if replaces {
+    if action.disguised {
+        let warning =
+            "Tem caracteres invisíveis ou que trocam a ordem do texto; aqui eles aparecem como [U+…]";
+        body.push(keyed(
+            "disguised",
+            text(warning, CAPTION, palette.removed).text_wrapping(TextWrapping::Wrap),
+        ));
+    }
+    if permission.replaces {
         body.push(keyed(
             "replaces",
             text("Substitui todo o arquivo atual", CAPTION, palette.removed),
@@ -451,7 +405,7 @@ pub fn code(content: &str, palette: &Palette) -> Border {
         )
 }
 
-/// A caixa de mensagem: anexos em cima, texto no meio e os controles nas pontas.
+/// A caixa de mensagem: anexos em cima, texto no meio e os botões embaixo.
 fn composer(
     state: &State,
     focused: bool,
@@ -465,12 +419,23 @@ fn composer(
         _ if state.talk.is_some() => state.talk_status().unwrap_or_default(),
         Dictation::Listening => "Ouvindo. Enter termina, Esc descarta",
         Dictation::Transcribing => "Transcrevendo",
-        Dictation::Off if state.current().is_some() => "Responda ou digite @ para skills",
-        Dictation::Off => "Descreva a tarefa ou digite @ para skills",
+        Dictation::Off => "Digite @ para ver as skills",
     };
     // Com anexos em cima, só os cantos de baixo são arredondados.
-    let top = if draft.files.is_empty() { CORNER } else { 0.0 };
-    let corners = CornerRadius::new(top, top, CORNER, CORNER);
+    let top = if draft.files.is_empty() {
+        OVERLAY_CORNER
+    } else {
+        0.0
+    };
+    let corners = CornerRadius::new(top, top, OVERLAY_CORNER, OVERLAY_CORNER);
+    // Mais fechada que a da moldura: o contorno do campo fica todo debaixo de `cover`.
+    let inner = |corner: f64| if corner > 0.0 { corner + 4.0 } else { 0.0 };
+    let hidden = CornerRadius::new(
+        inner(top),
+        inner(top),
+        inner(OVERLAY_CORNER),
+        inner(OVERLAY_CORNER),
+    );
     let input = TextBox::new()
         .element_ref(&refs.input)
         .automation_name("Mensagem")
@@ -479,8 +444,8 @@ fn composer(
         .accepts_return(true)
         .text_wrapping(TextWrapping::Wrap)
         .background(palette.field)
-        .corner_radius(corners)
-        .padding(Thickness::new(52.0, 16.0, CONTROLS, 16.0))
+        .corner_radius(hidden)
+        .padding(Thickness::new(16.0, 16.0, 16.0, BUTTONS))
         .min_height(COMPOSER)
         .max_height(320.0)
         .on_text_changed(context.callback(|text: Rc<str>| Message::Draft(text.to_string())));
@@ -518,32 +483,19 @@ fn composer(
     let cover = Border::new()
         .is_hit_test_visible(false)
         .border_brush(fill)
-        .border_thickness(2.0)
+        .border_thickness(4.0)
         .corner_radius(corners);
-    // A linha de baixo é a dos campos do Windows: com o foco, mais grossa e na cor de destaque.
-    let line: Brush = if focused {
-        ThemeBrush::Accent.into()
-    } else {
-        palette.strong.into()
-    };
-    let underline = Border::new()
-        .is_hit_test_visible(false)
-        .grid_row_span(2)
-        .border_brush(line)
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, if focused { 2.0 } else { 1.0 }))
-        .corner_radius(CORNER);
     Border::new()
         .background(background)
         .border_brush(palette.hairline)
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 0.0))
-        .corner_radius(CORNER)
+        .border_thickness(1.0)
+        .corner_radius(OVERLAY_CORNER)
         .content(
             Grid::new().rows([GridLength::Auto, GridLength::Auto]).children((
                 Grid::new().keyed_children(attachments(&draft.files, fill, palette, context)),
                 Grid::new()
                     .grid_row(1)
-                    .children((input, cover, controls(state, palette, context))),
-                underline,
+                    .children((input, cover, controls(state, context))),
             )),
         )
 }
@@ -579,7 +531,7 @@ fn attachments(
     });
     let strip = Border::new()
         .background(fill)
-        .corner_radius(CornerRadius::new(CORNER, CORNER, 0.0, 0.0))
+        .corner_radius(CornerRadius::new(OVERLAY_CORNER, OVERLAY_CORNER, 0.0, 0.0))
         .padding(Thickness::new(8.0, 8.0, 8.0, 0.0))
         .content(
             Grid::new()
@@ -649,24 +601,18 @@ fn skill_list(
     Some(keyed("skills", list))
 }
 
-/// Anexar à esquerda; modelo e enviar à direita.
-fn controls(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+/// Anexar à esquerda; ditar, limites, conversar e parar à direita. Quem envia é o Enter.
+fn controls(state: &State, context: &ViewContext<Chat>) -> Grid {
     let current = state.current();
     let attach = composer_button(glyph::ADD, "Adicionar arquivos")
         .style(ButtonStyle::Subtle)
         .on_click(context.message(Message::PickFiles))
         .tooltip("Adicionar arquivos");
-    // Com chaves distintas, um botão nunca herda o estilo do outro.
-    let action = if current.is_some_and(|conversation| conversation.busy) {
+    let busy = current.is_some_and(|conversation| conversation.busy);
+    let stop = busy.then(|| {
         let stop = composer_button(glyph::STOP, "Parar").on_click(context.message(Message::Stop));
         keyed("stop", stop)
-    } else {
-        let send = composer_button(glyph::SEND, "Enviar")
-            .style(ButtonStyle::Accent)
-            .is_enabled(state.can_send())
-            .on_click(context.message(Message::Send));
-        keyed("send", send)
-    };
+    });
     // Ouvindo, o botão é o de terminar; transcrevendo, só espera.
     let dictate: View = match state.dictation {
         Dictation::Off => composer_button(glyph::MICROPHONE, "Ditar")
@@ -707,68 +653,160 @@ fn controls(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Gr
             keyed("talk", start)
         }
     });
-    let voice = StackPanel::new()
+    let buttons = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
-        .keyed_children(dictate.into_iter().chain(talk));
-    let model: View = match current {
-        Some(conversation) => {
-            let provider = state.provider_name(&conversation.item.provider);
-            model_name(provider, &conversation.active_model, palette)
-                .max_width(200.0)
-                .into()
-        }
-        None => model_menu(state, palette, context),
-    };
+        .keyed_children(dictate.into_iter().chain(talk).chain(stop));
     Grid::new()
         .height(36.0)
         .margin(8.0)
         .vertical_alignment(VerticalAlignment::Bottom)
-        .columns([
-            GridLength::Auto,
-            GridLength::STAR,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-        ])
+        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .children((attach, buttons.grid_column(2)))
+}
+
+/// Embaixo da caixa de mensagem: a pasta à esquerda; o modelo, o esforço e os limites à direita.
+fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let (folder, model): (View, View) = match state.current() {
+        Some(conversation) => {
+            let folder = &conversation.item.work_dir;
+            let name = line(state.project_name(folder), BODY, palette.secondary)
+                .margin(Thickness::xy(8.0, 0.0))
+                .tooltip(folder);
+            (name, chosen_model(state, conversation, palette, context))
+        }
+        None => (
+            folder_menu(state, palette, context),
+            model_menu(state, palette, context),
+        ),
+    };
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
         .column_spacing(8.0)
+        .height(40.0)
+        .margin(Thickness::xy(8.0, 0.0))
         .children((
-            attach,
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(folder),
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(1)
+                .content(model),
             Border::new()
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(2)
-                .content(model),
-            voice.grid_column(3),
-            Grid::new().grid_column(4).keyed_children([action]),
+                .content(limits_button(state, palette, context)),
         ))
+}
+
+/// Abre o painel com os limites do provedor; fora dele, nada do uso aparece.
+fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |time| time.as_secs());
+    let provider = state.shown_provider();
+    let limits = provider.and_then(|provider| state.limits.get(&provider.id));
+    let limits: Vec<_> = limits
+        .into_iter()
+        .flatten()
+        .map(|limit| {
+            let left = limit.resets_at.and_then(|until| remaining(until, now));
+            // Já renovou, mesmo que ninguém tenha perguntado de novo.
+            let renewed = limit.resets_at.is_some() && left.is_none();
+            (limit, if renewed { 0 } else { limit.used }, left)
+        })
+        .collect();
+    let name = provider.map_or("", |provider| provider.name.as_str());
+    let title = line(format!("Limites de {name}"), BODY, palette.primary)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .max_width(PANEL);
+    let rows = limits.iter().enumerate().map(|(index, (limit, used, left))| {
+        let left = match left {
+            Some(left) => format!("Renova em {left}"),
+            None => "Renovado agora há pouco".to_owned(),
+        };
+        let row = StackPanel::new().spacing(4.0).children((
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    line(&limit.name, BODY, palette.primary),
+                    percent(&limit.name, *used, palette).grid_column(1),
+                )),
+            meter(*used, palette),
+            line(
+                if limit.resets_at.is_some() {
+                    left.as_str()
+                } else {
+                    "Sem data para renovar"
+                },
+                CAPTION,
+                palette.secondary,
+            ),
+        ));
+        keyed(index, row)
+    });
+    let none = limits
+        .is_empty()
+        .then(|| keyed("none", prose(state.no_limits(), BODY, palette.secondary)));
+    let panel = StackPanel::new().width(PANEL).spacing(16.0).children((
+        title,
+        StackPanel::new().spacing(16.0).keyed_children(rows.chain(none)),
+    ));
+    quiet_button()
+        .automation_name("Limites")
+        .content(line("Limites", BODY, palette.primary))
+        .on_click(context.message(Message::ViewLimits))
+        .flyout_with(Flyout::rich(panel).placement(FlyoutPlacement::BottomEdgeAlignedRight))
+        .tooltip("Limites de uso")
+}
+
+/// Verde, amarelo e vermelho, conforme falta menos para acabar.
+fn usage_color(used: u8, palette: &Palette) -> Color {
+    match used {
+        80.. => palette.removed,
+        50.. => palette.caution,
+        _ => palette.added,
+    }
+}
+
+fn percent(name: &str, used: u8, palette: &Palette) -> TextBlock {
+    line(format!("{used}%"), CAPTION, usage_color(used, palette)).automation_name(format!("{name} {used}%"))
+}
+
+fn meter(used: u8, palette: &Palette) -> Border {
+    let filled = Border::new()
+        .width(PANEL * f64::from(used.min(100)) / 100.0)
+        .corner_radius(2.0)
+        .background(usage_color(used, palette))
+        .horizontal_alignment(HorizontalAlignment::Left);
+    Border::new()
+        .width(PANEL)
+        .height(4.0)
+        .corner_radius(2.0)
+        .background(palette.hairline)
+        .vertical_alignment(VerticalAlignment::Center)
+        .content(filled)
 }
 
 /// Projetos conhecidos e o seletor de pastas do Windows.
 fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
     const PICK: &str = "pick";
-    let projects = state.projects();
-    let same_name = |name: &str| projects.iter().filter(|project| project.name == name).count() > 1;
-    let folders = projects.iter().take(MAX_FOLDERS).map(|project| {
-        let label = if same_name(&project.name) {
-            &project.work_dir
-        } else {
-            &project.name
-        };
-        MenuItem::item(project.work_dir.clone(), label.as_str())
-    });
+    let places = state.places();
+    let folders = places.folders.iter().take(MAX_FOLDERS);
+    let folders = folders.map(|(folder, label)| MenuItem::item(folder.as_str(), label.as_str()));
     let pick = [
         MenuItem::separator("separator"),
         MenuItem::item(PICK, "Escolher outra pasta"),
     ];
-    // O nome da pasta já está no título; aqui vai onde ela fica.
-    let name = match state.work_dir.as_str() {
-        "" => "Escolher pasta",
-        folder => &short_path(folder, 56),
+    let name = match state.project_name(&state.work_dir) {
+        folder if folder.is_empty() => "Escolher pasta".to_owned(),
+        folder => folder,
     };
     quiet_button()
         .automation_name("Pasta do projeto")
         .content(dropdown(
-            labeled(glyph::FOLDER, name, palette.secondary).max_width(480.0),
+            line(name, BODY, palette.primary).max_width(240.0),
             palette,
         ))
         .menu(Menu::new(
@@ -781,48 +819,107 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         .tooltip(&state.work_dir)
 }
 
-/// Um submenu por provedor, com os modelos dele.
+/// Um submenu por provedor, com os modelos dele, e o do esforço.
 fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
-    let name = match state.selected_model() {
-        Some((provider, model)) => model_name(&provider.name, model, palette),
-        None if state.loading_providers => model_name("", "Procurando modelos", palette),
-        None => model_name("", "Escolher modelo", palette),
+    let (name, hint) = match state.selected_model() {
+        Some((provider, model)) => (model.name.as_str(), provider.name.as_str()),
+        None if state.loading_providers => ("Procurando modelos", "Procurando modelos"),
+        None => ("Escolher modelo", "Escolher modelo"),
     };
     let providers = state.providers.iter().enumerate().map(|(index, provider)| {
         if provider.models.is_empty() {
             return MenuItem::disabled(index, format!("{} (indisponível)", provider.name));
         }
         let models = provider.models.iter().enumerate();
-        let models = models.map(|(model, name)| MenuItem::item(format!("{index}/{model}"), name.as_str()));
+        let models =
+            models.map(|(model, item)| MenuItem::item(format!("{index}/{model}"), item.name.as_str()));
         MenuItem::submenu(index, provider.name.as_str(), models)
+    });
+    let effort = effort_name(state.shown_effort());
+    let efforts = effort.map(|_| {
+        [
+            MenuItem::separator("effort"),
+            MenuItem::submenu("efforts", "Esforço", effort_items()),
+        ]
     });
     let extra = [
         MenuItem::separator("separator"),
         MenuItem::item("settings", "Configurar provedores"),
     ];
-    let choose = context.callback(|key: Key| {
-        let choice = key.as_str().and_then(|key| key.split_once('/'));
-        match choice.map(|(provider, model)| (provider.parse(), model.parse())) {
-            Some((Ok(provider), Ok(model))) => Message::Select(provider, model),
-            _ => Message::Open(Page::Providers),
-        }
-    });
+    let choose = context.callback(
+        |key: Key| match key.as_str().and_then(|key| key.split_once('/')) {
+            Some((EFFORT_KEY, effort)) => Message::Effort(effort.to_owned()),
+            Some((provider, model)) => match (provider.parse(), model.parse()) {
+                (Ok(provider), Ok(model)) => Message::Select(provider, model),
+                _ => Message::Nothing,
+            },
+            None => Message::Open(Page::Providers),
+        },
+    );
     quiet_button()
         .automation_name("Modelo")
-        .content(dropdown(name.max_width(168.0), palette))
-        .menu(Menu::new(providers.chain(extra), choose))
+        .content(with_effort(name, effort, palette))
+        .menu(Menu::new(
+            providers.chain(efforts.into_iter().flatten()).chain(extra),
+            choose,
+        ))
+        .tooltip(hint)
 }
 
-/// O provedor, mais apagado, e o modelo.
-fn model_name(provider: &str, model: &str, palette: &Palette) -> Grid {
-    let gap = if provider.is_empty() { 0.0 } else { 8.0 };
-    Grid::new()
-        .columns([GridLength::Auto, GridLength::STAR])
-        .column_spacing(gap)
-        .children((
-            line(provider, BODY, palette.secondary),
-            line(model, BODY, palette.primary).grid_column(1),
-        ))
+/// O modelo de uma conversa já iniciada, que não muda mais, e o esforço, que pode mudar.
+fn chosen_model(
+    state: &State,
+    conversation: &Conversation,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> View {
+    let provider = state.provider_name(&conversation.item.provider);
+    let name = state.model_name(conversation);
+    let effort = effort_name(state.shown_effort());
+    if effort.is_none() {
+        return line(name, BODY, palette.primary)
+            .max_width(200.0)
+            .margin(Thickness::xy(8.0, 0.0))
+            .tooltip(provider);
+    }
+    let choose = context.callback(|key: Key| {
+        let effort = key.as_str().and_then(|key| key.split_once('/'));
+        effort.map_or(Message::Nothing, |(_, effort)| Message::Effort(effort.to_owned()))
+    });
+    let title = [
+        MenuItem::disabled("title", "Esforço"),
+        MenuItem::separator("separator"),
+    ];
+    quiet_button()
+        .automation_name("Esforço")
+        .content(with_effort(name, effort, palette))
+        .menu(Menu::new(title.into_iter().chain(effort_items()), choose))
+        .tooltip(provider)
+}
+
+fn effort_name(effort: Option<&str>) -> Option<&'static str> {
+    let effort = EFFORTS.iter().find(|(id, _)| Some(*id) == effort);
+    effort.map(|(_, name)| *name)
+}
+
+fn effort_items() -> impl Iterator<Item = MenuItem> {
+    let item = |(id, name)| MenuItem::item(format!("{EFFORT_KEY}/{id}"), name);
+    EFFORTS.into_iter().map(item)
+}
+
+fn with_effort(model: &str, effort: Option<&str>, palette: &Palette) -> StackPanel {
+    let effort = effort.map(|name| keyed("effort", line(name, BODY, palette.secondary)));
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children(
+            [keyed(
+                "model",
+                line(model, BODY, palette.primary).max_width(200.0),
+            )]
+            .into_iter()
+            .chain(effort),
+        )
 }
 
 fn dropdown(content: impl Into<View>, palette: &Palette) -> StackPanel {

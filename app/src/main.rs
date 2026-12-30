@@ -22,6 +22,8 @@ mod icon;
 #[cfg(windows)]
 mod markdown;
 #[cfg(windows)]
+mod menus;
+#[cfg(windows)]
 mod onnx;
 #[cfg(windows)]
 mod picker;
@@ -37,6 +39,8 @@ mod ui;
 mod update;
 #[cfg(windows)]
 mod voice;
+#[cfg(windows)]
+mod winrt;
 
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;

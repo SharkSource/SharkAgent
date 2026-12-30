@@ -9,6 +9,7 @@ use crate::onnx::Kept;
 use anyhow::{Result, anyhow};
 use model::Engine;
 use player::{Output, Player};
+pub use player::{Speaker, speakers};
 use script::Part;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +64,17 @@ impl Narrator {
     /// Cala a leitura sem perder o lugar, ou a retoma de onde parou.
     pub fn pause(&self, paused: bool) {
         self.0.output.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Código da saída de som das próximas leituras; nada é a padrão do Windows.
+    pub fn use_speaker(&self, id: Option<String>) {
+        let mut speaker = self
+            .0
+            .output
+            .speaker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *speaker = id;
     }
 
     /// Maior volume que saiu desde a última consulta; zero em silêncio.

@@ -1,5 +1,5 @@
 //! Embute `assets/shark.ico` no executável. O arquivo .res é montado aqui, para não
-//! depender do `rc.exe` nem de outro crate. Ao empacotar (`tools/package.ps1`), põe também o
+//! depender do `rc.exe` nem de outro crate. Ao empacotar (`examples/package.rs`), põe também o
 //! Windows App Runtime ao lado do executável, para ele não precisar estar instalado.
 
 use std::{env, fs, path::Path};

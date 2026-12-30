@@ -6,6 +6,7 @@ pub mod attach;
 mod claude;
 mod collection;
 pub mod config;
+pub mod disk;
 mod generic;
 mod host;
 mod incoming;
@@ -14,7 +15,7 @@ mod library;
 pub mod log;
 mod mcp;
 mod models;
-mod paths;
+pub mod paths;
 mod providers;
 mod secrets;
 pub mod servers;
@@ -24,6 +25,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod tree;
 
 use crate::protocol::{Command, Event};
 use anyhow::Result;

@@ -2,7 +2,7 @@
 //! qualquer acesso fora da pasta de trabalho, exigem permissão.
 
 use super::adapter::Cancel;
-use super::paths::{Resolved, canonical, key, protected, resolve};
+use super::paths::{self, Protected, canonical};
 use super::shell;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,15 @@ pub struct Context {
 }
 
 impl Context {
-    fn resolve(&self, path: &str) -> Result<Resolved> {
-        resolve(&self.work_dir, path, &self.protected)
+    /// Caminho real. `allowed` diz se o usuário permitiu este acesso; sem isso, uma pasta
+    /// trocada por um atalho depois da checagem levaria a ferramenta para fora.
+    fn resolve(&self, path: &str, allowed: bool) -> Result<PathBuf> {
+        let found = paths::resolve(&self.work_dir, path, &self.protected)?;
+        ensure!(
+            allowed || !found.outside,
+            "o caminho mudou e agora está fora da pasta de trabalho: {path}"
+        );
+        Ok(found.path)
     }
 }
 
@@ -182,13 +189,14 @@ impl Tool {
     pub fn needs_permission(&self, context: &Context) -> Result<bool> {
         match self {
             Self::ReadFile { path, .. } | Self::ListDir { path } | Self::SearchText { path, .. } => {
-                Ok(context.resolve(path)?.outside)
+                paths::needs_permission(&context.work_dir, path, &context.protected)
             }
             Self::WriteFile { .. } | Self::EditFile { .. } | Self::RunCommand { .. } => Ok(true),
         }
     }
 
-    pub async fn run(self, context: Arc<Context>, cancel: Cancel) -> Result<String> {
+    /// `allowed`: o usuário permitiu esta chamada.
+    pub async fn run(self, context: Arc<Context>, cancel: Cancel, allowed: bool) -> Result<String> {
         if let Self::RunCommand {
             command,
             timeout_seconds,
@@ -201,17 +209,19 @@ impl Tool {
                 Some(code) => format!("código de saída {code}"),
                 None => "encerrado".to_owned(),
             };
-            let text = format!("{}\n[{status}]", truncate(output.text.trim_end()));
+            let text = format!("{}\n[{status}]", shorten(output.text.trim_end(), output.omitted));
             return Ok(text.trim_start().to_owned());
         }
-        tokio::task::spawn_blocking(move || self.run_on_files(&context, &cancel)).await?
+        tokio::task::spawn_blocking(move || self.run_on_files(&context, &cancel, allowed)).await?
     }
 
-    fn run_on_files(self, context: &Context, cancel: &Cancel) -> Result<String> {
+    fn run_on_files(self, context: &Context, cancel: &Cancel, allowed: bool) -> Result<String> {
         match self {
-            Self::ReadFile { path, offset, limit } => read_file(&context.resolve(&path)?.path, offset, limit),
+            Self::ReadFile { path, offset, limit } => {
+                read_file(&context.resolve(&path, allowed)?, offset, limit)
+            }
             Self::WriteFile { path, content } => {
-                let target = context.resolve(&path)?.path;
+                let target = context.resolve(&path, allowed)?;
                 if let Some(folder) = target.parent() {
                     std::fs::create_dir_all(folder)?;
                 }
@@ -224,23 +234,23 @@ impl Tool {
                 new_text,
                 replace_all,
             } => {
-                let target = context.resolve(&path)?.path;
+                let target = context.resolve(&path, allowed)?;
                 let (text, count) = edit(&read_text(&target)?, old_text, new_text, replace_all)?;
                 std::fs::write(target, text)?;
                 Ok(format!("{count} trecho(s) alterado(s) em {path}"))
             }
-            Self::ListDir { path } => list_dir(&context.resolve(&path)?.path),
+            Self::ListDir { path } => list_dir(&context.resolve(&path, allowed)?),
             Self::SearchText {
                 text,
                 path,
                 ignore_case,
             } => {
-                let root = context.resolve(&path)?.path;
+                let root = context.resolve(&path, allowed)?;
                 let mut search = Search {
                     needle: if ignore_case { text.to_lowercase() } else { text },
                     ignore_case,
                     base: canonical(&context.work_dir)?,
-                    protected: protected(&context.protected)?,
+                    protected: Protected::new(&context.protected)?,
                     cancel,
                     matches: Vec::new(),
                 };
@@ -252,6 +262,11 @@ impl Tool {
 }
 
 pub fn truncate(text: &str) -> String {
+    shorten(text, 0)
+}
+
+/// `omitted` conta o que já ficou de fora do meio do texto.
+fn shorten(text: &str, omitted: usize) -> String {
     let count = text.chars().count();
     if count <= MAX_OUTPUT {
         return text.to_owned();
@@ -261,7 +276,7 @@ pub fn truncate(text: &str) -> String {
     let end: String = text.chars().skip(count - half).collect();
     format!(
         "{start}\n\n[... {} caracteres omitidos ...]\n\n{end}",
-        count - MAX_OUTPUT
+        count - MAX_OUTPUT + omitted
     )
 }
 
@@ -330,7 +345,7 @@ struct Search<'a> {
     ignore_case: bool,
     /// Os resultados são relativos a esta pasta.
     base: PathBuf,
-    protected: [String; 2],
+    protected: Protected,
     cancel: &'a Cancel,
     matches: Vec<String>,
 }
@@ -375,7 +390,7 @@ impl Search<'_> {
 
     fn file(&mut self, path: &Path) {
         let small = std::fs::metadata(path).is_ok_and(|info| info.len() <= MAX_SEARCH_BYTES);
-        if !small || self.protected.contains(&key(path)) {
+        if !small || self.protected.has(path) {
             return;
         }
         let Ok(bytes) = std::fs::read(path) else { return };

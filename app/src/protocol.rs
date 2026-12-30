@@ -57,17 +57,23 @@ pub enum Command {
         provider: String,
         model: String,
         work_dir: String,
+        /// Um de `EFFORTS`; sem ele, o padrão do provedor.
+        effort: Option<String>,
+    },
+    SetEffort {
+        session_id: String,
+        effort: String,
+    },
+    /// Pergunta quanto do plano já foi usado, sem precisar de uma conversa.
+    CheckLimits {
+        provider: String,
     },
     OpenConversation {
         session_id: String,
     },
-    PinConversation {
+    ChangeConversation {
         session_id: String,
-        pinned: bool,
-    },
-    RenameConversation {
-        session_id: String,
-        title: String,
+        change: ItemChange,
     },
     DeleteConversation {
         session_id: String,
@@ -86,6 +92,31 @@ pub enum Command {
     Interrupt {
         session_id: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemChange {
+    Pin(bool),
+    Rename(String),
+    Unread(bool),
+    Archive(bool),
+    /// Grupo criado pelo usuário; vazio tira a conversa do grupo em que está.
+    Section(String),
+    /// Pasta em que o agente passa a trabalhar.
+    Move(String),
+}
+
+impl ItemChange {
+    pub fn apply(&self, item: &mut ConversationItem) {
+        match self {
+            Self::Pin(on) => item.pinned = *on,
+            Self::Rename(title) => item.title.clone_from(title),
+            Self::Unread(on) => item.unread = *on,
+            Self::Archive(on) => item.archived = *on,
+            Self::Section(name) => item.section.clone_from(name),
+            Self::Move(folder) => item.work_dir.clone_from(folder),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,12 +221,31 @@ pub struct ReviewFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelItem {
+    pub id: String,
+    pub name: String,
+    /// O esforço que ele usa se ninguém escolher outro; vazio se não aceita um.
+    pub effort: Option<String>,
+}
+
+impl ModelItem {
+    /// Um modelo de que só se sabe o identificador.
+    pub fn plain(id: String) -> Self {
+        Self {
+            name: id.clone(),
+            id,
+            effort: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
     pub id: String,
     /// O campo "type" do providers.json.
     pub kind: String,
     pub name: String,
-    pub models: Vec<String>,
+    pub models: Vec<ModelItem>,
     pub base_url: String,
     /// Se há uma chave salva. A chave em si nunca sai do agente.
     pub has_key: bool,
@@ -203,7 +253,7 @@ pub struct Provider {
     pub problem: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConversationItem {
     pub session_id: String,
     pub title: String,
@@ -211,8 +261,43 @@ pub struct ConversationItem {
     pub model: String,
     pub work_dir: String,
     pub pinned: bool,
+    /// Grupo da lateral, criado pelo usuário.
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub unread: bool,
     /// Milissegundos desde 1970.
     pub updated_at: u64,
+}
+
+/// Quanto o modelo pensa antes de responder, do menor para o maior.
+pub const EFFORTS: [(&str, &str); 5] = [
+    ("low", "Baixo"),
+    ("medium", "Médio"),
+    ("high", "Alto"),
+    ("xhigh", "Muito alto"),
+    ("max", "Máximo"),
+];
+
+/// Como está uma conversa. O que o provedor não informa fica vazio.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    /// Nome do modelo para mostrar, ex.: "Opus 5.5".
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    /// Para mostrar, ex.: "Semanal".
+    pub name: String,
+    /// Quanto já foi usado, em porcentagem.
+    pub used: u8,
+    /// Quando volta a zero, em segundos desde 1970.
+    pub resets_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,7 +317,27 @@ pub enum HistoryEntry {
     Tool {
         name: String,
         input: Value,
+        /// O usuário negou, ou a resposta parou antes de ele permitir: não foi feita.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        denied: bool,
     },
+}
+
+/// A ação a que um pedido de permissão se refere: a última igual ou, se o provedor mudou algo
+/// nos dados, a última da mesma ferramenta. `steps` traz a posição de cada uma.
+pub fn step_of<'a>(
+    steps: impl DoubleEndedIterator<Item = (usize, &'a str, &'a Value)>,
+    tool: &str,
+    input: &Value,
+) -> Option<usize> {
+    let mut similar = None;
+    for (index, _, data) in steps.rev().filter(|(_, name, _)| *name == tool) {
+        if data == input {
+            return Some(index);
+        }
+        similar = similar.or(Some(index));
+    }
+    similar
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -355,6 +460,16 @@ pub enum Event {
         item: ConversationItem,
         busy: bool,
         entries: Vec<HistoryEntry>,
+        status: Status,
+    },
+    Status {
+        session_id: String,
+        status: Status,
+    },
+    /// Limites de uso do provedor, os mesmos em todas as conversas. Vazio: não há nenhum.
+    Limits {
+        provider: String,
+        limits: Vec<Limit>,
     },
     Session {
         session_id: String,
@@ -375,6 +490,17 @@ pub enum Event {
         id: String,
         tool: String,
         input: Value,
+    },
+    /// O pedido acabou: foi respondido ou não vale mais.
+    PermissionClosed {
+        session_id: String,
+        id: String,
+        /// A ação não será feita.
+        denied: bool,
+    },
+    /// A conversa pedida em `StartSession` não pôde começar.
+    StartFailed {
+        message: String,
     },
     TurnEnd {
         session_id: String,

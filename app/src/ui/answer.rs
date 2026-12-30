@@ -5,8 +5,9 @@ use super::theme::{
     BODY, CAPTION, Palette, SUBTITLE, card, code_family, glyph, icon, icon_button, labeled, line, mono,
     prose, quiet_button, text, with_fallback,
 };
-use crate::action::{Action, Icon};
+use crate::action::{Action, Icon, Stage};
 use crate::markdown::{self, Block, Span};
+use std::rc::Rc;
 use std::time::Duration;
 use windows_reactor::*;
 
@@ -259,6 +260,9 @@ fn rich(spans: &[Span]) -> RichTextBlock {
                 text: span.text.clone(),
                 uri: uri.clone(),
             }));
+            if let Some(host) = markdown::destination(&span.text, uri) {
+                inlines.push(RichTextInline::Run(RichTextRun::plain(format!(" ({host})"))));
+            }
             continue;
         }
         for (index, line) in span.text.split('\n').enumerate() {
@@ -286,7 +290,7 @@ pub struct Steps {
 
 #[derive(Clone, PartialEq)]
 pub struct StepsInput {
-    pub actions: Vec<Action>,
+    pub actions: Vec<(Rc<Action>, Stage)>,
     pub palette: Palette,
     pub live: bool,
 }
@@ -325,7 +329,7 @@ impl Component for Steps {
         let mut parts = vec![keyed("header", header)];
         if open {
             let rows = input.actions.iter().enumerate();
-            let rows = rows.map(|(index, action)| keyed(index, step(action, palette)));
+            let rows = rows.map(|(index, (action, stage))| keyed(index, step(action, *stage, palette)));
             parts.push(keyed(
                 "steps",
                 Border::new()
@@ -340,7 +344,12 @@ impl Component for Steps {
     }
 }
 
-fn step(action: &Action, palette: &Palette) -> Grid {
+fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
+    let end: View = match stage {
+        Stage::Done => counts(action, palette).into(),
+        Stage::Waiting => text("Aguardando", CAPTION, palette.secondary).into(),
+        Stage::Denied => text("Negada", CAPTION, palette.removed).into(),
+    };
     Grid::new()
         .height(28.0)
         .column_spacing(8.0)
@@ -360,7 +369,7 @@ fn step(action: &Action, palette: &Palette) -> Grid {
                 .font_family(with_fallback(code_family()))
                 .grid_column(2)
                 .tooltip(&action.target),
-            counts(action, palette).grid_column(3),
+            Grid::new().grid_column(3).children((end,)),
         ))
 }
 
@@ -399,8 +408,9 @@ fn icon_glyph(icon: Icon) -> &'static str {
     }
 }
 
-/// Ex.: "Leu 2 arquivos, editou 1 arquivo, executou 1 comando".
-fn summary(actions: &[Action]) -> String {
+/// Ex.: "Leu 2 arquivos, editou 1 arquivo, executou 1 comando". O que não foi feito é dito
+/// à parte.
+fn summary(actions: &[(Rc<Action>, Stage)]) -> String {
     let kinds = [
         (Icon::Read, "leu", "arquivo"),
         (Icon::List, "listou", "pasta"),
@@ -412,13 +422,23 @@ fn summary(actions: &[Action]) -> String {
         (Icon::Other, "usou", "ferramenta"),
     ];
     let parts = kinds.into_iter().filter_map(|(icon, verb, noun)| {
-        let count = actions.iter().filter(|action| action.icon == icon).count();
+        let done = actions.iter().filter(|(_, stage)| *stage == Stage::Done);
+        let count = done.filter(|(action, _)| action.icon == icon).count();
         let (first, rest) = noun.split_once(' ').map_or((noun, ""), |(a, b)| (a, b));
         let plural = if count > 1 { "s" } else { "" };
         let space = if rest.is_empty() { "" } else { " " };
         (count > 0).then(|| format!("{verb} {count} {first}{plural}{space}{rest}"))
     });
-    let summary = parts.collect::<Vec<_>>().join(", ");
+    let pending = [
+        (Stage::Waiting, "ação aguarda", "ações aguardam", "sua permissão"),
+        (Stage::Denied, "ação negada", "ações negadas", ""),
+    ];
+    let pending = pending.into_iter().filter_map(|(stage, one, many, rest)| {
+        let count = actions.iter().filter(|(_, other)| *other == stage).count();
+        let name = if count > 1 { many } else { one };
+        (count > 0).then(|| format!("{count} {name} {rest}").trim_end().to_owned())
+    });
+    let summary = parts.chain(pending).collect::<Vec<_>>().join(", ");
     let mut chars = summary.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     first.unwrap_or_default() + chars.as_str()
@@ -441,12 +461,24 @@ mod tests {
 
     #[test]
     fn summarizes_actions_in_one_sentence() {
-        let action = |name: &str| crate::action::describe(name, &json!({ "path": "a" }), "C:\\x");
+        let action = |name: &str| {
+            let action = crate::action::describe(name, &json!({ "path": "a" }), "C:\\x");
+            (Rc::new(action), Stage::Done)
+        };
         let actions = ["Read", "Edit", "Read", "WebFetch", "WebSearch", "Bash"].map(action);
         assert_eq!(
             summary(&actions),
             "Leu 2 arquivos, fez 2 consultas na web, editou 1 arquivo, executou 1 comando"
         );
         assert_eq!(summary(&[action("list_dir")]), "Listou 1 pasta");
+        let mut actions = actions.to_vec();
+        for (index, stage) in [(1, Stage::Denied), (3, Stage::Denied), (5, Stage::Waiting)] {
+            actions[index].1 = stage;
+        }
+        assert_eq!(
+            summary(&actions),
+            "Leu 2 arquivos, fez 1 consulta na web, 1 ação aguarda sua permissão, 2 ações negadas"
+        );
+        assert_eq!(summary(&actions[5..]), "1 ação aguarda sua permissão");
     }
 }

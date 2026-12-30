@@ -101,25 +101,39 @@ pub fn view(
     Grid::new()
         .height(BAR)
         .columns([GridLength::Pixel(pane), GridLength::Auto])
-        .children((brand(palette, pane > sidebar::COMPACT), strip))
+        .children((brand(palette, pane > sidebar::COMPACT, context), strip))
 }
 
-/// O ícone do app e, com a lateral aberta, o nome dele.
-fn brand(palette: &Palette, named: bool) -> StackPanel {
+/// O ícone do app e, com a lateral aberta, o nome dele e o botão de recolhê-la.
+fn brand(palette: &Palette, open: bool, context: &ViewContext<Chat>) -> Grid {
     let icon = Image::new()
         .source_data(EncodedImage::from_static(include_bytes!(
             "../../assets/shark.png"
         )))
         .width(16.0)
         .height(16.0);
-    let name = named.then(|| keyed("name", text("SharkAgent", super::theme::CAPTION, palette.primary)));
-    StackPanel::new()
+    let name = open.then(|| keyed("name", text("SharkAgent", super::theme::CAPTION, palette.primary)));
+    let brand = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .vertical_alignment(VerticalAlignment::Center)
         .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
         .spacing(16.0)
         .is_hit_test_visible(false)
-        .keyed_children([keyed("icon", icon)].into_iter().chain(name))
+        .keyed_children([keyed("icon", icon)].into_iter().chain(name));
+    let collapse = open.then(|| {
+        let button = icon_button(glyph::PANE, "Recolher a lateral", palette.primary)
+            .on_click(context.message(Message::TogglePane))
+            .tooltip("Recolher a lateral");
+        keyed("collapse", button)
+    });
+    let collapse = StackPanel::new()
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+        .keyed_children(collapse);
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .children((brand, collapse))
 }
 
 fn tab(

@@ -1,18 +1,28 @@
 //! Estado da interface, sem nada de WinUI: recebe eventos do agente e ações do
 //! usuário e devolve os comandos a enviar.
 
+use crate::action::{self, Action, Icon, Stage};
 use crate::adding::Adding;
 use crate::agent::config::{ProviderEdit, is_valid_url};
+use crate::agent::paths::is_remote;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, LibraryChange, Plugin, ProjectSkills, Provider, Server,
-    ServerChange, Skill, SkillSource,
+    Command, ConversationItem, Event, HistoryEntry, ItemChange, LibraryChange, Limit, ModelItem, Plugin,
+    ProjectSkills, Provider, Server, ServerChange, Skill, SkillSource, Status, step_of,
 };
+use crate::settings::ProjectMark;
 use crate::voice::script::{self, Part};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Idade a partir da qual o uso do plano é perguntado de novo.
+const LIMITS_AGE: Duration = Duration::from_secs(5 * 60);
+/// O mesmo, quando o usuário abre o painel para ver.
+const LIMITS_AGE_OPEN: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
@@ -59,9 +69,30 @@ pub enum Link {
 pub enum Entry {
     User { text: String, files: Vec<String> },
     Agent(String),
-    Tool { name: String, input: Value },
+    Tool(Step),
     Notice(String),
     Error(String),
+}
+
+/// Uma ação do agente, descrita uma vez só: comparar os textos a cada redesenho pesaria.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    name: String,
+    input: Value,
+    pub action: Rc<Action>,
+    pub stage: Stage,
+}
+
+impl Step {
+    fn new(name: String, input: Value, work_dir: &str, stage: Stage) -> Self {
+        let action = Rc::new(action::describe(&name, &input, work_dir));
+        Self {
+            name,
+            input,
+            action,
+            stage,
+        }
+    }
 }
 
 /// Mensagem sendo escrita.
@@ -90,8 +121,11 @@ pub struct Mention {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permission {
     pub id: String,
-    pub tool: String,
-    pub input: Value,
+    pub action: Rc<Action>,
+    /// Um arquivo que já existe será trocado por inteiro.
+    pub replaces: bool,
+    /// Posição da ação em `Conversation::entries`.
+    entry: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +133,7 @@ pub struct Conversation {
     pub item: ConversationItem,
     /// Modelo informado pelo provedor, ex.: o que está por trás de "opus".
     pub active_model: String,
+    pub status: Status,
     pub entries: Vec<Entry>,
     pub permissions: VecDeque<Permission>,
     pub busy: bool,
@@ -233,22 +268,110 @@ pub fn size_label(bytes: usize) -> String {
 /// Diálogo aberto sobre a janela.
 #[derive(Clone, PartialEq)]
 pub enum Dialog {
-    Delete { session_id: String, title: String },
-    Rename { session_id: String, title: String },
+    Delete {
+        session_id: String,
+        title: String,
+    },
+    Rename {
+        target: Target,
+        title: String,
+    },
+    /// Seção nova, para pôr a conversa ou o projeto nela.
+    Section {
+        target: Target,
+        name: String,
+    },
+    DeleteProject {
+        folder: String,
+        name: String,
+        conversations: usize,
+    },
     Provider(ProviderForm),
-    RemoveProvider { id: String, name: String },
+    RemoveProvider {
+        id: String,
+        name: String,
+    },
     Import(ImportForm),
     RemoveSkill(String),
-    RemovePlugin { id: String, name: String },
+    RemovePlugin {
+        id: String,
+        name: String,
+    },
     Server(ServerForm),
     RemoveServer(String),
+}
+
+impl Dialog {
+    /// O que ele propõe não dá para desfazer.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::Delete { .. }
+            | Self::DeleteProject { .. }
+            | Self::RemoveProvider { .. }
+            | Self::RemoveSkill(_)
+            | Self::RemovePlugin { .. }
+            | Self::RemoveServer(_) => true,
+            Self::Rename { .. }
+            | Self::Section { .. }
+            | Self::Provider(_)
+            | Self::Import(_)
+            | Self::Server(_) => false,
+        }
+    }
+}
+
+/// O que está sendo organizado na lateral.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// `session_id`
+    Conversation(String),
+    /// A pasta.
+    Project(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectChange {
+    Pin(bool),
+    /// Só no app; a pasta não é renomeada.
+    Rename(String),
+    /// Vazio tira o projeto da seção em que está.
+    Section(String),
+    /// Vale também para as conversas dele.
+    Archive(bool),
+}
+
+/// Para onde dá para mover conversas e projetos. Calculado uma vez por redesenho: cada linha
+/// da lateral e da busca tem um menu com isto.
+pub struct Places {
+    pub projects: Vec<Project>,
+    pub sections: Vec<String>,
+    /// Os projetos usados há menos tempo: a pasta e o nome a mostrar.
+    pub folders: Vec<(String, String)>,
+}
+
+/// Projetos oferecidos em um menu.
+pub const MAX_FOLDERS: usize = 10;
+
+/// Nome do projeto ou, se houver outro igual, a pasta.
+pub fn project_label<'a>(projects: &[Project], project: &'a Project) -> &'a str {
+    let same = projects.iter().filter(|other| other.name == project.name);
+    if same.count() > 1 {
+        &project.work_dir
+    } else {
+        &project.name
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Project {
     pub work_dir: String,
     pub name: String,
+    /// Sem contar as arquivadas.
     pub conversations: usize,
+    pub section: String,
+    pub pinned: bool,
+    /// Foi arquivado e, desde então, nenhuma conversa dele voltou.
+    pub archived: bool,
 }
 
 pub struct State {
@@ -262,6 +385,8 @@ pub struct State {
     pub provider: Option<usize>,
     pub model: Option<usize>,
     pub list: Vec<ConversationItem>,
+    /// Escolhas do usuário para os projetos, salvas nas preferências.
+    pub marks: Vec<ProjectMark>,
     pub open: HashMap<String, Conversation>,
     pub skills: Vec<Skill>,
     pub plugins: Vec<Plugin>,
@@ -287,6 +412,11 @@ pub struct State {
     pub loading_providers: bool,
     /// Provedor e modelo da última vez, escolhidos quando a lista chegar.
     pub preferred: (String, String),
+    /// Esforço das próximas conversas; nenhum, o padrão do provedor.
+    pub effort: Option<String>,
+    /// Limites de uso informados por cada provedor.
+    pub limits: HashMap<String, Vec<Limit>>,
+    limits_asked: HashMap<String, Instant>,
     /// Texto da página de busca.
     pub query: String,
     /// O modelo de voz está neste computador.
@@ -333,14 +463,13 @@ pub fn folder_name(path: &str) -> String {
 }
 
 /// No Windows, `C:\Proj` e `c:\proj\` são a mesma pasta.
-fn same_folder(a: &str, b: &str) -> bool {
-    let key = |path: &str| {
-        path.trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    key(a) == key(b)
+pub fn same_folder(a: &str, b: &str) -> bool {
+    folder_key(a) == folder_key(b)
+}
+
+fn folder_key(path: &str) -> String {
+    let path = path.trim().replace('/', "\\");
+    path.trim_end_matches('\\').to_lowercase()
 }
 
 impl State {
@@ -354,6 +483,7 @@ impl State {
             provider: None,
             model: None,
             list: Vec::new(),
+            marks: Vec::new(),
             open: HashMap::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
@@ -370,6 +500,9 @@ impl State {
             dialog: None,
             loading_providers: false,
             preferred: Default::default(),
+            effort: None,
+            limits: HashMap::new(),
+            limits_asked: HashMap::new(),
             query: String::new(),
             has_voice: false,
             read_aloud: false,
@@ -396,7 +529,7 @@ impl State {
         }
     }
 
-    pub fn selected_model(&self) -> Option<(&Provider, &String)> {
+    pub fn selected_model(&self) -> Option<(&Provider, &ModelItem)> {
         let provider = self.providers.get(self.provider?)?;
         Some((provider, provider.models.get(self.model?)?))
     }
@@ -500,47 +633,106 @@ impl State {
         }
     }
 
-    /// Pastas com conversas, da usada mais recentemente para a mais antiga. A
-    /// pasta atual entra mesmo sem conversas.
+    fn mark(&self, folder: &str) -> Option<&ProjectMark> {
+        self.marks.iter().find(|mark| same_folder(&mark.folder, folder))
+    }
+
+    /// O nome que o usuário deu ao projeto ou, sem um, o da pasta.
+    pub fn project_name(&self, folder: &str) -> String {
+        let name = self.mark(folder).map(|mark| mark.name.clone());
+        name.filter(|name| !name.is_empty())
+            .unwrap_or_else(|| folder_name(folder))
+    }
+
+    /// Pastas com conversas, da usada mais recentemente para a mais antiga. A pasta atual
+    /// e as que o usuário organizou entram mesmo sem conversas.
     pub fn projects(&self) -> Vec<Project> {
-        let mut projects: Vec<Project> = Vec::new();
-        for item in &self.list {
-            match projects
-                .iter_mut()
-                .find(|p| same_folder(&p.work_dir, &item.work_dir))
-            {
-                Some(project) => project.conversations += 1,
-                None => projects.push(Project {
-                    work_dir: item.work_dir.clone(),
-                    name: folder_name(&item.work_dir),
-                    conversations: 1,
-                }),
-            }
-        }
-        if !self.work_dir.trim().is_empty()
-            && !projects.iter().any(|p| same_folder(&p.work_dir, &self.work_dir))
-        {
-            let name = folder_name(&self.work_dir);
-            projects.insert(
-                0,
-                Project {
-                    work_dir: self.work_dir.clone(),
-                    name,
-                    conversations: 0,
-                },
-            );
-        }
+        let mut projects = self.all_projects();
+        projects.retain(|project| !project.archived);
         projects
     }
 
-    /// Conversas cujo título ou pasta contém o texto procurado.
+    /// Como `projects`, com os arquivados no fim.
+    pub fn all_projects(&self) -> Vec<Project> {
+        let mut projects: Vec<Project> = Vec::new();
+        // Posição de cada pasta em `projects`.
+        let mut known: HashMap<String, usize> = HashMap::new();
+        let mut find = |projects: &mut Vec<Project>, folder: &str| {
+            *known.entry(folder_key(folder)).or_insert_with(|| {
+                projects.push(self.describe(folder));
+                projects.len() - 1
+            })
+        };
+        for item in &self.list {
+            let at = find(&mut projects, &item.work_dir);
+            projects[at].conversations += usize::from(!item.archived);
+        }
+        for mark in &self.marks {
+            if mark.pinned || !mark.section.is_empty() {
+                find(&mut projects, &mark.folder);
+            }
+        }
+        if !self.work_dir.trim().is_empty() {
+            let count = projects.len();
+            if find(&mut projects, &self.work_dir) == count {
+                projects.rotate_right(1);
+            }
+        }
+        for project in &mut projects {
+            project.archived &= project.conversations == 0;
+        }
+        projects.sort_by_key(|project| project.archived);
+        projects
+    }
+
+    fn describe(&self, folder: &str) -> Project {
+        let mark = self.mark(folder).cloned().unwrap_or_default();
+        Project {
+            work_dir: folder.to_owned(),
+            name: self.project_name(folder),
+            conversations: 0,
+            section: mark.section,
+            pinned: mark.pinned,
+            archived: mark.archived,
+        }
+    }
+
+    /// Conversas cujo título ou pasta contém o texto procurado, com as arquivadas no fim.
     pub fn search(&self) -> impl Iterator<Item = &ConversationItem> {
         let query = self.query.trim().to_lowercase();
-        self.list.iter().filter(move |item| {
+        let found = self.list.iter().filter(|item| {
             format!("{}\n{}", item.title, item.work_dir)
                 .to_lowercase()
                 .contains(&query)
-        })
+        });
+        let (archived, active): (Vec<_>, Vec<_>) = found.partition(|item| item.archived);
+        active.into_iter().chain(archived)
+    }
+
+    pub fn places(&self) -> Places {
+        let projects = self.projects();
+        // Um a mais: a pasta em que o item já está não é oferecida.
+        let folders = projects.iter().take(MAX_FOLDERS + 1).map(|project| {
+            let label = project_label(&projects, project).to_owned();
+            (project.work_dir.clone(), label)
+        });
+        Places {
+            folders: folders.collect(),
+            sections: self.sections(&projects),
+            projects,
+        }
+    }
+
+    /// Seções criadas pelo usuário, em ordem alfabética. Uma seção existe enquanto tem
+    /// conversas ou projetos.
+    fn sections(&self, projects: &[Project]) -> Vec<String> {
+        let active = self.list.iter().filter(|item| !item.archived);
+        let projects = projects.iter().map(|project| project.section.clone());
+        let names = active.map(|item| item.section.clone()).chain(projects);
+        let mut names: Vec<_> = names.filter(|name| !name.is_empty()).collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        names
     }
 
     pub fn can_send(&self) -> bool {
@@ -576,16 +768,124 @@ impl State {
         self.page = page;
         match &self.page {
             Page::Conversation(session_id) => {
-                vec![Command::OpenConversation {
+                let session_id = session_id.clone();
+                let mut commands = vec![Command::OpenConversation {
                     session_id: session_id.clone(),
-                }]
+                }];
+                if self.find(&session_id).is_some_and(|item| item.unread) {
+                    commands.extend(self.change(session_id, ItemChange::Unread(false)));
+                }
+                commands
             }
             Page::Skills | Page::Plugins | Page::Servers => vec![Command::ListLibrary {
                 work_dir: self.work_dir.clone(),
             }],
             Page::Providers => self.refresh_providers(),
-            Page::New | Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
+            Page::New => self.check_limits(),
+            Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
         }
+    }
+
+    /// Provedor da conversa na tela ou o escolhido para a próxima.
+    pub fn shown_provider(&self) -> Option<&Provider> {
+        match self.current() {
+            Some(conversation) => self.providers.iter().find(|p| p.id == conversation.item.provider),
+            None => self.selected_model().map(|(provider, _)| provider),
+        }
+    }
+
+    /// O Claude é o único com plano.
+    fn is_claude(&self) -> bool {
+        self.shown_provider()
+            .is_some_and(|provider| provider.kind == "claude-code")
+    }
+
+    /// O modelo de uma conversa, pela lista do provedor. "default" é como o Claude Code
+    /// chama o padrão da conta, que é o primeiro da lista.
+    fn model_item(&self, conversation: &Conversation) -> Option<&ModelItem> {
+        let provider = &conversation.item.provider;
+        let models = &self.providers.iter().find(|p| p.id == *provider)?.models;
+        let model = &conversation.active_model;
+        let listed = models.iter().find(|item| item.id == *model);
+        listed.or_else(|| models.first().filter(|_| model == "default"))
+    }
+
+    /// O que o provedor informou ou, enquanto ele não responde, o nome da lista.
+    pub fn model_name<'a>(&'a self, conversation: &'a Conversation) -> &'a str {
+        if !conversation.status.model.is_empty() {
+            return &conversation.status.model;
+        }
+        match (self.model_item(conversation), conversation.active_model.as_str()) {
+            (Some(item), _) => &item.name,
+            (None, "default") => "Claude",
+            (None, model) => model,
+        }
+    }
+
+    /// Esforço da conversa na tela ou da próxima; vazio se o modelo não aceita um.
+    pub fn shown_effort(&self) -> Option<&str> {
+        let (chosen, item) = match self.current() {
+            Some(conversation) => {
+                let chosen = conversation.status.effort.as_deref();
+                if !conversation.status.model.is_empty() {
+                    return chosen;
+                }
+                (chosen, self.model_item(conversation)?)
+            }
+            None => (self.effort.as_deref(), self.selected_model()?.1),
+        };
+        let usual = item.effort.as_deref()?;
+        Some(chosen.unwrap_or(usual))
+    }
+
+    /// Atualiza o uso do plano do provedor na tela, se o que há já estiver velho.
+    fn check_limits(&mut self) -> Commands {
+        self.ask_limits(LIMITS_AGE)
+    }
+
+    /// O usuário abriu o painel de limites.
+    pub fn view_limits(&mut self) -> Commands {
+        self.ask_limits(LIMITS_AGE_OPEN)
+    }
+
+    /// Por que não há limites a mostrar.
+    pub fn no_limits(&self) -> &'static str {
+        let Some(provider) = self.shown_provider() else {
+            return "Escolha um modelo para ver os limites do provedor.";
+        };
+        match provider.kind.as_str() {
+            "claude-code" if self.limits.contains_key(&provider.id) => {
+                "Esta conta não tem limites de plano: o uso é cobrado pela chave de API."
+            }
+            "claude-code" => "Consultando o Claude Code.",
+            "google" => "O Google não informa o uso pela API.",
+            _ => "Aparecem depois da próxima resposta, se o provedor os informar.",
+        }
+    }
+
+    fn ask_limits(&mut self, age: Duration) -> Commands {
+        let Some(provider) = self.shown_provider().filter(|_| self.is_claude()) else {
+            return Vec::new();
+        };
+        let id = provider.id.clone();
+        let recent = |asked: &Instant| asked.elapsed() < age;
+        if provider.problem.is_some() || self.limits_asked.get(&id).is_some_and(recent) {
+            return Vec::new();
+        }
+        self.limits_asked.insert(id.clone(), Instant::now());
+        vec![Command::CheckLimits { provider: id }]
+    }
+
+    pub fn set_effort(&mut self, effort: String) -> Commands {
+        self.effort = Some(effort.clone());
+        let Some(conversation) = self.current_mut() else {
+            return Vec::new();
+        };
+        conversation.status.effort = Some(effort.clone());
+        vec![Command::SetEffort {
+            session_id: conversation.item.session_id.clone(),
+            effort,
+        }]
     }
 
     pub fn refresh_providers(&mut self) -> Commands {
@@ -742,8 +1042,9 @@ impl State {
         self.composing_mut().files.retain(|other| other != file);
     }
 
-    pub fn select(&mut self, provider: usize, model: usize) {
+    pub fn select(&mut self, provider: usize, model: usize) -> Commands {
         (self.provider, self.model) = (Some(provider), Some(model));
+        self.check_limits()
     }
 
     pub fn send(&mut self) -> Commands {
@@ -754,16 +1055,23 @@ impl State {
         if let Some(conversation) = self.current_mut() {
             let message = std::mem::take(&mut conversation.draft);
             let say = conversation.say(message);
+            let archived = conversation.item.archived;
+            let session_id = conversation.item.session_id.clone();
             self.read_along();
-            return vec![say];
+            let mut commands = vec![say];
+            if archived {
+                commands.extend(self.change(session_id, ItemChange::Archive(false)));
+            }
+            return commands;
         }
         let Some((provider, model)) = self.selected_model() else {
             return Vec::new();
         };
         let start = Command::StartSession {
             provider: provider.id.clone(),
-            model: model.clone(),
+            model: model.id.clone(),
             work_dir: self.work_dir.trim().to_owned(),
+            effort: self.effort.clone().filter(|_| model.effort.is_some()),
         };
         self.error = None;
         self.starting = Some(std::mem::take(&mut self.draft));
@@ -787,14 +1095,7 @@ impl State {
         let Some(permission) = conversation.permissions.pop_front() else {
             return Vec::new();
         };
-        let target =
-            crate::action::describe(&permission.tool, &permission.input, &conversation.item.work_dir);
-        if !allow {
-            conversation.entries.push(Entry::Notice(format!(
-                "Negado: {} {}",
-                target.verb, target.target
-            )));
-        }
+        conversation.settle(permission.entry, !allow);
         let session_id = conversation.item.session_id.clone();
         vec![Command::PermissionResponse {
             session_id,
@@ -818,17 +1119,96 @@ impl State {
         }
     }
 
-    pub fn toggle_pin(&mut self, session_id: String) -> Commands {
-        let Some(pinned) = self.find(&session_id).map(|item| !item.pinned) else {
-            return Vec::new();
+    pub fn change(&mut self, session_id: String, change: ItemChange) -> Commands {
+        // A pasta pode ser recusada; a tela só muda quando a lista voltar do agente.
+        if !matches!(change, ItemChange::Move(_)) {
+            self.change_item(&session_id, |item| change.apply(item));
+        }
+        let mut commands = match change {
+            ItemChange::Archive(true) => self.close_tab(&Page::Conversation(session_id.clone())),
+            _ => Vec::new(),
         };
-        self.change_item(&session_id, |item| item.pinned = pinned);
-        vec![Command::PinConversation { session_id, pinned }]
+        commands.push(Command::ChangeConversation { session_id, change });
+        commands
     }
 
-    pub fn ask_rename(&mut self, session_id: String) {
-        let title = self.find(&session_id).map(|item| item.title.clone());
-        self.dialog = title.map(|title| Dialog::Rename { session_id, title });
+    /// Conversas da pasta, com as arquivadas.
+    fn inside(&self, folder: &str) -> Vec<ConversationItem> {
+        let items = self.list.iter();
+        let items = items.filter(|item| same_folder(&item.work_dir, folder));
+        items.cloned().collect()
+    }
+
+    pub fn change_project(&mut self, folder: String, change: ProjectChange) -> Commands {
+        let at = self
+            .marks
+            .iter()
+            .position(|mark| same_folder(&mark.folder, &folder));
+        let at = at.unwrap_or_else(|| {
+            self.marks.push(ProjectMark {
+                folder: folder.clone(),
+                ..ProjectMark::default()
+            });
+            self.marks.len() - 1
+        });
+        let mark = &mut self.marks[at];
+        match change {
+            ProjectChange::Pin(on) => mark.pinned = on,
+            ProjectChange::Rename(name) => mark.name = name,
+            ProjectChange::Section(name) => mark.section = name,
+            ProjectChange::Archive(on) => {
+                mark.archived = on;
+                let mut commands = Vec::new();
+                for item in self.inside(&folder) {
+                    if item.archived != on {
+                        commands.extend(self.change(item.session_id, ItemChange::Archive(on)));
+                    }
+                }
+                if on {
+                    commands.extend(self.leave(&folder));
+                }
+                return commands;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Apaga as conversas do projeto; os arquivos da pasta ficam como estão.
+    pub fn delete_project(&mut self, folder: &str) -> Commands {
+        let mut commands = Vec::new();
+        for item in self.inside(folder) {
+            commands.extend(self.delete(item.session_id));
+        }
+        self.list.retain(|item| !same_folder(&item.work_dir, folder));
+        self.marks.retain(|mark| !same_folder(&mark.folder, folder));
+        commands.extend(self.leave(folder));
+        commands
+    }
+
+    /// Se a próxima conversa começaria na pasta, passa para a de outro projeto.
+    fn leave(&mut self, folder: &str) -> Commands {
+        let mut others = self.projects().into_iter();
+        let other = others.find(|project| !same_folder(&project.work_dir, folder));
+        match other {
+            Some(other) if same_folder(&self.work_dir, folder) => self.set_folder(other.work_dir),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn ask_rename(&mut self, target: Target) {
+        let title = match &target {
+            Target::Conversation(id) => self.find(id).map(|item| item.title.clone()),
+            Target::Project(folder) => Some(self.project_name(folder)),
+        };
+        self.dialog = title.map(|title| Dialog::Rename { target, title });
+    }
+
+    pub fn ask_delete_project(&mut self, folder: String) {
+        self.dialog = Some(Dialog::DeleteProject {
+            name: self.project_name(&folder),
+            conversations: self.inside(&folder).len(),
+            folder,
+        });
     }
 
     pub fn ask_delete(&mut self, session_id: String) {
@@ -836,13 +1216,23 @@ impl State {
         self.dialog = title.map(|title| Dialog::Delete { session_id, title });
     }
 
-    pub fn rename(&mut self, session_id: String, title: &str) -> Commands {
-        let title = title.trim().to_owned();
-        if title.is_empty() {
-            return Vec::new();
+    /// Com o nome digitado em um diálogo; vazio, não muda nada.
+    pub fn rename(&mut self, target: Target, name: &str) -> Commands {
+        let name = name.trim().to_owned();
+        match target {
+            _ if name.is_empty() => Vec::new(),
+            Target::Conversation(id) => self.change(id, ItemChange::Rename(name)),
+            Target::Project(folder) => self.change_project(folder, ProjectChange::Rename(name)),
         }
-        self.change_item(&session_id, |item| item.title.clone_from(&title));
-        vec![Command::RenameConversation { session_id, title }]
+    }
+
+    pub fn add_section(&mut self, target: Target, name: &str) -> Commands {
+        let name = name.trim().to_owned();
+        match target {
+            _ if name.is_empty() => Vec::new(),
+            Target::Conversation(id) => self.change(id, ItemChange::Section(name)),
+            Target::Project(folder) => self.change_project(folder, ProjectChange::Section(name)),
+        }
     }
 
     pub fn delete(&mut self, session_id: String) -> Commands {
@@ -1048,7 +1438,10 @@ impl State {
                     },
                 ];
             }
-            Event::Providers { items } => self.set_providers(items),
+            Event::Providers { items } => {
+                self.set_providers(items);
+                return self.check_limits();
+            }
             Event::Conversations { items } => {
                 for item in &items {
                     if let Some(conversation) = self.open.get_mut(&item.session_id) {
@@ -1091,7 +1484,24 @@ impl State {
             | Event::Review { .. }
             | Event::AddFailed { .. }
             | Event::Installed { .. }) => return self.adding_event(event),
-            Event::History { item, busy, entries } => self.set_history(item, busy, entries),
+            Event::History {
+                item,
+                busy,
+                entries,
+                status,
+            } => {
+                self.set_history(item, busy, entries, status);
+                return self.check_limits();
+            }
+            Event::Status { session_id, status } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.status = status;
+                }
+            }
+            Event::Limits { provider, limits } => {
+                self.limits_asked.insert(provider.clone(), Instant::now());
+                self.limits.insert(provider, limits);
+            }
             Event::Session {
                 session_id,
                 provider,
@@ -1113,7 +1523,8 @@ impl State {
                 input,
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.entries.push(Entry::Tool { name, input });
+                    let step = Step::new(name, input, &conversation.item.work_dir, Stage::Done);
+                    conversation.entries.push(Entry::Tool(step));
                 }
             }
             Event::PermissionRequest {
@@ -1123,13 +1534,25 @@ impl State {
                 input,
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.permissions.push_back(Permission { id, tool, input });
+                    conversation.ask(id, &tool, &input);
+                }
+            }
+            Event::PermissionClosed {
+                session_id,
+                id,
+                denied,
+            } => {
+                // O que o usuário respondeu já saiu da fila.
+                if let Some(conversation) = self.open.get_mut(&session_id)
+                    && let Some(at) = conversation.permissions.iter().position(|p| p.id == id)
+                    && let Some(permission) = conversation.permissions.remove(at)
+                {
+                    conversation.settle(permission.entry, denied);
                 }
             }
             Event::TurnEnd { session_id, ok } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.busy = false;
-                    conversation.permissions.clear();
+                    conversation.stop_waiting();
                     if !ok && !matches!(conversation.entries.last(), Some(Entry::Error(_))) {
                         conversation
                             .entries
@@ -1157,55 +1580,79 @@ impl State {
                 session_id: None,
                 message,
             } => {
-                // A mensagem que não pôde ser enviada volta para a caixa de texto.
-                if let Some(message) = self.starting.take() {
-                    self.draft = message;
-                }
                 self.loading_providers = false;
+                self.error = Some(message);
+            }
+            Event::StartFailed { message } => {
+                self.give_back();
                 self.error = Some(message);
             }
             Event::Exited => {
                 self.link = Link::Dead;
-                self.starting = None;
+                self.give_back();
                 self.talk = None;
                 for conversation in self.open.values_mut() {
-                    conversation.busy = false;
-                    conversation.permissions.clear();
+                    conversation.stop_waiting();
                 }
             }
         }
         Vec::new()
     }
 
+    /// A mensagem de uma conversa que não começou volta para a caixa de texto, antes do que
+    /// já tiver sido escrito nela.
+    fn give_back(&mut self) {
+        if let Some(message) = self.starting.take() {
+            let written = std::mem::replace(&mut self.draft, message);
+            if !written.text.is_empty() {
+                append(&mut self.draft.text, &written.text);
+            }
+            self.draft.files.extend(written.files);
+        }
+    }
+
     /// Atualizar a lista mantém a escolha atual, se ela ainda existir.
     fn set_providers(&mut self, items: Vec<Provider>) {
         self.loading_providers = false;
-        let previous = self.selected_model().map(|(p, m)| (p.id.clone(), m.clone()));
+        let previous = self.selected_model().map(|(p, m)| (p.id.clone(), m.id.clone()));
         let previous = previous.unwrap_or_else(|| self.preferred.clone());
         self.providers = items;
         let kept = Some(previous).and_then(|(id, model)| {
             let provider = self.providers.iter().position(|p| p.id == id)?;
-            let model = self.providers[provider].models.iter().position(|m| *m == model)?;
-            Some((provider, model))
+            let models = &self.providers[provider].models;
+            let model = models.iter().position(|m| m.id == model);
+            // Um modelo que saiu da lista dá lugar ao primeiro do mesmo provedor.
+            Some((provider, model.or((!models.is_empty()).then_some(0))?))
         });
         let first = || Some((self.providers.iter().position(|p| !p.models.is_empty())?, 0));
         (self.provider, self.model) = kept.or_else(first).unzip();
     }
 
-    fn set_history(&mut self, item: ConversationItem, busy: bool, entries: Vec<HistoryEntry>) {
+    fn set_history(
+        &mut self,
+        item: ConversationItem,
+        busy: bool,
+        entries: Vec<HistoryEntry>,
+        status: Status,
+    ) {
         let entries = entries.into_iter().map(|entry| match entry {
             HistoryEntry::User { text, files } => Entry::User { text, files },
             HistoryEntry::Agent { text } => Entry::Agent(text),
             HistoryEntry::Error { text } => Entry::Error(text),
-            HistoryEntry::Tool { name, input } => Entry::Tool { name, input },
+            HistoryEntry::Tool { name, input, denied } => {
+                let stage = if denied { Stage::Denied } else { Stage::Done };
+                Entry::Tool(Step::new(name, input, &item.work_dir, stage))
+            }
         });
         match self.open.get_mut(&item.session_id) {
             // Já aberta nesta execução: o que está na tela tem também os avisos.
-            Some(conversation) => conversation.busy = busy,
+            Some(conversation) => (conversation.busy, conversation.status) = (busy, status),
             None => {
+                let entries = entries.collect();
                 let conversation = Conversation {
                     active_model: item.model.clone(),
-                    entries: entries.collect(),
+                    status,
+                    entries,
                     permissions: VecDeque::new(),
                     busy,
                     draft: Draft::default(),
@@ -1232,10 +1679,13 @@ impl State {
                 provider,
                 model: model.clone(),
                 work_dir: self.work_dir.trim().to_owned(),
-                pinned: false,
-                updated_at: 0,
+                ..ConversationItem::default()
             },
             active_model: model,
+            status: Status {
+                effort: self.effort.clone(),
+                ..Status::default()
+            },
             entries: Vec::new(),
             permissions: VecDeque::new(),
             busy: false,
@@ -1256,6 +1706,17 @@ impl State {
     }
 }
 
+/// Tempo que falta até uma hora, ex.: "1d 21h". As duas em segundos desde 1970.
+pub fn remaining(until: u64, now: u64) -> Option<String> {
+    let minutes = until.checked_sub(now)?.div_ceil(60);
+    Some(match minutes {
+        0 => return None,
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d {}h", minutes / 1440, minutes % 1440 / 60),
+    })
+}
+
 impl Conversation {
     /// A resposta final de um pedido, e não uma fala no meio do trabalho.
     pub fn ends_turn(&self, entry: usize) -> bool {
@@ -1265,6 +1726,49 @@ impl Conversation {
                 None => !self.busy,
                 Some(next) => matches!(next, Entry::User { .. }),
             }
+    }
+
+    fn ask(&mut self, id: String, tool: &str, input: &Value) {
+        let work_dir = &self.item.work_dir;
+        let free = self.entries.iter().enumerate();
+        let free = free.filter_map(|(index, entry)| match entry {
+            Entry::Tool(step) if step.stage == Stage::Done => Some((index, step.name.as_str(), &step.input)),
+            _ => None,
+        });
+        let entry = step_of(free, tool, input);
+        let mut action = action::describe(tool, input, work_dir);
+        if matches!(tool, "Skill" | "use_skill") {
+            action.verb = "O agente sugere a skill".to_owned();
+        }
+        // Na rede não se olha: só a pergunta já identificaria o usuário ao servidor.
+        let file = action::file(input).map(|file| Path::new(work_dir).join(file));
+        let exists = file.is_some_and(|file| !is_remote(&file) && file.is_file());
+        self.permissions.push_back(Permission {
+            id,
+            replaces: action.icon == Icon::Create && exists,
+            action: Rc::new(action),
+            entry,
+        });
+        self.mark(entry, Stage::Waiting);
+    }
+
+    fn mark(&mut self, entry: Option<usize>, stage: Stage) {
+        let entry = entry.and_then(|entry| self.entries.get_mut(entry));
+        if let Some(Entry::Tool(step)) = entry {
+            step.stage = stage;
+        }
+    }
+
+    fn settle(&mut self, entry: Option<usize>, denied: bool) {
+        self.mark(entry, if denied { Stage::Denied } else { Stage::Done });
+    }
+
+    /// O agente parou: o que esperava permissão não foi feito.
+    fn stop_waiting(&mut self) {
+        self.busy = false;
+        for permission in std::mem::take(&mut self.permissions) {
+            self.settle(permission.entry, true);
+        }
     }
 
     fn say(&mut self, message: Draft) -> Command {
@@ -1347,8 +1851,8 @@ mod tests {
             provider: "a".into(),
             model: "m1".into(),
             work_dir: work_dir.into(),
-            pinned: false,
             updated_at: 1,
+            ..ConversationItem::default()
         }
     }
 
@@ -1358,7 +1862,7 @@ mod tests {
         let provider = |id: &str, models: &[&str]| Provider {
             id: id.into(),
             name: id.to_uppercase(),
-            models: models.iter().map(|m| m.to_string()).collect(),
+            models: models.iter().map(|m| ModelItem::plain(m.to_string())).collect(),
             kind: "openai".into(),
             base_url: String::new(),
             has_key: true,
@@ -1392,6 +1896,7 @@ mod tests {
             provider: "a".into(),
             model: "m1".into(),
             work_dir: r"C:\proj".into(),
+            effort: None,
         };
         assert_eq!(state.send(), [start]);
         assert!(!state.can_send(), "não inicia duas vezes");
@@ -1410,6 +1915,88 @@ mod tests {
         );
         assert_eq!(state.page, Page::Conversation("s".into()));
         assert_eq!(state.signal("s"), Signal::Working);
+    }
+
+    #[test]
+    fn effort_and_limits_follow_the_provider_on_screen() {
+        let mut state = ready();
+        state.set_effort("high".into());
+        assert_eq!(state.shown_effort(), None, "o modelo não aceita esforço");
+        state.providers[1].kind = "claude-code".into();
+        for model in &mut state.providers[1].models {
+            (model.name, model.effort) = ("Opus 5.5".into(), Some("medium".into()));
+        }
+        state.effort = None;
+        assert_eq!(state.shown_effort(), Some("medium"), "o padrão do modelo");
+        state.set_effort("high".into());
+        let asks = [Command::CheckLimits { provider: "a".into() }];
+        assert_eq!(state.select(1, 0), asks);
+        assert!(state.no_limits().contains("Consultando"));
+        state.event(Event::Limits {
+            provider: "a".into(),
+            limits: Vec::new(),
+        });
+        assert!(state.no_limits().contains("chave de API"));
+        assert!(state.select(1, 1).is_empty(), "acabou de perguntar");
+        state.select(1, 0);
+        state.set_draft("olá".into());
+        let sent = state.send();
+        assert!(
+            matches!(&sent[..], [Command::StartSession { effort: Some(effort), .. }] if effort == "high")
+        );
+        state.event(Event::Session {
+            session_id: "s".into(),
+            provider: "a".into(),
+            model: "m1".into(),
+        });
+        assert_eq!(state.shown_effort(), Some("high"));
+        let conversation = state.current_mut().unwrap();
+        (conversation.status.effort, conversation.active_model) = (None, "default".into());
+        assert_eq!(state.model_name(state.current().unwrap()), "Opus 5.5");
+        assert_eq!(state.shown_effort(), Some("medium"));
+        let change = Command::SetEffort {
+            session_id: "s".into(),
+            effort: "max".into(),
+        };
+        assert_eq!(state.set_effort("max".into()), [change]);
+        let status = Status {
+            model: "Opus 5.5".into(),
+            effort: Some("xhigh".into()),
+        };
+        state.event(Event::Status {
+            session_id: "s".into(),
+            status: status.clone(),
+        });
+        assert_eq!(
+            state.current().unwrap().status,
+            status,
+            "vale o que o provedor aplicou"
+        );
+        assert_eq!(
+            state.effort.as_deref(),
+            Some("max"),
+            "a próxima começa com a última escolha"
+        );
+        assert_eq!(state.shown_effort(), Some("xhigh"));
+        let status = Status {
+            effort: None,
+            ..status
+        };
+        state.event(Event::Status {
+            session_id: "s".into(),
+            status,
+        });
+        assert_eq!(state.shown_effort(), None, "o modelo não aceita esforço");
+    }
+
+    #[test]
+    fn tells_how_long_until_a_limit_resets() {
+        let text = |seconds: u64| remaining(1000 + seconds, 1000);
+        assert_eq!(text(1).as_deref(), Some("1m"));
+        assert_eq!(text(20 * 60).as_deref(), Some("20m"));
+        assert_eq!(text(3 * 3600 + 300).as_deref(), Some("3h 5m"));
+        assert_eq!(text(45 * 3600).as_deref(), Some("1d 21h"));
+        assert_eq!((text(0), remaining(1, 2)), (None, None));
     }
 
     fn delta(text: &str) -> Event {
@@ -1656,15 +2243,79 @@ mod tests {
         let mut state = ready();
         state.set_draft("olá".into());
         state.send();
+        // Outra falha, no meio do caminho, não desfaz o envio.
         state.event(Event::Error {
             session_id: None,
+            message: "lista ilegível".into(),
+        });
+        assert!(state.starting.is_some());
+        state.set_draft("e mais".into());
+        state.event(Event::StartFailed {
             message: "sem chave".into(),
         });
         assert_eq!(
             (state.draft.text.as_str(), state.error.as_deref()),
-            ("olá", Some("sem chave"))
+            ("olá e mais", Some("sem chave"))
         );
         assert!(state.can_send());
+        state.send();
+        state.event(Event::Exited);
+        assert_eq!(state.draft.text, "olá e mais", "o agente caiu antes de receber");
+    }
+
+    #[test]
+    fn a_step_shows_whether_it_was_done() {
+        let mut state = started();
+        let tool = |command: &str| Event::ToolUse {
+            session_id: "s".into(),
+            name: "Bash".into(),
+            input: json!({ "command": command }),
+        };
+        let ask = |id: &str, command: &str| Event::PermissionRequest {
+            session_id: "s".into(),
+            id: id.into(),
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+        };
+        let close = |id: &str, denied| Event::PermissionClosed {
+            session_id: "s".into(),
+            id: id.into(),
+            denied,
+        };
+        for command in ["a", "b", "c", "d"] {
+            state.event(tool(command));
+        }
+        for (id, command) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "outro")] {
+            state.event(ask(id, command));
+        }
+        let stages = |state: &State| -> Vec<Stage> {
+            let entries = state.current().unwrap().entries.iter();
+            let steps = entries.filter_map(|entry| match entry {
+                Entry::Tool(step) => Some(step.stage),
+                _ => None,
+            });
+            steps.collect()
+        };
+        assert_eq!(
+            stages(&state),
+            [Stage::Waiting; 4],
+            "o alterado fica com o que sobrou"
+        );
+        state.permit(true);
+        state.permit(false);
+        // A confirmação do agente não mexe no pedido seguinte.
+        state.event(close("1", false));
+        state.event(close("2", true));
+        assert_eq!(state.current().unwrap().permissions.len(), 2);
+        // Resolvido sem o usuário: o cartão some.
+        state.event(close("3", false));
+        assert_eq!(state.current().unwrap().permissions.len(), 1);
+        state.event(end(false));
+        assert_eq!(
+            stages(&state),
+            [Stage::Done, Stage::Denied, Stage::Done, Stage::Denied]
+        );
+        assert!(state.current().unwrap().permissions.is_empty());
     }
 
     #[test]
@@ -1990,20 +2641,22 @@ mod tests {
         state.event(Event::Conversations {
             items: vec![item("1", r"D:\x"), item("2", r"D:\x")],
         });
-        state.ask_rename("1".into());
+        state.ask_rename(Target::Conversation("1".into()));
         assert!(matches!(&state.dialog, Some(Dialog::Rename { title, .. }) if title == "1"));
-        assert!(state.rename("1".into(), "  ").is_empty());
-        let rename = Command::RenameConversation {
-            session_id: "1".into(),
-            title: "novo".into(),
+        assert!(state.rename(Target::Conversation("1".into()), "  ").is_empty());
+        let changed = |id: &str, change| Command::ChangeConversation {
+            session_id: id.into(),
+            change,
         };
-        assert_eq!(state.rename("1".into(), " novo "), [rename]);
+        let rename = ItemChange::Rename("novo".into());
+        assert_eq!(
+            state.rename(Target::Conversation("1".into()), " novo "),
+            [changed("1", rename)]
+        );
         assert_eq!(state.list[0].title, "novo");
-        let pin = Command::PinConversation {
-            session_id: "2".into(),
-            pinned: true,
-        };
-        assert_eq!(state.toggle_pin("2".into()), [pin]);
+        let pin = ItemChange::Pin(true);
+        assert_eq!(state.change("2".into(), pin.clone()), [changed("2", pin)]);
+        assert!(state.list[1].pinned);
         state.show(Page::Conversation("2".into()));
         state.delete("1".into());
         assert_eq!(
@@ -2011,6 +2664,85 @@ mod tests {
             Page::Conversation("2".into()),
             "excluir outra não troca de tela"
         );
+    }
+
+    #[test]
+    fn organizes_conversations() {
+        let mut state = ready();
+        let items = ["1", "2", "3"].map(|id| item(id, r"D:\x")).to_vec();
+        state.event(Event::Conversations { items });
+        let found = |state: &State| -> Vec<_> {
+            let ids = state.search().map(|item| item.session_id.clone());
+            ids.collect()
+        };
+        state.add_section(Target::Conversation("1".into()), " Trabalho ");
+        state.add_section(Target::Conversation("2".into()), "casa");
+        state.change("3".into(), ItemChange::Section("Trabalho".into()));
+        assert_eq!(state.places().sections, ["casa", "Trabalho"]);
+
+        state.show(Page::Conversation("2".into()));
+        state.change("2".into(), ItemChange::Archive(true));
+        assert!(!state.tabs.contains(&Page::Conversation("2".into())));
+        assert_eq!(state.places().sections, ["Trabalho"]);
+        assert_eq!(found(&state), ["1", "3", "2"], "as arquivadas vão para o fim");
+        assert_eq!(state.projects().last().unwrap().conversations, 2);
+
+        state.change("1".into(), ItemChange::Unread(true));
+        assert!(state.list[0].unread);
+        let sent = state.show(Page::Conversation("1".into()));
+        assert!(!state.list[0].unread && sent.len() == 2, "abrir marca como lida");
+
+        state.change("1".into(), ItemChange::Move(r"D:\y".into()));
+        assert_eq!(state.list[0].work_dir, r"D:\x", "o agente ainda pode recusar");
+    }
+
+    #[test]
+    fn organizes_projects() {
+        let mut state = ready();
+        let items = vec![item("1", r"D:\x"), item("2", r"d:\X\"), item("3", r"D:\y")];
+        state.event(Event::Conversations { items });
+        let names = |state: &State| -> Vec<_> {
+            let projects = state.projects().into_iter();
+            projects.map(|project| project.name).collect()
+        };
+        assert_eq!(names(&state), ["proj", "x", "y"]);
+        let x = || Target::Project(r"D:\x".into());
+        assert!(
+            state.rename(x(), " Loja ").is_empty(),
+            "o agente não precisa saber"
+        );
+        state.add_section(x(), "Trabalho");
+        assert_eq!(names(&state), ["proj", "Loja", "y"]);
+        assert_eq!(state.project_name(r"d:\x\"), "Loja");
+        assert_eq!(state.places().sections, ["Trabalho"]);
+
+        state.new_conversation(Some(r"D:\x".into()));
+        let commands = state.change_project(r"D:\x".into(), ProjectChange::Archive(true));
+        let archived = commands.iter().filter(|command| {
+            matches!(command, Command::ChangeConversation { change, .. } if *change == ItemChange::Archive(true))
+        });
+        assert_eq!(archived.count(), 2);
+        assert_eq!(
+            (names(&state).as_slice(), state.work_dir.as_str()),
+            (&["y".to_owned()][..], r"D:\y")
+        );
+        assert!(state.places().sections.is_empty());
+        assert!(state.all_projects().last().unwrap().archived);
+        state.change("1".into(), ItemChange::Archive(false));
+        assert_eq!(names(&state), ["Loja", "y"], "volta com a primeira conversa");
+
+        state.ask_delete_project(r"D:\x".into());
+        assert!(matches!(
+            &state.dialog,
+            Some(Dialog::DeleteProject { conversations: 2, .. })
+        ));
+        let deleted = state.delete_project(r"D:\x");
+        let deleted = deleted
+            .iter()
+            .filter(|c| matches!(c, Command::DeleteConversation { .. }));
+        assert_eq!(deleted.count(), 2);
+        assert_eq!(names(&state), ["y"]);
+        assert!(state.marks.is_empty());
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! Preferências da interface, em `settings.json` ao lado do providers.json.
 
+use crate::agent::disk;
+use crate::agent::log::log;
+use crate::voice::Speaker;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,6 +15,18 @@ pub enum Theme {
     System,
     Light,
     Dark,
+}
+
+/// O que o usuário escolheu para um projeto, que é só uma pasta.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectMark {
+    pub folder: String,
+    /// Vazio, o da pasta.
+    pub name: String,
+    pub section: String,
+    pub pinned: bool,
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -25,14 +41,19 @@ pub struct Settings {
     pub pane_closed: bool,
     /// Conversas nas abas, para reabri-las na próxima vez.
     pub tabs: Vec<String>,
+    pub projects: Vec<ProjectMark>,
     /// Escolhas da última conversa iniciada, para a próxima começar igual.
     pub work_dir: String,
     pub provider: String,
     pub model: String,
+    /// Último esforço escolhido; vazio, o padrão do provedor.
+    pub effort: String,
     /// Ler em voz alta cada resposta que termina.
     pub read_aloud: bool,
     /// Quanto a voz fala mais rápido que o normal, em porcentagem.
     pub voice_speedup: u32,
+    /// Saída de som da voz; nada é a padrão do Windows.
+    pub speaker: Option<Speaker>,
     /// O usuário não quer que o app se atualize sozinho.
     pub updates_off: bool,
 }
@@ -43,16 +64,70 @@ fn path() -> PathBuf {
         .with_file_name("settings.json")
 }
 
-/// Um arquivo ausente ou ilegível vale como as preferências padrão.
 pub fn load() -> Settings {
-    let text = std::fs::read_to_string(path()).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
+    read(&path())
 }
 
 pub fn save(settings: &Settings) {
-    if let Ok(text) = serde_json::to_string_pretty(settings)
-        && let Err(error) = std::fs::write(path(), text)
-    {
-        crate::agent::log::log(format!("preferências não salvas: {error}"));
+    write(&path(), settings);
+}
+
+/// Um arquivo ausente ou ilegível vale como as preferências padrão. O ilegível é guardado
+/// ao lado, porque a próxima gravação o substituiria.
+fn read(path: &Path) -> Settings {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Settings::default(),
+        Err(error) => {
+            log(format!("preferências não lidas: {error}"));
+            Vec::new()
+        }
+    };
+    let content = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&text);
+    serde_json::from_slice(content).unwrap_or_else(|error| {
+        let kept = path.with_file_name("settings.ilegivel.json");
+        let copied = std::fs::copy(path, &kept).is_ok();
+        log(format!(
+            "preferências ilegíveis (cópia guardada: {copied}): {error}"
+        ));
+        Settings::default()
+    })
+}
+
+fn write(path: &Path, settings: &Settings) {
+    let saved = serde_json::to_string_pretty(settings)
+        .map_err(Into::into)
+        .and_then(|text| disk::replace(path, text));
+    if let Err(error) = saved {
+        log(format!("preferências não salvas: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_is_kept_and_not_lost() {
+        let folder = std::env::temp_dir().join(format!("sharkagent-ajustes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("settings.json");
+        assert_eq!(read(&file), Settings::default());
+        let mut settings = Settings {
+            font: "Georgia".into(),
+            ..Settings::default()
+        };
+        settings.projects.push(ProjectMark::default());
+        write(&file, &settings);
+        assert_eq!(read(&file), settings);
+        assert!(!disk::temporary(&file).exists());
+
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        assert_eq!(read(&file), Settings::default());
+        write(&file, &Settings::default());
+        let kept = std::fs::read(folder.join("settings.ilegivel.json")).unwrap();
+        assert_eq!(kept, whole[..whole.len() / 2]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

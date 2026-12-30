@@ -1,14 +1,17 @@
 //! Cuida das conversas: quais existem em disco, quais têm uma sessão viva e para
 //! qual delas vai cada mensagem.
 
-use super::adapter::{AgentAdapter, AgentEvent, SessionConfig, uuid};
+use super::adapter::{AgentAdapter, AgentEvent, Cancel, SessionConfig, uuid};
+use super::attach::Attachments;
 use super::config::{self, Paths};
 use super::log::log;
 use super::secrets::redact_event;
 use super::store::{Conversation, Store};
 use super::{attach, collection, incoming, library, mcp, providers, servers};
-use crate::protocol::{Command, ConversationItem, Event, HistoryEntry, ReviewItem};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::protocol::{
+    Command, ConversationItem, Event, HistoryEntry, ItemChange, ReviewItem, Status, step_of,
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -29,6 +32,8 @@ struct Session {
     stale: AtomicBool,
     /// Excluída: nada mais do que ela emitir interessa.
     muted: AtomicBool,
+    /// De cada pedido de permissão em aberto, a posição da ação na conversa.
+    asking: Mutex<HashMap<String, Option<usize>>>,
 }
 
 impl Session {
@@ -44,6 +49,10 @@ impl Session {
 
     fn busy(&self) -> bool {
         self.busy.load(SeqCst)
+    }
+
+    fn asking(&self) -> MutexGuard<'_, HashMap<String, Option<usize>>> {
+        self.asking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -146,8 +155,17 @@ impl Finder {
 
 enum Job {
     Command(Command),
+    Message(Message),
     AfterTurn(Arc<Session>),
     Shutdown,
+}
+
+struct Message {
+    session_id: String,
+    text: String,
+    files: Vec<String>,
+    /// O usuário mandou parar, talvez antes de haver um agente a interromper.
+    cancel: Cancel,
 }
 
 /// Recebe os comandos até `shutdown`. Os que mudam conversas entram em uma fila;
@@ -169,6 +187,8 @@ pub async fn serve(
     };
     let mut finding: Option<tokio::task::JoinHandle<()>> = None;
     let mut checking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    // Mensagens ainda não entregues a um agente.
+    let mut sending: Vec<(String, tokio::sync::watch::Sender<bool>)> = Vec::new();
     incoming::clean(&paths);
     let (jobs, queue) = mpsc::unbounded_channel();
     let host = Host {
@@ -228,6 +248,9 @@ pub async fn serve(
                     check.abort();
                 }
             }
+            Some(Command::CheckLimits { provider }) => {
+                tokio::spawn(check_limits(paths.clone(), provider, outlet.clone()));
+            }
             Some(Command::PermissionResponse {
                 session_id,
                 id,
@@ -237,7 +260,26 @@ pub async fn serve(
                     session.adapter().respond_permission(&id, allow);
                 }
             }
+            Some(Command::UserMessage {
+                session_id,
+                text,
+                files,
+            }) => {
+                let (stop, cancel) = Cancel::new();
+                sending.retain(|(_, stop)| !stop.is_closed());
+                sending.push((session_id.clone(), stop));
+                _ = jobs.send(Job::Message(Message {
+                    session_id,
+                    text,
+                    files,
+                    cancel,
+                }));
+            }
             Some(Command::Interrupt { session_id }) => {
+                // O sinal vem antes: `message` o confere logo depois de entregar a mensagem.
+                for (_, stop) in sending.iter().filter(|(id, _)| *id == session_id) {
+                    stop.send_replace(true);
+                }
                 if let Some(session) = find(&live, &session_id) {
                     session.adapter().interrupt();
                 }
@@ -277,6 +319,19 @@ async fn check_server(mut shelf: library::Shelf, name: String, client: Client, o
     outlet.send(Event::ServerChecked { name, result });
 }
 
+/// Sem resposta, a tela só não mostra o uso; não é um erro para interromper o usuário.
+async fn check_limits(paths: Paths, id: String, outlet: Outlet) {
+    let check = async {
+        let providers = config::load(&paths.providers)?;
+        let provider = providers.iter().find(|provider| provider.id == id);
+        providers::limits(provider.context("provedor removido")?).await
+    };
+    match check.await {
+        Ok(limits) => outlet.send(Event::Limits { provider: id, limits }),
+        Err(error) => log(format!("uso do plano indisponível: {error:#}")),
+    }
+}
+
 async fn list_providers(paths: Paths, client: Client, outlet: Outlet) {
     let list = match config::load(&paths.providers) {
         Ok(list) => list,
@@ -310,6 +365,7 @@ impl Host {
         while let Some(job) = queue.recv().await {
             let result = match job {
                 Job::Command(command) => self.handle(command).await,
+                Job::Message(message) => self.message(message).await,
                 Job::AfterTurn(session) => self.after_turn(session).await,
                 Job::Shutdown => break,
             };
@@ -369,6 +425,7 @@ impl Host {
                 provider,
                 model,
                 work_dir,
+                effort,
             } => {
                 let item = ConversationItem {
                     session_id: uuid(),
@@ -376,27 +433,38 @@ impl Host {
                     provider,
                     model,
                     work_dir,
-                    pinned: false,
                     updated_at: now(),
+                    ..ConversationItem::default()
                 };
                 self.activate(&item.session_id).await;
                 let conversation = Conversation {
                     item,
                     entries: Vec::new(),
                     state: Value::Null,
+                    status: Status {
+                        effort,
+                        ..Status::default()
+                    },
                 };
-                self.connect(conversation).await.map(|_| ())
+                if let Err(error) = self.connect(conversation).await {
+                    self.outlet.send(Event::StartFailed {
+                        message: format!("{error:#}"),
+                    });
+                }
+                Ok(())
             }
             Command::OpenConversation { session_id } => {
                 self.activate(&session_id).await;
                 self.open(&session_id)
             }
-            Command::PinConversation { session_id, pinned } => {
-                self.change_item(&session_id, |item| item.pinned = pinned)
+            Command::ChangeConversation {
+                session_id,
+                change: ItemChange::Move(folder),
+            } => self.move_to(&session_id, folder).await,
+            Command::ChangeConversation { session_id, change } => {
+                self.change_item(&session_id, |item| change.apply(item))
             }
-            Command::RenameConversation { session_id, title } => {
-                self.change_item(&session_id, |item| item.title = title)
-            }
+            Command::SetEffort { session_id, effort } => self.set_effort(&session_id, effort),
             Command::DeleteConversation { session_id } => {
                 let session = self.live().remove(&session_id);
                 if let Some(session) = session {
@@ -406,11 +474,6 @@ impl Host {
                 self.store.remove(&session_id)?;
                 self.list()
             }
-            Command::UserMessage {
-                session_id,
-                text,
-                files,
-            } => self.message(session_id, text, files).await,
             Command::ListProviders
             | Command::ListLibrary { .. }
             | Command::ListImports
@@ -419,7 +482,9 @@ impl Host {
             | Command::PrepareUpdate { .. }
             | Command::CancelAdding
             | Command::CheckServer { .. }
+            | Command::CheckLimits { .. }
             | Command::PermissionResponse { .. }
+            | Command::UserMessage { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
         }
     }
@@ -463,6 +528,41 @@ impl Host {
         self.list()
     }
 
+    /// O agente é fechado, e a próxima mensagem o abre já na pasta nova.
+    async fn move_to(&mut self, id: &str, folder: String) -> Result<()> {
+        let path = Path::new(&folder);
+        ensure!(
+            path.is_absolute() && path.is_dir(),
+            "a pasta não existe: {folder}"
+        );
+        let busy = find(&self.live, id).is_some_and(|session| session.busy());
+        ensure!(!busy, "espere a resposta terminar para mover a conversa");
+        self.change_item(id, |item| item.work_dir = folder)?;
+        self.close(id).await;
+        Ok(())
+    }
+
+    /// Guardado na conversa, para valer também quando ela for retomada.
+    fn set_effort(&mut self, id: &str, effort: String) -> Result<()> {
+        let conversation = match find(&self.live, id) {
+            Some(session) => {
+                session.adapter().set_effort(&effort);
+                let mut conversation = session.conversation();
+                conversation.status.effort = Some(effort);
+                conversation.clone()
+            }
+            None => {
+                let mut conversation = self.store.read(id)?;
+                conversation.status.effort = Some(effort);
+                conversation
+            }
+        };
+        if conversation.entries.is_empty() {
+            return Ok(());
+        }
+        self.store.save(&conversation)
+    }
+
     fn list(&mut self) -> Result<()> {
         let items = self.store.list()?;
         self.outlet.send(Event::Conversations { items });
@@ -475,6 +575,7 @@ impl Host {
                 item: conversation.item.clone(),
                 busy,
                 entries: conversation.entries.clone(),
+                status: conversation.status.clone(),
             });
         };
         match find(&self.live, id) {
@@ -485,20 +586,25 @@ impl Host {
         Ok(())
     }
 
-    async fn message(&mut self, session_id: String, text: String, files: Vec<String>) -> Result<()> {
-        let session = match find(&self.live, &session_id) {
-            Some(session) if session.busy() => bail!("ainda há uma resposta em andamento"),
-            Some(session) => Ok(session),
-            // Uma conversa salva só volta a ter um agente quando recebe uma mensagem.
-            None => match self.store.read(&session_id) {
-                Ok(conversation) => self.connect(conversation).await,
-                Err(error) => Err(error),
-            },
+    async fn message(&mut self, message: Message) -> Result<()> {
+        let session_id = message.session_id.clone();
+        let busy = find(&self.live, &session_id).is_some_and(|session| session.busy());
+        ensure!(!busy, "ainda há uma resposta em andamento");
+        let ready = match self.prepare(&message).await {
+            Ok(Some(ready)) => Ok(ready),
+            Ok(None) => {
+                let kept = self.keep_unsent(message);
+                self.outlet.send(Event::TurnEnd {
+                    session_id,
+                    ok: false,
+                });
+                return kept;
+            }
+            Err(error) => Err(error),
         };
-        let ready = session.and_then(|session| {
-            let attachments = attach::load(&files, &self.paths.providers)?;
-            Ok((session, attachments))
-        });
+        let Message {
+            text, files, cancel, ..
+        } = message;
         let (session, attachments) = match ready {
             Ok(ready) => ready,
             Err(error) => {
@@ -513,19 +619,46 @@ impl Host {
                 return Ok(());
             }
         };
-        {
-            let mut conversation = session.conversation();
-            if conversation.item.title.is_empty() {
-                conversation.item.title = title_from(&text, &files);
-            }
-            conversation.entries.push(HistoryEntry::User {
-                text: text.clone(),
-                files,
-            });
-        }
+        ask(&mut session.conversation(), text.clone(), files);
         session.busy.store(true, SeqCst);
         Arc::clone(session.adapter()).send(text, attachments);
+        if cancel.is_cancelled() {
+            session.adapter().interrupt();
+        }
         self.save(&session)
+    }
+
+    /// O agente e os anexos de uma mensagem; nada, se o usuário mandou parar antes.
+    async fn prepare(&mut self, message: &Message) -> Result<Option<(Arc<Session>, Attachments)>> {
+        let session = match find(&self.live, &message.session_id) {
+            Some(session) => session,
+            // Uma conversa salva só volta a ter um agente quando recebe uma mensagem.
+            None => {
+                let conversation = self.store.read(&message.session_id)?;
+                tokio::select! {
+                    session = self.connect(conversation) => session?,
+                    () = message.cancel.wait() => return Ok(None),
+                }
+            }
+        };
+        if message.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let attachments = attach::load(&message.files, &self.paths.providers)?;
+        Ok(Some((session, attachments)))
+    }
+
+    /// A mensagem que parou antes de chegar ao agente fica na conversa, sem resposta.
+    fn keep_unsent(&mut self, message: Message) -> Result<()> {
+        if let Some(session) = find(&self.live, &message.session_id) {
+            ask(&mut session.conversation(), message.text, message.files);
+            return self.save(&session);
+        }
+        let mut conversation = self.store.read(&message.session_id)?;
+        ask(&mut conversation, message.text, message.files);
+        conversation.item.updated_at = now();
+        self.store.save(&conversation)?;
+        self.list()
     }
 
     /// Cria o agente da conversa, retomando o estado salvo se houver.
@@ -546,6 +679,7 @@ impl Host {
             model: item.model,
             work_dir,
             resume: conversation.state.clone(),
+            status: conversation.status.clone(),
             paths: self.paths.clone(),
         };
         let session = Arc::new(Session {
@@ -554,6 +688,7 @@ impl Host {
             busy: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            asking: Mutex::default(),
         });
         // Fraca: o adaptador guarda `emit`, e a sessão guarda o adaptador.
         let target = Arc::downgrade(&session);
@@ -633,6 +768,22 @@ impl Host {
     }
 }
 
+/// Acrescenta o que o usuário disse.
+fn ask(conversation: &mut Conversation, text: String, files: Vec<String>) {
+    if conversation.item.title.is_empty() {
+        conversation.item.title = title_from(&text, &files);
+    }
+    conversation.entries.push(HistoryEntry::User { text, files });
+}
+
+/// Marca uma ação como não feita.
+fn deny(entries: &mut [HistoryEntry], index: Option<usize>) {
+    let entry = index.and_then(|index| entries.get_mut(index));
+    if let Some(HistoryEntry::Tool { denied, .. }) = entry {
+        *denied = true;
+    }
+}
+
 /// Registra na conversa e repassa à interface.
 fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mpsc::UnboundedSender<Job>) {
     if session.muted.load(SeqCst) {
@@ -658,6 +809,7 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             entries.push(HistoryEntry::Tool {
                 name: name.clone(),
                 input: input.clone(),
+                denied: false,
             });
             Event::ToolUse {
                 session_id,
@@ -665,12 +817,39 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
                 input,
             }
         }
-        AgentEvent::PermissionRequest { id, tool, input } => Event::PermissionRequest {
-            session_id,
-            id,
-            tool,
-            input,
-        },
+        AgentEvent::PermissionRequest { id, tool, input } => {
+            let mut asking = session.asking();
+            let free = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry {
+                    HistoryEntry::Tool { name, input, .. }
+                        if !asking.values().any(|at| *at == Some(index)) =>
+                    {
+                        Some((index, name.as_str(), input))
+                    }
+                    _ => None,
+                });
+            let step = step_of(free, &tool, &input);
+            asking.insert(id.clone(), step);
+            Event::PermissionRequest {
+                session_id,
+                id,
+                tool,
+                input,
+            }
+        }
+        AgentEvent::PermissionClosed { id, denied } => {
+            let step = session.asking().remove(&id).flatten();
+            if denied {
+                deny(entries, step);
+            }
+            Event::PermissionClosed {
+                session_id,
+                id,
+                denied,
+            }
+        }
         AgentEvent::Error(message) => {
             entries.push(HistoryEntry::Error {
                 text: message.clone(),
@@ -680,7 +859,19 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
                 message,
             }
         }
+        AgentEvent::Status(status) => {
+            conversation.status = status.clone();
+            Event::Status { session_id, status }
+        }
+        AgentEvent::Limits(limits) => Event::Limits {
+            provider: conversation.item.provider.clone(),
+            limits,
+        },
         AgentEvent::TurnEnd { ok } => {
+            // Pedidos sem resposta não viraram ação.
+            for (_, step) in session.asking().drain() {
+                deny(entries, step);
+            }
             session.busy.store(false, SeqCst);
             _ = jobs.send(Job::AfterTurn(Arc::clone(session)));
             Event::TurnEnd { session_id, ok }

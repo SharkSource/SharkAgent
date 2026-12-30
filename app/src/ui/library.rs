@@ -1,6 +1,6 @@
 //! Páginas de lista: conversas, projetos, skills, plugins e servidores MCP.
 
-use super::sidebar::ago;
+use super::sidebar::{ago, conversation_menu, project_menu};
 use super::theme::{
     BODY, CAPTION, MARGIN, PAGE, Palette, ROW, card, code_family, glyph, group, icon, icon_button, line, row,
     switch as toggle, text, with_fallback,
@@ -11,23 +11,46 @@ use crate::protocol::{LibraryChange, Plugin, Server, Skill, SkillSource};
 use crate::state::{Check, ImportForm, Page, State, folder_name, short_path, size_label};
 use windows_reactor::*;
 
-pub fn search(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
-    let rows = state.search().map(|item| {
+/// `field` fica parado em cima enquanto a lista rola.
+pub fn search(state: &State, field: Border, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let mut rows = Vec::new();
+    let mut in_archive = false;
+    let places = state.places();
+    for item in state.search() {
+        if item.archived && !in_archive {
+            in_archive = true;
+            rows.push(heading("Arquivadas", rows.is_empty()));
+        }
         let content = entry(
             palette,
             glyph::CHAT,
             line(&item.title, BODY, palette.primary),
-            &folder_name(&item.work_dir),
+            &state.project_name(&item.work_dir),
             &ago(item.updated_at),
         );
         let open = context.message(Message::Open(Page::Conversation(item.session_id.clone())));
-        keyed(item.session_id.clone(), row(&item.title, open, content))
-    });
-    page(palette, "", "Nenhuma conversa encontrada", rows.collect())
+        let menu = conversation_menu(&places, item, context);
+        let line = with_options(row(&item.title, open, content), &item.title, menu, palette);
+        rows.push(keyed(item.session_id.clone(), line));
+    }
+    let field = field
+        .max_width(PAGE)
+        .margin(Thickness::new(MARGIN, 0.0, MARGIN, 12.0));
+    let list = page(palette, "", "Nenhuma conversa encontrada", rows).grid_row(1);
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR])
+        .children((field, list))
 }
 
 pub fn projects(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
-    let rows = state.projects().into_iter().map(|project| {
+    let mut rows = Vec::new();
+    let mut in_archive = false;
+    let places = state.places();
+    for project in state.all_projects() {
+        if project.archived && !in_archive {
+            in_archive = true;
+            rows.push(heading("Arquivados", rows.is_empty()));
+        }
         let count = match project.conversations {
             0 => "Sem conversas".to_owned(),
             1 => "1 conversa".to_owned(),
@@ -41,10 +64,12 @@ pub fn projects(state: &State, palette: &Palette, context: &ViewContext<Chat>) -
             &count,
         );
         let open = context.message(Message::Project(project.work_dir.clone()));
-        keyed(project.work_dir.to_lowercase(), row(&project.name, open, content))
-    });
+        let menu = project_menu(&places, &project, context);
+        let line = with_options(row(&project.name, open, content), &project.name, menu, palette);
+        rows.push(keyed(project.work_dir.to_lowercase(), line));
+    }
     let intro = "Pastas em que o agente já trabalhou. Escolha uma para começar uma conversa nela";
-    page(palette, intro, "Nenhum projeto", rows.collect())
+    page(palette, intro, "Nenhum projeto", rows)
 }
 
 pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
@@ -68,6 +93,21 @@ pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
     }
     let intro = "Instruções prontas para uma tarefa. Escolha uma ou digite @ na mensagem; o agente também pode sugerir";
     page(palette, intro, EMPTY, rows)
+}
+
+/// Uma linha e o menu dela, à direita.
+fn with_options(row: impl Into<View>, name: &str, menu: Menu, palette: &Palette) -> Grid {
+    let options = icon_button(glyph::MORE, &format!("Opções de {name}"), palette.secondary).menu(menu);
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(4.0)
+        .children((
+            row.into(),
+            Border::new()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(options),
+        ))
 }
 
 /// Título de um grupo de linhas.

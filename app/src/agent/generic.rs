@@ -136,6 +136,10 @@ impl Generic {
                 result = step => result,
                 () = cancel.wait() => Ok(()),
             };
+            let limits = lock(&self.model.limits).clone();
+            if !limits.is_empty() {
+                (self.emit)(AgentEvent::Limits(limits));
+            }
             if result.is_err() || cancel.is_cancelled() {
                 // Guarda só o que o usuário já viu, para o modelo saber onde parou.
                 if !reply.text.is_empty() {
@@ -304,12 +308,11 @@ impl Generic {
             name: call.name.clone(),
             input: input.clone(),
         });
-        if tool.needs_permission(&self.context)?
-            && let Some(answer) = self.refused(&call.name, input, cancel).await
-        {
+        let asks = tool.needs_permission(&self.context)?;
+        if asks && let Some(answer) = self.refused(&call.name, input, cancel).await {
             return Ok(answer);
         }
-        tool.run(Arc::clone(&self.context), cancel.clone()).await
+        tool.run(Arc::clone(&self.context), cancel.clone(), asks).await
     }
 }
 

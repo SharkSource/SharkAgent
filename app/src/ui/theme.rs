@@ -1,7 +1,6 @@
 //! O Fluent Design do Windows 11: a escala tipográfica, as cores e os cantos do WinUI 3,
 //! com os valores dos recursos dele, que o windows-reactor quase não expõe.
 
-use super::Message;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows_reactor::*;
 
@@ -110,8 +109,6 @@ pub struct Palette {
     pub flyout_stroke: Color,
     /// DividerStrokeColorDefault.
     pub hairline: Color,
-    /// Linha de baixo dos campos: ControlStrongStrokeColorDefault.
-    pub strong: Color,
     /// TextFillColorPrimary e Secondary.
     pub primary: Color,
     pub secondary: Color,
@@ -120,6 +117,8 @@ pub struct Palette {
     pub added_fill: Color,
     pub removed: Color,
     pub removed_fill: Color,
+    /// SystemFillColorCaution.
+    pub caution: Color,
 }
 
 const DARK: Palette = Palette {
@@ -131,7 +130,6 @@ const DARK: Palette = Palette {
     flyout: Color::rgb(0x2c, 0x2c, 0x2c),
     flyout_stroke: Color::argb(0x33, 0x00, 0x00, 0x00),
     hairline: Color::argb(0x15, 0xff, 0xff, 0xff),
-    strong: Color::argb(0x8b, 0xff, 0xff, 0xff),
     primary: Color::rgb(0xff, 0xff, 0xff),
     secondary: Color::argb(0xc5, 0xff, 0xff, 0xff),
     added: Color::rgb(0x6c, 0xcb, 0x5f),
@@ -139,6 +137,7 @@ const DARK: Palette = Palette {
     added_fill: Color::rgb(0x1f, 0x3d, 0x26),
     removed: Color::rgb(0xff, 0x99, 0xa4),
     removed_fill: Color::rgb(0x44, 0x27, 0x26),
+    caution: Color::rgb(0xfc, 0xe1, 0x00),
 };
 
 const LIGHT: Palette = Palette {
@@ -150,13 +149,13 @@ const LIGHT: Palette = Palette {
     flyout: Color::rgb(0xfc, 0xfc, 0xfc),
     flyout_stroke: Color::argb(0x0f, 0x00, 0x00, 0x00),
     hairline: Color::argb(0x0f, 0x00, 0x00, 0x00),
-    strong: Color::argb(0x72, 0x00, 0x00, 0x00),
     primary: Color::argb(0xe4, 0x00, 0x00, 0x00),
     secondary: Color::argb(0x9e, 0x00, 0x00, 0x00),
     added: Color::rgb(0x0f, 0x7b, 0x0f),
     added_fill: Color::rgb(0xdf, 0xf6, 0xdd),
     removed: Color::rgb(0xc4, 0x2b, 0x1c),
     removed_fill: Color::rgb(0xfd, 0xe7, 0xe9),
+    caution: Color::rgb(0x9d, 0x5d, 0x00),
 };
 
 pub fn palette(scheme: ColorScheme) -> Palette {
@@ -181,7 +180,6 @@ pub mod glyph {
     pub const COLLAPSED: &str = "\u{E76C}";
     pub const COPY: &str = "\u{E8C8}";
     pub const DONE: &str = "\u{E73E}";
-    pub const SEND: &str = "\u{E724}";
     pub const STOP: &str = "\u{E71A}";
     pub const LISTEN: &str = "\u{E767}";
     pub const MICROPHONE: &str = "\u{E720}";
@@ -194,9 +192,6 @@ pub mod glyph {
     pub const WEB: &str = "\u{E774}";
     pub const OTHER: &str = "\u{E90F}";
     pub const REFRESH: &str = "\u{E72C}";
-    pub const BUG: &str = "\u{EBE8}";
-    pub const CHECKLIST: &str = "\u{E9D5}";
-    pub const LIBRARY: &str = "\u{E8F1}";
     pub const PANE: &str = "\u{E700}";
 }
 
@@ -319,24 +314,6 @@ pub fn row(name: &str, on_click: Callback<()>, content: Grid) -> Button {
         .automation_name(name)
         .on_click(on_click)
         .content(content)
-}
-
-/// Menu de uma conversa: o mesmo na lateral e no título da página.
-pub fn conversation_menu(session_id: &str, pinned: bool, context: &ViewContext<super::Chat>) -> Menu {
-    let id = session_id.to_owned();
-    Menu::new(
-        [
-            MenuItem::item("pin", if pinned { "Desafixar" } else { "Fixar" }),
-            MenuItem::item("rename", "Renomear"),
-            MenuItem::separator("separator"),
-            MenuItem::item("delete", "Excluir"),
-        ],
-        context.callback(move |key: Key| match key.as_str() {
-            Some("pin") => Message::Pin(id.clone()),
-            Some("rename") => Message::AskRename(id.clone()),
-            _ => Message::AskDelete(id.clone()),
-        }),
-    )
 }
 
 #[cfg(test)]

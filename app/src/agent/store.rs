@@ -1,8 +1,9 @@
 //! Conversas salvas, um arquivo JSON por conversa.
 
+use super::disk;
 use super::log::log;
 use super::secrets::redact;
-use crate::protocol::{ConversationItem, HistoryEntry};
+use crate::protocol::{ConversationItem, HistoryEntry, Status};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +19,8 @@ pub struct Conversation {
     /// O que o adaptador precisa para retomar; veja `AgentAdapter::snapshot`.
     #[serde(default)]
     pub state: Value,
+    #[serde(default)]
+    pub status: Status,
 }
 
 pub struct Store {
@@ -55,10 +58,7 @@ impl Store {
         let id = &conversation.item.session_id;
         let item = conversation.item.clone();
         self.index()?.insert(id.clone(), item);
-        // Grava ao lado e renomeia, para uma queda no meio não corromper a conversa.
-        let temporary = self.folder.join(format!("{id}.json.tmp"));
-        std::fs::write(&temporary, redact(&serde_json::to_string(conversation)?))
-            .and_then(|()| std::fs::rename(&temporary, self.file(id)))
+        disk::replace(&self.file(id), redact(&serde_json::to_string(conversation)?))
             .context("não foi possível salvar a conversa")
     }
 

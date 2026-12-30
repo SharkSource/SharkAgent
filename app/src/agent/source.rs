@@ -295,13 +295,18 @@ impl Tree {
                 url.path_segments_mut()
                     .map_err(|()| anyhow::anyhow!("endereço inválido"))?
                     .extend(path.split('/'));
-                let response = fetch(client, url.as_str()).await?;
-                let size = response.content_length().unwrap_or_default();
-                ensure!(size <= MAX_FILE, "{path} é grande demais");
-                let body = response.bytes().await;
-                Ok(body
+                let mut response = fetch(client, url.as_str()).await?;
+                let mut body = Vec::new();
+                // Conta o que chega: o tamanho que o servidor anuncia é opcional.
+                while let Some(part) = response
+                    .chunk()
+                    .await
                     .with_context(|| format!("não foi possível baixar {path}"))?
-                    .to_vec())
+                {
+                    body.extend_from_slice(&part);
+                    ensure!(body.len() as u64 <= MAX_FILE, "{path} é grande demais");
+                }
+                Ok(body)
             }
         }
     }

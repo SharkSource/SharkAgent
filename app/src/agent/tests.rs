@@ -5,8 +5,8 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, adapter::uuid, spawn};
 use crate::protocol::{
-    Command, Event, HistoryEntry, LibraryChange, Offer, Pick, Plugin, ProjectSkills, ReviewItem, Server,
-    ServerChange, Skill, Source,
+    Command, Event, HistoryEntry, ItemChange, LibraryChange, Offer, Pick, Plugin, ProjectSkills, ReviewItem,
+    Server, ServerChange, Skill, Source,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,6 +25,8 @@ enum Reply {
     Forever,
     /// Eventos prontos, para os formatos da OpenAI e do Gemini.
     Events(Vec<Value>),
+    /// O mesmo, sem o aviso de fim que vem depois deles.
+    Cut(Vec<Value>),
     Status(u16, Value),
 }
 
@@ -151,6 +153,7 @@ impl Fixture {
             provider: provider.into(),
             model: "gpt-a".into(),
             work_dir,
+            effort: None,
         });
         self.session = self
             .until(|event| match event {
@@ -206,7 +209,7 @@ impl Fixture {
 
     async fn error(&mut self) -> String {
         self.until(|event| {
-            if let Event::Error { message, .. } = event {
+            if let Event::Error { message, .. } | Event::StartFailed { message } = event {
                 Some(message.clone())
             } else {
                 None
@@ -272,6 +275,21 @@ impl Fixture {
             started.elapsed() < Duration::from_secs(5),
             "o agente demorou a encerrar"
         );
+    }
+
+    fn interrupt(&self) {
+        self.send(Command::Interrupt {
+            session_id: self.session.clone(),
+        });
+    }
+
+    /// De cada pedido de permissão encerrado, se foi negado.
+    fn closed(&self) -> Vec<bool> {
+        let closed = self.seen.iter().filter_map(|event| match event {
+            Event::PermissionClosed { denied, .. } => Some(*denied),
+            _ => None,
+        });
+        closed.collect()
     }
 
     fn texts(&self) -> Vec<&str> {
@@ -367,7 +385,12 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
     log.lock().unwrap().push(body.clone());
 
     let chunk = |delta: Value, finish: Option<&str>| json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
+    let mut end = "data: [DONE]\r\n\r\n";
     let events = match handler(&body) {
+        Reply::Cut(events) => {
+            end = "";
+            events
+        }
         Reply::Status(status, body) => return respond(&mut out, status, &body.to_string()),
         Reply::Events(events) => events,
         Reply::Text(parts) => {
@@ -405,13 +428,16 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
         .iter()
         .map(|event| format!("data: {event}\r\n\r\n"))
         .collect();
-    respond(&mut out, 200, &format!("{events}data: [DONE]\r\n\r\n"));
+    respond(&mut out, 200, &format!("{events}{end}"));
 }
+
+/// Como a OpenAI informa os limites de uso.
+const LIMITS: &str = "x-ratelimit-limit-requests: 500\r\nx-ratelimit-remaining-requests: 125\r\nx-ratelimit-reset-requests: 2m0.5s\r\n";
 
 fn respond(out: &mut TcpStream, status: u16, body: &str) {
     _ = write!(
         out,
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{LIMITS}connection: close\r\n\r\n{body}",
         body.len()
     );
 }
@@ -446,21 +472,26 @@ async fn lists_providers_and_discovers_models() {
         .await;
     let summary: Vec<_> = items
         .iter()
-        .map(|p| (p.name.as_str(), p.models.join(" ")))
+        .filter(|p| p.kind != "claude-code")
+        .map(|p| {
+            let ids = p.models.iter().map(|model| model.id.as_str());
+            (p.name.as_str(), ids.collect::<Vec<_>>().join(" "))
+        })
         .collect();
-    // Os do Claude só aparecem onde o Claude Code está instalado.
-    let claude = match super::claude::find_claude() {
-        Ok(_) => "default opus sonnet haiku",
-        Err(_) => "",
-    };
     let expected = [
         ("Local", "gpt-a qwen-b"),
         ("openai", "gpt-a"),
         ("gemini", "gemini-x"),
         ("sem-chave", ""),
-        ("claude", claude),
     ];
     assert_eq!(summary, expected.map(|(name, models)| (name, models.to_owned())));
+    // Os do Claude dependem do Claude Code instalado.
+    let claude = items.iter().find(|p| p.kind == "claude-code").unwrap();
+    let nameless = |name: &str| name.to_lowercase().contains("default");
+    assert!(
+        !claude.models.iter().any(|model| nameless(&model.name)),
+        "{claude:?}"
+    );
 }
 
 #[tokio::test]
@@ -533,6 +564,53 @@ async fn streams_text_and_keeps_the_history() {
     assert!(fixture.turn_end().await);
     assert_eq!(fixture.roles(0), ["system", "user", "assistant", "user"]);
     assert_eq!(fixture.request(0)["tools"].as_array().unwrap().len(), 6);
+}
+
+/// Nem o texto vale como resposta nem a ferramenta, talvez pela metade, é usada.
+#[tokio::test]
+async fn an_answer_cut_short_is_an_error() {
+    let chat = |finish: Value| {
+        let call = json!({ "index": 0, "id": "c", "function": { "name": "list_dir", "arguments": "{}" } });
+        let delta = json!({ "content": "Apague o", "tool_calls": [call] });
+        json!({ "choices": [{ "delta": delta, "finish_reason": finish }] })
+    };
+    let gemini = |finish: Value| {
+        let parts = json!([{ "text": "Apague o" }, { "functionCall": { "name": "list_dir", "args": {} } }]);
+        json!({ "candidates": [{ "content": { "parts": parts }, "finishReason": finish }] })
+    };
+    let delta = || json!({ "type": "response.output_text.delta", "delta": "Apague o" });
+    let incomplete = json!({ "type": "response.incomplete", "response": { "incomplete_details": { "reason": "max_output_tokens" } } });
+    for (provider, events, reason) in [
+        ("local", vec![chat(Value::Null)], "conexão caiu"),
+        ("local", vec![chat(json!("length"))], "limite de tamanho"),
+        ("openai", vec![delta()], "conexão caiu"),
+        ("openai", vec![delta(), incomplete], "limite de tamanho"),
+        ("gemini", vec![gemini(Value::Null)], "conexão caiu"),
+        ("gemini", vec![gemini(json!("MAX_TOKENS"))], "limite de tamanho"),
+        ("gemini", vec![gemini(json!("SAFETY"))], "bloqueou"),
+    ] {
+        let mut fixture = Fixture::new(move |_| Reply::Cut(events.clone()));
+        fixture.start(provider).await;
+        fixture.say("oi");
+        let error = fixture.error().await;
+        assert!(error.contains(reason), "{provider}: {error}");
+        assert!(!fixture.turn_end().await);
+        assert_eq!(fixture.texts(), ["Apague o"], "{provider}");
+        let used = |event: &Event| matches!(event, Event::ToolUse { .. });
+        assert!(!fixture.seen.iter().any(used), "{provider}");
+    }
+    // Alguns servidores dizem por que pararam, mas não mandam o "[DONE]".
+    let whole = chat(json!("stop"));
+    let mut fixture = Fixture::started(move |body| match last(body)["role"].as_str() {
+        Some("tool") => Reply::Cut(vec![
+            json!({ "choices": [{ "delta": { "content": "fim" }, "finish_reason": "stop" }] }),
+        ]),
+        _ => Reply::Cut(vec![whole.clone()]),
+    })
+    .await;
+    fixture.say("oi");
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.texts(), ["Apague o", "fim"]);
 }
 
 #[tokio::test]
@@ -624,6 +702,50 @@ async fn denied_permission_changes_nothing_and_tells_the_model() {
     assert!(fixture.turn_end().await);
     assert!(!fixture.work_dir.join("x.txt").exists());
     assert!(fixture.tool_result().contains("negou"));
+    assert_eq!(fixture.closed(), [true]);
+    // Também depois de reabrir a conversa.
+    fixture.restart().await;
+    let entry = fixture.history().await.remove(1);
+    assert!(
+        matches!(entry, HistoryEntry::Tool { denied: true, .. }),
+        "{entry:?}"
+    );
+}
+
+#[tokio::test]
+async fn stopping_closes_the_open_request() {
+    let mut fixture = Fixture::started(once("write_file", json!({ "path": "a", "content": "x" }))).await;
+    fixture.say("crie");
+    fixture.permission().await;
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+    assert_eq!(fixture.closed(), [true]);
+    let entry = fixture.history().await.remove(1);
+    assert!(
+        matches!(entry, HistoryEntry::Tool { denied: true, .. }),
+        "{entry:?}"
+    );
+    assert!(!fixture.work_dir.join("a").exists());
+}
+
+/// Uma conversa salva precisa de um agente novo, que pode demorar a abrir.
+#[tokio::test]
+async fn stopping_works_before_there_is_an_agent() {
+    let mut fixture = Fixture::started(|_| Reply::Forever).await;
+    fixture.say("oi");
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+    for _ in 0..4 {
+        fixture.restart().await;
+        fixture.say("de novo");
+        fixture.interrupt();
+        assert!(!fixture.turn_end().await);
+    }
+    let history = fixture.history().await;
+    let said = history
+        .iter()
+        .filter(|entry| matches!(entry, HistoryEntry::User { .. }));
+    assert_eq!(said.count(), 5, "{history:?}");
 }
 
 #[tokio::test]
@@ -861,6 +983,7 @@ async fn saved_conversation_continues_after_a_restart() {
         HistoryEntry::Tool {
             name: "list_dir".into(),
             input: json!({ "path": "." }),
+            denied: false,
         },
         HistoryEntry::Agent { text: "feito".into() },
     ];
@@ -895,14 +1018,41 @@ async fn closing_mid_answer_keeps_what_arrived() {
 }
 
 #[tokio::test]
+async fn a_moved_conversation_continues_in_the_new_folder() {
+    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    fixture.say("oi");
+    fixture.turn_end().await;
+    let session_id = fixture.session.clone();
+    let change = |folder: &Path| Command::ChangeConversation {
+        session_id: session_id.clone(),
+        change: ItemChange::Move(folder.display().to_string()),
+    };
+    let (folder, missing) = (fixture.root.join("outra"), fixture.root.join("nenhuma"));
+    std::fs::create_dir_all(&folder).unwrap();
+    fixture.send(change(&missing));
+    let refused = |event: &Event| match event {
+        Event::Error { message, .. } => Some(message.clone()),
+        _ => None,
+    };
+    assert!(fixture.until(refused).await.contains("não existe"));
+    fixture.send(change(&folder));
+    while fixture.conversations().await[0].work_dir != folder.display().to_string() {}
+    fixture.say("e agora?");
+    fixture.turn_end().await;
+    assert_eq!(fixture.roles(0), ["system", "user", "assistant", "user"]);
+    let system = fixture.request(0)["messages"][0]["content"].to_string();
+    assert!(system.contains("outra"), "{system}");
+}
+
+#[tokio::test]
 async fn pins_and_deletes_conversations() {
     let mut fixture = Fixture::started(|_| text(&["ok"])).await;
     fixture.say("oi");
     fixture.turn_end().await;
     let session_id = fixture.session.clone();
-    fixture.send(Command::PinConversation {
+    fixture.send(Command::ChangeConversation {
         session_id: session_id.clone(),
-        pinned: true,
+        change: ItemChange::Pin(true),
     });
     while !fixture.conversations().await[0].pinned {}
     let file = fixture
@@ -910,9 +1060,9 @@ async fn pins_and_deletes_conversations() {
         .join("conversations")
         .join(format!("{session_id}.json"));
     assert!(file.exists());
-    fixture.send(Command::RenameConversation {
+    fixture.send(Command::ChangeConversation {
         session_id: session_id.clone(),
-        title: "outro nome".into(),
+        change: ItemChange::Rename("outro nome".into()),
     });
     while fixture.conversations().await[0].title != "outro nome" {}
     fixture.send(Command::DeleteConversation { session_id });
@@ -1733,6 +1883,7 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
         provider: provider.into(),
         model: "x".into(),
         work_dir: work_dir.display().to_string(),
+        effort: None,
     };
     fixture.send(start("sem-chave", fixture.work_dir.clone()));
     assert!(
@@ -1775,6 +1926,7 @@ async fn real_claude_asks_resumes_and_stops() {
         provider: "claude".into(),
         model: "haiku".into(),
         work_dir,
+        effort: None,
     });
     let session = |event: &Event| {
         if let Event::Session { session_id, .. } = event {
@@ -1841,6 +1993,94 @@ async fn real_claude_asks_resumes_and_stops() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn limits_come_with_the_answer() {
+    let mut fixture = Fixture::started(|_| text(&["oi"])).await;
+    fixture.say("olá");
+    let (provider, limits) = fixture
+        .until(|event| match event {
+            Event::Limits { provider, limits } => Some((provider.clone(), limits.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(provider, "local");
+    assert_eq!(
+        (limits.len(), limits[0].name.as_str(), limits[0].used),
+        (1, "Pedidos", 75)
+    );
+    assert!(limits[0].resets_at.is_some());
+    assert!(fixture.turn_end().await);
+    fixture.close().await;
+}
+
+/// Modelo, esforço e uso do plano, com uma mensagem curta.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_reports_its_status() {
+    let mut fixture = Fixture::new(|_| text(&[]));
+    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["sonnet"] }] });
+    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
+    let limits = |event: &Event| match event {
+        Event::Limits { provider, limits } if provider == "claude" => Some(limits.clone()),
+        _ => None,
+    };
+    fixture.send(Command::CheckLimits {
+        provider: "claude".into(),
+    });
+    let used = fixture.until(limits).await;
+    println!("antes de haver conversa: {used:?}");
+    let names: Vec<_> = used.iter().map(|limit| limit.name.as_str()).collect();
+    assert_eq!(names, ["5 horas", "Semanal"]);
+
+    fixture.send(Command::StartSession {
+        provider: "claude".into(),
+        model: "sonnet".into(),
+        work_dir: fixture.work_dir.display().to_string(),
+        effort: Some("low".into()),
+    });
+    fixture.session = fixture
+        .until(|event| match event {
+            Event::Session { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .await;
+    let with_effort = |wanted: &'static str| {
+        move |event: &Event| match event {
+            Event::Status { status, .. } if status.effort.as_deref() == Some(wanted) => Some(status.clone()),
+            _ => None,
+        }
+    };
+    let status = fixture.until(with_effort("low")).await;
+    assert!(status.model.contains("Sonnet"), "{status:?}");
+    fixture.say("Responda só: oi");
+    assert!(fixture.turn_end().await);
+    fixture.send(Command::SetEffort {
+        session_id: fixture.session.clone(),
+        effort: "max".into(),
+    });
+    let status = fixture.until(with_effort("max")).await;
+    println!("depois de uma resposta: {status:?}");
+
+    // Reaberta, a conversa mostra o que se sabia e continua com o mesmo esforço.
+    fixture.restart().await;
+    fixture.send(Command::OpenConversation {
+        session_id: fixture.session.clone(),
+    });
+    let saved = fixture.until(|event| match event {
+        Event::History { status, .. } => Some(status.clone()),
+        _ => None,
+    });
+    assert_eq!(saved.await, status);
+    fixture.seen.clear();
+    fixture.say("Responda só: oi");
+    assert!(fixture.turn_end().await);
+    let changed = fixture.seen.iter().any(
+        |event| matches!(event, Event::Status { status, .. } if status.effort.as_deref() != Some("max")),
+    );
+    assert!(!changed, "{:#?}", fixture.seen);
+    fixture.close().await;
+}
+
 /// O mesmo, com a biblioteca: sugestão, skill do projeto e nada do Claude Code do usuário.
 #[tokio::test]
 #[ignore = "usa o Claude real"]
@@ -1870,6 +2110,7 @@ async fn real_claude_uses_only_the_library() {
         provider: "claude".into(),
         model: "haiku".into(),
         work_dir,
+        effort: None,
     });
     fixture.session = fixture
         .until(|event| match event {
@@ -2245,6 +2486,7 @@ async fn real_claude_uses_the_users_servers() {
         provider: "claude".into(),
         model: "haiku".into(),
         work_dir: fixture.work_dir.display().to_string(),
+        effort: None,
     });
     let started = fixture.until(|event| match event {
         Event::Session { session_id, .. } => Some(session_id.clone()),

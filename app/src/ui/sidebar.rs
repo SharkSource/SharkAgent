@@ -1,26 +1,30 @@
 //! Navegação: páginas, conversas fixadas, projetos e recentes.
 
-use super::theme::{BODY, Palette, conversation_menu, glyph, line, text};
+use super::theme::{BODY, Palette, glyph, icon_button, line, text};
 use super::{Chat, Message};
-use crate::protocol::ConversationItem;
-use crate::state::{Page, Project, Signal, State};
+use crate::protocol::{ConversationItem, ItemChange};
+use crate::state::{MAX_FOLDERS, Page, Places, Project, ProjectChange, Signal, State, Target, same_folder};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_reactor::*;
 
 pub const WIDTH: f64 = 280.0;
 /// Só os ícones, com a lateral recolhida.
 pub const COMPACT: f64 = 48.0;
-/// Espaço para o título de uma conversa e o sinal dela.
+/// Título, sinal e opções de uma conversa; mais larga, o item a cortaria.
 const ROW: f64 = 236.0;
+/// O mesmo depois de um ícone.
+const ROW_WITH_ICON: f64 = ROW - 32.0;
+/// Seguido do nome, nos menus; sozinho, tira da seção.
+const SECTION: &str = "section:";
 /// As demais ficam em "Ver todas".
 const MAX_RECENT: usize = 20;
 const MAX_PROJECTS: usize = 4;
 const CONVERSATION: &str = "conversation:";
 /// Seguido da pasta: começa uma conversa nela.
 pub const PROJECT: &str = "project:";
-/// Lupa da lateral recolhida, que a abre com o foco na busca.
-pub const FIND: &str = "find";
-/// Botão que abre a lateral recolhida.
+/// "Ver todas", que leva à mesma página de "Procurar".
+pub const ALL: &str = "all";
+/// Abre ou recolhe a lateral quando a barra de título não tem lugar para o botão.
 pub const PANE: &str = "pane";
 
 /// Identifica a página nos itens da navegação.
@@ -48,43 +52,59 @@ pub fn page(tag: &str) -> Option<Page> {
         .find(|page| self::tag(page) == tag)
 }
 
+#[derive(Clone, Copy)]
+pub struct Highlight<'a> {
+    /// Se a página da tela aparece selecionada.
+    pub marked: bool,
+    /// A conversa ou o projeto sob o mouse: o `session_id` ou a etiqueta do item.
+    pub hovered: Option<&'a str>,
+}
+
 /// Com a lateral recolhida sobram os ícones das páginas.
 pub fn view(
     state: &State,
     open: bool,
     narrow: bool,
-    marked: bool,
-    search: Grid,
+    highlight: Highlight,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> NavigationView {
-    let mut items = vec![item(
-        Page::New,
-        glyph::EDIT,
-        "Nova conversa",
-        marked && state.page == Page::New,
-    )];
-    if open {
-        items.extend(sections(state, marked, palette, context));
-    } else {
-        let find = NavigationViewItem::new()
-            .tag(FIND)
-            .icon(Icon::font(glyph::SEARCH))
-            .content("Buscar conversas");
-        items.insert(0, keyed(FIND, find));
-        let expand = NavigationViewItem::new()
+    let main = |page, glyph, name, hint| {
+        let selected = highlight.marked && state.page == page;
+        item(page, glyph, name, selected, hint)
+    };
+    let mut items = Vec::new();
+    if !open || narrow {
+        let name = if open {
+            "Recolher a lateral"
+        } else {
+            "Abrir a lateral"
+        };
+        let pane = NavigationViewItem::new()
             .tag(PANE)
             .icon(Icon::font(glyph::PANE))
-            .content("Abrir a lateral");
-        items.insert(0, keyed(PANE, expand));
-        let selected = state.page == Page::Projects;
-        items.push(item(Page::Projects, glyph::FOLDER, "Projetos", selected));
+            .content(name);
+        // A chave muda junto para o item nascer sem a seleção que o clique deu ao anterior.
+        items.push(keyed(name, pane));
+    }
+    items.push(main(Page::New, glyph::ADD, "Criar", "Nova conversa (Ctrl+N)"));
+    items.push(main(
+        Page::Search,
+        glyph::SEARCH,
+        "Procurar",
+        "Procurar conversas (Ctrl+P)",
+    ));
+    if open {
+        items.extend(sections(state, highlight, palette, context));
+    } else {
+        items.push(main(Page::Projects, glyph::FOLDER, "Projetos", "Projetos"));
     }
     let settings = item(
         Page::Settings,
         glyph::SETTINGS,
         "Ajustes",
         state.page.is_section(),
+        "Ajustes",
     );
     NavigationView::new()
         .pane_display_mode(if open && !narrow {
@@ -94,7 +114,6 @@ pub fn view(
         })
         .is_pane_open(open)
         .open_pane_length(WIDTH)
-        .pane_header(search)
         .is_settings_visible(false)
         .is_pane_toggle_button_visible(false)
         .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
@@ -107,55 +126,82 @@ pub fn view(
         )
 }
 
-fn sections(state: &State, marked: bool, palette: &Palette, context: &ViewContext<Chat>) -> Vec<KeyedView> {
-    let (pinned, recent): (Vec<_>, Vec<_>) = state.list.iter().partition(|item| item.pinned);
-    let conversation = |item: &&ConversationItem| conversation(state, marked, palette, item, context);
+fn sections(
+    state: &State,
+    highlight: Highlight,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> Vec<KeyedView> {
+    let (archived, active): (Vec<_>, Vec<_>) = state.list.iter().partition(|item| item.archived);
+    let (pinned, others): (Vec<_>, Vec<_>) = active.into_iter().partition(|item| item.pinned);
+    let places = &state.places();
+    let conversation =
+        |item: &&ConversationItem| conversation(state, places, highlight, palette, item, context);
+    let project = |item: &&Project| project(places, highlight, palette, item, context);
+    let (kept, projects): (Vec<_>, Vec<_>) = places.projects.iter().partition(|item| item.pinned);
     let mut rows = Vec::new();
-    if !pinned.is_empty() {
+    if !pinned.is_empty() || !kept.is_empty() {
         rows.push(section("pinned", "Fixados", palette));
+        rows.extend(kept.iter().map(project));
         rows.extend(pinned.iter().map(conversation));
     }
-    let projects = state.projects();
-    if !projects.is_empty() {
+    let (loose, grouped): (Vec<_>, Vec<_>) = projects.into_iter().partition(|item| item.section.is_empty());
+    let hidden = state.all_projects().iter().any(|item| item.archived);
+    if !loose.is_empty() || hidden {
         rows.push(section("projects-title", "Projetos", palette));
-        rows.extend(projects.iter().take(MAX_PROJECTS).map(project));
-        if projects.len() > MAX_PROJECTS {
-            rows.push(more(state, Page::Projects, "Ver todos"));
+        rows.extend(loose.iter().take(MAX_PROJECTS).map(project));
+        if loose.len() > MAX_PROJECTS || hidden {
+            rows.push(more(
+                &tag(&Page::Projects),
+                state.page == Page::Projects,
+                "Ver todos",
+            ));
         }
     }
+    for name in &places.sections {
+        let projects = grouped.iter().filter(|item| item.section == *name).map(project);
+        let inside = others.iter().filter(|item| item.section == *name);
+        let inside: Vec<_> = projects.chain(inside.map(conversation)).collect();
+        // Os fixados já estão em cima.
+        if !inside.is_empty() {
+            rows.push(section(format!("section:{name}"), name, palette));
+            rows.extend(inside);
+        }
+    }
+    let recent: Vec<_> = others.iter().filter(|item| item.section.is_empty()).collect();
     if !recent.is_empty() {
         rows.push(section("recent", "Recentes", palette));
-        rows.extend(recent.iter().take(MAX_RECENT).map(conversation));
-        if recent.len() > MAX_RECENT {
-            rows.push(more(state, Page::Search, "Ver todas"));
-        }
+        rows.extend(recent.iter().take(MAX_RECENT).map(|item| conversation(item)));
+    }
+    if recent.len() > MAX_RECENT || !archived.is_empty() {
+        rows.push(more(ALL, false, "Ver todas"));
     }
     rows
 }
 
-fn item(page: Page, glyph: &str, name: &str, selected: bool) -> KeyedView {
+fn item(page: Page, glyph: &str, name: &str, selected: bool, hint: &str) -> KeyedView {
     let tag = tag(&page);
     let item = NavigationViewItem::new()
         .tag(&tag)
         .icon(Icon::font(glyph))
         .is_selected(selected)
-        .content(name);
+        .content(name)
+        .tooltip(hint);
     keyed(tag, item)
 }
 
 /// Leva à página com a lista completa.
-fn more(state: &State, page: Page, name: &str) -> KeyedView {
-    let tag = tag(&page);
+fn more(tag: &str, selected: bool, name: &str) -> KeyedView {
     let item = NavigationViewItem::new()
-        .tag(&tag)
-        .is_selected(state.page == page)
+        .tag(tag)
+        .is_selected(selected)
         .content(name);
     keyed(tag, item)
 }
 
 /// Título de uma seção. É um item que não responde ao mouse: o reactor não oferece
 /// o `NavigationViewItemHeader`.
-fn section(key: &'static str, name: &str, palette: &Palette) -> KeyedView {
+fn section(key: impl Into<Key>, name: &str, palette: &Palette) -> KeyedView {
     let item = NavigationViewItem::new()
         .selects_on_invoked(false)
         .is_hit_test_visible(false)
@@ -165,43 +211,227 @@ fn section(key: &'static str, name: &str, palette: &Palette) -> KeyedView {
     keyed(key, item)
 }
 
-fn project(project: &Project) -> KeyedView {
+fn project(
+    places: &Places,
+    highlight: Highlight,
+    palette: &Palette,
+    project: &Project,
+    context: &ViewContext<Chat>,
+) -> KeyedView {
     let tag = format!("{PROJECT}{}", project.work_dir);
+    let menu = project_menu(places, project, context);
+    let content = with_options(
+        line(&project.name, BODY, palette.primary),
+        Border::new(),
+        &project.name,
+        ROW_WITH_ICON,
+        (&tag, highlight.hovered == Some(&tag)),
+        menu.clone(),
+        palette,
+        context,
+    );
     let item = NavigationViewItem::new()
         .tag(&tag)
         .icon(Icon::font(glyph::FOLDER))
         .automation_name(&project.name)
-        .content(project.name.as_str())
+        .content(content)
+        .menu(menu)
         .tooltip(&project.work_dir);
     keyed(tag.to_lowercase(), item)
 }
 
 fn conversation(
     state: &State,
-    marked: bool,
+    places: &Places,
+    highlight: Highlight,
     palette: &Palette,
     item: &ConversationItem,
     context: &ViewContext<Chat>,
 ) -> KeyedView {
     let page = Page::Conversation(item.session_id.clone());
-    let content = Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .column_spacing(8.0)
-        .width(ROW)
-        .children((
-            line(&item.title, BODY, palette.primary),
-            Border::new()
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(signal(palette, state.signal(&item.session_id))),
-        ));
+    let selected = highlight.marked && state.page == page;
+    let hovered = highlight.hovered == Some(&item.session_id);
+    let (weight, mark) = if item.unread {
+        (FontWeight::SEMI_BOLD, ", não lida")
+    } else {
+        (FontWeight::NORMAL, "")
+    };
+    let menu = conversation_menu(places, item, context);
+    let content = with_options(
+        line(&item.title, BODY, palette.primary).font_weight(weight),
+        Border::new()
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(signal(palette, state.signal(&item.session_id))),
+        &item.title,
+        ROW,
+        (&item.session_id, hovered || selected),
+        menu.clone(),
+        palette,
+        context,
+    );
     let view = NavigationViewItem::new()
         .tag(tag(&page))
-        .automation_name(&item.title)
-        .is_selected(marked && state.page == page)
+        .automation_name(format!("{}{mark}", item.title))
+        .is_selected(selected)
         .content(content)
-        .menu(conversation_menu(&item.session_id, item.pinned, context));
+        .menu(menu);
     keyed(item.session_id.clone(), view)
+}
+
+/// Uma linha com o botão de opções, que só aparece se `shown`. A chave identifica a linha
+/// quando o mouse passa por ela.
+#[allow(clippy::too_many_arguments)]
+fn with_options(
+    title: TextBlock,
+    signal: Border,
+    name: &str,
+    width: f64,
+    (key, shown): (&str, bool),
+    menu: Menu,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> Border {
+    let hover = |key: &str, over| {
+        let key = key.to_owned();
+        context.callback(move |_: FocusEventInfo| Message::HoverItem(key.clone(), over))
+    };
+    // Só fica transparente: tirado da tela, fecharia o próprio menu.
+    let options = icon_button(glyph::MORE, &format!("Opções de {name}"), palette.primary)
+        .width(28.0)
+        .height(28.0)
+        .opacity(if shown { 1.0 } else { 0.0 })
+        .menu(menu);
+    let content = Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .column_spacing(4.0)
+        .width(width)
+        .children((
+            title,
+            signal.grid_column(1),
+            // Quem usa o teclado também precisa ver onde está.
+            Border::new()
+                .grid_column(2)
+                .on_got_focus(hover(key, true))
+                .on_lost_focus(hover(key, false))
+                .content(options),
+        ));
+    let (entered, exited) = (key.to_owned(), key.to_owned());
+    Border::new()
+        .height(32.0)
+        .background(Color::transparent())
+        .on_pointer_entered(
+            context.callback(move |_: PointerEventInfo| Message::HoverItem(entered.clone(), true)),
+        )
+        .on_pointer_exited(
+            context.callback(move |_: PointerEventInfo| Message::HoverItem(exited.clone(), false)),
+        )
+        .content(content)
+}
+
+/// Seções para onde dá para mover algo que está em `current`.
+fn section_items(places: &Places, current: &str) -> Vec<MenuItem> {
+    let others = places.sections.iter().filter(|name| *name != current);
+    let others = others.map(|name| MenuItem::item(format!("{SECTION}{name}"), name.as_str()));
+    let mut items: Vec<_> = others.collect();
+    if !items.is_empty() {
+        items.push(MenuItem::separator("sections"));
+    }
+    items.push(MenuItem::item("new-section", "Nova seção"));
+    if !current.is_empty() {
+        items.push(MenuItem::item(SECTION, format!("Tirar de {current}")));
+    }
+    items
+}
+
+/// O que dá para fazer com um projeto.
+pub fn project_menu(places: &Places, project: &Project, context: &ViewContext<Chat>) -> Menu {
+    let (pinned, archived) = (project.pinned, project.archived);
+    let items = [
+        MenuItem::item("new", "Nova conversa"),
+        MenuItem::separator("first"),
+        MenuItem::item("pin", if pinned { "Desafixar" } else { "Fixar" }),
+        MenuItem::item("rename", "Mudar o nome"),
+        MenuItem::submenu(
+            "group",
+            "Mover para a seção",
+            section_items(places, &project.section),
+        ),
+        MenuItem::separator("second"),
+        MenuItem::item("archive", if archived { "Desarquivar" } else { "Arquivar" }),
+        MenuItem::item("delete", "Apagar"),
+    ];
+    let folder = project.work_dir.clone();
+    let choose = move |key: Key| {
+        let folder = folder.clone();
+        let key = key.as_str().unwrap_or_default();
+        if let Some(name) = key.strip_prefix(SECTION) {
+            return Message::ChangeProject(folder, ProjectChange::Section(name.to_owned()));
+        }
+        match key {
+            "new" => Message::Project(folder),
+            "pin" => Message::ChangeProject(folder, ProjectChange::Pin(!pinned)),
+            "archive" => Message::ChangeProject(folder, ProjectChange::Archive(!archived)),
+            "rename" => Message::AskRename(Target::Project(folder)),
+            "new-section" => Message::AskSection(Target::Project(folder)),
+            "delete" => Message::AskDeleteProject(folder),
+            _ => Message::Nothing,
+        }
+    };
+    Menu::new(items, context.callback(choose))
+}
+
+/// O que dá para fazer com uma conversa.
+pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &ViewContext<Chat>) -> Menu {
+    const FOLDER: &str = "folder:";
+    let others = places.folders.iter();
+    let others = others.filter(|(folder, _)| !same_folder(folder, &item.work_dir));
+    let others = others
+        .take(MAX_FOLDERS)
+        .map(|(folder, label)| MenuItem::item(format!("{FOLDER}{folder}"), label.as_str()));
+    let mut folders: Vec<_> = others.collect();
+    if !folders.is_empty() {
+        folders.push(MenuItem::separator("folders"));
+    }
+    folders.push(MenuItem::item("pick", "Escolher outra pasta"));
+
+    let sections = section_items(places, &item.section);
+    let either = |on: bool, yes: &'static str, no: &'static str| if on { yes } else { no };
+    let items = [
+        MenuItem::item(
+            "unread",
+            either(item.unread, "Marcar como lida", "Marcar como não lida"),
+        ),
+        MenuItem::separator("first"),
+        MenuItem::item("pin", either(item.pinned, "Desafixar", "Fixar")),
+        MenuItem::item("rename", "Mudar o nome"),
+        MenuItem::submenu("move", "Mover para projeto", folders),
+        MenuItem::submenu("group", "Mover para a seção", sections),
+        MenuItem::separator("second"),
+        MenuItem::item("archive", either(item.archived, "Desarquivar", "Arquivar")),
+        MenuItem::item("delete", "Apagar"),
+    ];
+    let item = item.clone();
+    let choose = move |key: Key| {
+        let id = item.session_id.clone();
+        let key = key.as_str().unwrap_or_default();
+        if let Some(folder) = key.strip_prefix(FOLDER) {
+            return Message::Change(id, ItemChange::Move(folder.to_owned()));
+        }
+        if let Some(name) = key.strip_prefix(SECTION) {
+            return Message::Change(id, ItemChange::Section(name.to_owned()));
+        }
+        match key {
+            "unread" => Message::Change(id, ItemChange::Unread(!item.unread)),
+            "pin" => Message::Change(id, ItemChange::Pin(!item.pinned)),
+            "archive" => Message::Change(id, ItemChange::Archive(!item.archived)),
+            "rename" => Message::AskRename(Target::Conversation(id)),
+            "pick" => Message::PickMove(id),
+            "new-section" => Message::AskSection(Target::Conversation(id)),
+            "delete" => Message::AskDelete(id),
+            _ => Message::Nothing,
+        }
+    };
+    Menu::new(items, context.callback(choose))
 }
 
 /// A luz de sinal: acesa quando o agente espera uma decisão, só o contorno

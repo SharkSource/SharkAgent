@@ -47,8 +47,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 if line.trim().starts_with(fence) && line.trim().chars().all(|c| fence.starts_with(c)) {
                     break;
                 }
-                let spaces = line.len() - line.trim_start().len();
-                code.push(&line[indent.min(spaces)..]);
+                code.push(outdent(line, indent));
             }
             Some(Block::Code {
                 language,
@@ -100,6 +99,12 @@ fn fence_of(line: &str) -> Option<&'static str> {
     ["```", "~~~"].into_iter().find(|fence| line.starts_with(fence))
 }
 
+/// Tira do começo da linha até `most` bytes de espaço. Um espaço pode ter mais de um byte.
+fn outdent(line: &str, most: usize) -> &str {
+    let spaces = line.len() - line.trim_start().len();
+    &line[line.floor_char_boundary(most.min(spaces))..]
+}
+
 fn is_rule(line: &str) -> bool {
     let line = line.trim_end();
     line.len() >= 3
@@ -110,13 +115,38 @@ fn is_rule(line: &str) -> bool {
 
 /// Separa as células e descarta a linha de traços abaixo do cabeçalho.
 fn rows(table: &[&str]) -> Vec<Vec<Vec<Span>>> {
-    let cells = |row: &&str| {
-        let row = row.trim().trim_start_matches('|');
-        let row = row.strip_suffix('|').unwrap_or(row);
-        row.split('|').map(|cell| spans(cell.trim())).collect()
-    };
+    let cells = |row: &&str| cells(row).iter().map(|cell| spans(cell.trim())).collect();
     let is_content = |row: &&&str| !row.chars().all(|c| "|-: ".contains(c));
     table.iter().filter(is_content).map(cells).collect()
+}
+
+/// Em `\|` e dentro de um trecho de código, a barra é texto, e não o fim da célula.
+fn cells(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let mut rest = row.strip_prefix('|').unwrap_or(row);
+    let (mut cells, mut cell) = (Vec::new(), String::new());
+    while let Some(c) = rest.chars().next() {
+        let (ticks, after) = rest.split_at(rest.len() - rest.trim_start_matches('`').len());
+        let size = if rest.starts_with("\\|") {
+            2
+        } else if ticks.is_empty() {
+            c.len_utf8()
+        } else {
+            // Sem o fechamento, a crase é só um caractere.
+            let code = after.find(ticks).map_or(0, |end| end + ticks.len());
+            ticks.len() + code
+        };
+        if c == '|' {
+            cells.push(std::mem::take(&mut cell));
+        } else {
+            cell.push_str(&rest[..size].replace("\\|", "|"));
+        }
+        rest = &rest[size..];
+    }
+    if !cell.trim().is_empty() {
+        cells.push(cell);
+    }
+    cells
 }
 
 fn heading(line: &str) -> Option<&str> {
@@ -150,6 +180,22 @@ fn link(text: &str) -> Option<(&str, &str, &str)> {
     let (target, rest) = rest.split_once(')')?;
     let valid = !label.is_empty() && !label.contains(['[', '\n']) && !target.contains(char::is_whitespace);
     valid.then_some((label, target, rest))
+}
+
+/// O servidor para onde um link leva, se o texto dele não disser: "Baixar" ou mesmo
+/// "banco.com" podem levar a qualquer lugar.
+pub fn destination<'a>(label: &str, address: &'a str) -> Option<&'a str> {
+    let after_scheme = |text: &'a str| text.split_once("://").map_or(text, |(_, rest)| rest);
+    let place = after_scheme(address).split(['/', '\\', '?', '#']).next()?;
+    // O que vem antes do "@" é um nome de usuário, e não o servidor.
+    let host = place.rsplit('@').next()?;
+    let label = label.trim();
+    let label = label.split_once("://").map_or(label, |(_, rest)| rest);
+    let label = label.strip_prefix("www.").unwrap_or(label);
+    let said = label
+        .strip_prefix(host.strip_prefix("www.").unwrap_or(host))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
+    (!said && !host.is_empty()).then_some(host)
 }
 
 /// Separa os trechos entre `**`. Código entre crases também vira negrito, porque
@@ -230,6 +276,58 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_inside_a_cell_does_not_end_it() {
+        assert_eq!(
+            cells(r"| `a | b` | c \| d | `e \| f` | g` |"),
+            [" `a | b` ", " c | d ", " `e | f` ", " g` "]
+        );
+        assert_eq!(cells("| a || b"), [" a ", "", " b"]);
+    }
+
+    /// Entradas sorteadas, sempre as mesmas: nenhuma resposta pode derrubar o app.
+    #[test]
+    fn survives_any_text() {
+        const PIECES: [&str; 24] = [
+            "`",
+            "``",
+            "```",
+            "~~~",
+            "|",
+            "\\|",
+            "**",
+            "*",
+            "[",
+            "](",
+            ")",
+            "- ",
+            "1. ",
+            "> ",
+            "# ",
+            "\n",
+            " ",
+            "\u{a0}",
+            "\u{3000}",
+            "ção",
+            "🦈",
+            "---",
+            "https://x",
+            "\r\n",
+        ];
+        let mut seed = 7u64;
+        let mut dice = |sides: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % sides as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..dice(16)).map(|_| PIECES[dice(PIECES.len())]).collect();
+            parse(&text);
+        }
+        assert_eq!(parse("  ```\n\u{3000}x\n  ```"), [code("", "\u{3000}x")]);
+    }
+
+    #[test]
     fn reads_links() {
         let found = spans("veja [a doc](https://x.dev/a) e [`main`](src/main.rs), não [isto] (nem isto)");
         assert_eq!(found[1].link.as_deref(), Some("https://x.dev/a"));
@@ -238,6 +336,21 @@ mod tests {
             ("main", true, &None)
         );
         assert_eq!(found[4].text, ", não [isto] (nem isto)");
+    }
+
+    #[test]
+    fn a_link_tells_where_it_goes() {
+        for (label, address, shown) in [
+            ("a doc", "https://x.dev/a?b=c", Some("x.dev")),
+            ("x.dev/a", "https://x.dev/a", None),
+            ("https://www.x.dev", "https://x.dev/", None),
+            ("banco.com", "https://banco.com.y.io/", Some("banco.com.y.io")),
+            ("banco.com", "https://banco.com@y.io/", Some("y.io")),
+            ("x.dev.y.io", "https://x.dev", Some("x.dev")),
+            ("local", "http://localhost:3000", Some("localhost:3000")),
+        ] {
+            assert_eq!(destination(label, address), shown, "{label} {address}");
+        }
     }
 
     #[test]

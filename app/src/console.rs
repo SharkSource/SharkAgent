@@ -135,6 +135,7 @@ impl Console {
             provider,
             model,
             work_dir: self.options.work_dir.clone(),
+            effort: None,
         });
         self.state = State::Waiting;
     }
@@ -203,7 +204,7 @@ impl Console {
             Some(id) => self.providers.iter().find(|p| p.id == *id),
             None => self.providers.iter().find(|p| !p.models.is_empty()),
         };
-        let model = model.or_else(|| provider?.models.first().cloned());
+        let model = model.or_else(|| Some(provider?.models.first()?.id.clone()));
         match (provider, model) {
             (Some(provider), Some(model)) => self.start(provider.id.clone(), model),
             (None, _) if id.is_some() => {
@@ -225,7 +226,8 @@ impl Console {
                     let models = if provider.models.is_empty() {
                         "(nenhum modelo disponível)".to_owned()
                     } else {
-                        provider.models.join(", ")
+                        let ids = provider.models.iter().map(|model| model.id.as_str());
+                        ids.collect::<Vec<_>>().join(", ")
                     };
                     println!("  {} [{}]: {models}", provider.name, provider.id);
                 }
@@ -262,6 +264,14 @@ impl Console {
                     self.ask_permission();
                 }
             }
+            Event::PermissionClosed { id, .. } => {
+                let asked = self.permissions.front().is_some_and(|(asked, ..)| *asked == id);
+                self.permissions.retain(|(waiting, ..)| *waiting != id);
+                if asked {
+                    println!("\n[o pedido não vale mais]");
+                    self.ask_permission();
+                }
+            }
             Event::TurnEnd { ok, .. } => {
                 if !ok {
                     print!("\n[turno não concluído]");
@@ -271,7 +281,7 @@ impl Console {
                 self.permissions.clear();
                 self.idle();
             }
-            Event::Error { message, .. } => {
+            Event::Error { message, .. } | Event::StartFailed { message } => {
                 eprintln!("\n[erro] {message}");
                 if !self.in_turn {
                     self.idle();
@@ -286,6 +296,8 @@ impl Console {
             | Event::AddFailed { .. }
             | Event::Installed { .. }
             | Event::History { .. }
+            | Event::Status { .. }
+            | Event::Limits { .. }
             | Event::Exited => {}
         }
     }

@@ -4,8 +4,8 @@
 
 use super::config::Paths;
 use super::library::{Found, OWN, claude_plugins, own_plugins, own_skills, read_skills};
-use super::paths;
 use super::source::Place;
+use super::{disk, paths};
 use crate::protocol::{LibraryChange, Plugin, Skill, SkillSource};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -136,12 +136,7 @@ impl Choices {
 
     pub fn save(&self, library: &Path) -> Result<()> {
         let text = serde_json::to_vec_pretty(self)?;
-        // Grava ao lado e renomeia, para uma queda no meio não perder as escolhas.
-        let temporary = library.join("library.json.tmp");
-        std::fs::create_dir_all(library)
-            .and_then(|()| std::fs::write(&temporary, text))
-            .and_then(|()| std::fs::rename(&temporary, file(library)))
-            .context("não foi possível salvar library.json")
+        disk::replace(&file(library), text).context("não foi possível salvar library.json")
     }
 
     pub fn project(&self, work_dir: &Path) -> ProjectChoices {

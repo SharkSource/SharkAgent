@@ -3,6 +3,7 @@
 use super::model::RATE;
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,11 +14,50 @@ const POLL: Duration = Duration::from_millis(20);
 /// O que o Windows ainda tem para tocar depois que a fila esvazia.
 const LATENCY: Duration = Duration::from_millis(200);
 
+/// Uma saída de som: caixa, fone ou monitor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Speaker {
+    /// O código do Windows, que continua o mesmo ao desligar e ligar.
+    pub id: String,
+    /// Guardado também, para dizer qual é a que está desconectada.
+    pub name: String,
+}
+
+/// As saídas de som conectadas, por nome.
+pub fn speakers() -> Vec<Speaker> {
+    // Thread própria, pelo mesmo motivo de `Narrator::read`.
+    let found = std::thread::spawn(|| {
+        let devices = cpal::default_host().devices().into_iter().flatten();
+        let mut found: Vec<Speaker> = devices
+            .filter_map(|device| {
+                let about = device.description().ok()?;
+                (about.direction() == cpal::DeviceDirection::Output).then_some(Speaker {
+                    id: device.id().ok()?.to_string(),
+                    name: about.name().to_owned(),
+                })
+            })
+            .collect();
+        found.sort_by_cached_key(|speaker| (speaker.name.to_lowercase(), speaker.id.clone()));
+        found
+    });
+    found.join().unwrap_or_default()
+}
+
+/// A saída escolhida ou, se ela estiver desconectada, a padrão do Windows.
+fn device(chosen: Option<&str>) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    chosen
+        .and_then(|id| host.device_by_id(&id.parse().ok()?))
+        .or_else(|| host.default_output_device())
+}
+
 /// O que a conversa por voz precisa saber e controlar do som que sai.
 #[derive(Default)]
 pub struct Output {
     /// Cala sem perder o lugar.
     pub paused: AtomicBool,
+    /// Código da saída de som escolhida; nada é a padrão do Windows.
+    pub speaker: Mutex<Option<String>>,
     /// Maior volume tocado desde a última consulta, em bits de `f32`. Entre números
     /// positivos, a ordem dos bits é a mesma dos valores.
     loudest: AtomicU32,
@@ -41,9 +81,12 @@ pub struct Player {
 impl Player {
     /// `wanted` falso silencia na hora, sem esperar a fila.
     pub fn open(output: Arc<Output>, wanted: impl Fn() -> bool + Send + 'static) -> Result<Self> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("nenhuma saída de som neste computador")?;
+        let chosen = output
+            .speaker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let device = device(chosen.as_deref()).context("nenhuma saída de som neste computador")?;
         let mut config = device
             .default_output_config()
             .context("a saída de som não respondeu")?
@@ -177,6 +220,22 @@ pub fn faster(audio: &[f32], speed: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sem placa de som, como nas máquinas do GitHub, não há o que conferir.
+    #[test]
+    fn finds_the_chosen_speaker_or_the_default_one() {
+        let checked = std::thread::spawn(|| {
+            for speaker in speakers() {
+                assert!(!speaker.name.is_empty());
+                let found = device(Some(&speaker.id)).unwrap();
+                assert_eq!(found.id().unwrap().to_string(), speaker.id);
+            }
+            let id = |device: Option<cpal::Device>| device.map(|device| device.id().unwrap());
+            assert_eq!(id(device(Some("wasapi:sumiu"))), id(device(None)));
+            assert_eq!(id(device(Some("ilegível"))), id(device(None)));
+        });
+        checked.join().unwrap();
+    }
 
     #[test]
     fn speeds_up_without_raising_the_pitch() {

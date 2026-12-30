@@ -37,7 +37,7 @@ app/src/
 │   ├── claude.rs     Claude, pelo Claude Code instalado
 │   ├── generic.rs    agente próprio, para os demais provedores
 │   ├── models.rs     formatos de API: Chat Completions, Responses e Gemini
-│   ├── tools.rs      ferramentas do agente próprio (com paths.rs e shell.rs)
+│   ├── tools.rs      ferramentas do agente próprio (com paths.rs, shell.rs e tree.rs)
 │   ├── store.rs      conversas salvas em disco
 │   ├── library.rs    skills e plugins: leitura e entrega aos agentes
 │   ├── collection.rs biblioteca em disco: importar, remover e escolhas
@@ -101,8 +101,10 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-O GitHub testa o código, gera o zip e o instalador (`tools/package.ps1` e `installer/sharkagent.iss`), instala,
-abre, atualiza e desinstala em duas máquinas limpas (`tools/test-installer.ps1`) e só então publica.
+O GitHub testa o código, gera o zip e o instalador (`app/examples/package.rs` e
+`installer/sharkagent.iss`), instala, abre, atualiza e desinstala em duas máquinas limpas
+(`app/examples/test_installer.rs`) e só então publica. Para gerar o zip neste computador, rode
+`cargo run --example package` em `app/`.
 Iniciado à mão, o fluxo **Publicar** faz tudo, menos publicar.
 
 ## Configuração
@@ -116,7 +118,7 @@ lateral, abas, voz e últimas escolhas). O formato do primeiro, para quem quiser
 ```json
 {
   "providers": [
-    { "id": "claude", "type": "claude-code", "name": "Claude", "models": ["default", "opus", "sonnet", "haiku"] },
+    { "id": "claude", "type": "claude-code", "name": "Claude", "models": [] },
     { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "sk-...", "models": [] },
     { "id": "gemini", "type": "google", "name": "Gemini", "apiKey": "...", "models": [] },
     { "id": "ollama", "type": "openai-compatible", "name": "Ollama", "baseUrl": "http://localhost:11434/v1", "models": [] }
@@ -144,14 +146,35 @@ cada resposta. Ao reabrir uma, a próxima mensagem continua com o contexto anter
 conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
 lado do título, na navegação, fica cheio quando ela espera uma decisão sua.
 
+Embaixo da caixa de mensagem ficam a pasta do projeto, o modelo, o esforço e os limites. O esforço
+só aparece nos modelos do Claude que o aceitam, e pode mudar no meio da conversa. `Enter` envia, e
+`Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do provedor escolhido e quando
+renova: o Claude informa o plano (5 horas e semanal) a qualquer momento; a OpenAI e alguns
+compatíveis informam pedidos e tokens junto com cada resposta; o Google e os modelos locais não
+informam nada.
+
 Cada conversa aberta ganha uma aba na barra de título, com o mesmo ponto: vazado enquanto o agente
 trabalha, cheio quando espera você. `Ctrl+Tab` e `Ctrl+Shift+Tab` passam de uma a outra, e
 `Ctrl+W`, o X ou o botão do meio do mouse fecham. Fechar a aba não exclui a conversa nem para o
 agente. As abas voltam quando o app é reaberto.
 
-`Ctrl+N` começa uma conversa e `Ctrl+P` vai para a busca, no topo da lateral: `Enter` abre
-a primeira encontrada e `Esc` volta para onde você estava. O botão direito em uma conversa
-da lateral permite fixar, renomear ou excluir.
+Na lateral, **Criar** (`Ctrl+N`) começa uma conversa e **Procurar** (`Ctrl+P`) abre a lista de
+todas, com um campo de busca: `Enter` abre a primeira encontrada e `Esc` volta para onde você
+estava. O botão `…` de uma
+conversa da lateral, ou o botão direito nela, permite:
+
+- **Marcar como não lida**: o nome fica em negrito até você abri-la.
+- **Fixar** e **Mudar o nome**.
+- **Mover para projeto**: o agente passa a trabalhar na pasta escolhida, a partir da próxima
+  mensagem. Nenhum arquivo é movido.
+- **Mover para a seção**: agrupa conversas na lateral com um nome seu.
+- **Arquivar**: tira da lateral. As arquivadas ficam no fim de **Procurar**, e enviar uma
+  mensagem a uma delas a traz de volta.
+- **Apagar**: do computador, sem volta.
+
+Os projetos têm um menu parecido. O nome que você der a um projeto só vale no app: a pasta
+não é renomeada. Arquivar ou apagar um projeto faz o mesmo com as conversas dele, e nunca
+mexe nos arquivos da pasta. Os arquivados ficam no fim da página de projetos.
 
 Clicar em um projeto da lateral começa uma conversa na pasta dele. O botão de menu, na
 barra de título, recolhe a lateral aos ícones; em janelas estreitas ela já começa
@@ -175,12 +198,13 @@ anexos fica guardado no arquivo da conversa, para ela poder ser continuada.
 ## Voz
 
 O alto-falante embaixo de uma resposta a lê em voz alta, e o mesmo botão para a leitura. Em
-**Ajustes** dá para ler todas automaticamente, enquanto são escritas, e escolher a velocidade.
+**Ajustes** dá para ler todas automaticamente, enquanto são escritas, e escolher a velocidade e a saída de som.
 Trechos de código não são lidos. Enviar uma mensagem, ditar ou sair da conversa cala a voz.
 
 Tudo roda neste computador: o texto em códigos de fala no processador, o som na placa de
-vídeo, por DirectML. O modelo ocupa 800 MB em disco e cerca de 1,2 GB de memória. Ele abre
-junto com o app, para a primeira leitura não esperar, e sai da memória após meia hora sem uso. Um programa pesado aberto, como um jogo, atrasa a voz.
+vídeo, por DirectML. O modelo ocupa 800 MB em disco e cerca de 1,2 GB de memória. Com a
+leitura automática ligada, ele abre junto com o app, para a primeira leitura não esperar; sem ela, só
+quando você pede para ouvir. Sai da memória após meia hora sem uso. Um programa pesado aberto, como um jogo, atrasa a voz.
 
 O instalador baixa os arquivos do modelo para `%APPDATA%\SharkAgent\voice`; sem eles, o botão não
 aparece. Eles são o Chatterbox multilíngue v3 em ONNX:

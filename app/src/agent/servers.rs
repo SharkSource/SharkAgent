@@ -4,7 +4,7 @@
 //! canais de mensagens, e os erros nunca citam o conteúdo.
 
 use super::config::is_valid_url;
-use super::secrets;
+use super::{disk, secrets};
 use crate::protocol::ServerChange;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -40,12 +40,7 @@ fn load(path: &Path) -> Result<File> {
 }
 
 fn store(path: &Path, file: File) -> Result<()> {
-    // Grava ao lado e renomeia, para uma queda no meio não perder as chaves.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::create_dir_all(path.parent().unwrap_or(path))
-        .and_then(|()| std::fs::write(&temporary, format!("{:#}\n", Value::Object(file))))
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .context("não foi possível salvar mcp.json")
+    disk::replace(path, format!("{:#}\n", Value::Object(file))).context("não foi possível salvar mcp.json")
 }
 
 /// Os servidores, inclusive os desligados. As chaves deles passam a ser escondidas.

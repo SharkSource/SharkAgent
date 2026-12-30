@@ -2,8 +2,8 @@
 //! mudar uma chave ou um modelo não exige reiniciar o app. A tela de configurações
 //! grava por aqui, sem passar a chave pelos canais de mensagens.
 
-use super::secrets;
 use super::source::GitHub;
+use super::{disk, secrets};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -66,7 +66,7 @@ pub fn servers_file(providers: &Path) -> PathBuf {
 
 fn template() -> Value {
     json!({ "providers": [
-        { "id": "claude", "type": "claude-code", "name": "Claude", "models": ["default", "opus", "sonnet", "haiku"] },
+        { "id": "claude", "type": "claude-code", "name": "Claude", "models": [] },
         { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "", "models": [] },
         { "id": "gemini", "type": "google", "name": "Gemini", "apiKey": "", "models": [] },
         { "id": "ollama", "type": "openai-compatible", "name": "Ollama", "baseUrl": "http://localhost:11434/v1", "models": [] },
@@ -79,10 +79,7 @@ pub fn load(path: &Path) -> Result<Vec<ProviderConfig>> {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let text = format!("{:#}\n", template());
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            std::fs::write(path, &text).context("não foi possível criar providers.json")?;
+            disk::replace(path, &text).context("não foi possível criar providers.json")?;
             text
         }
         Err(error) => return Err(error).context("não foi possível ler providers.json"),
@@ -176,11 +173,7 @@ fn change(path: &Path, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Resu
             .as_array_mut()
             .context("lista de provedores ausente")?,
     )?;
-    // Grava ao lado e renomeia, para uma queda no meio não perder as chaves.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, format!("{file:#}\n"))
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .context("não foi possível salvar providers.json")
+    disk::replace(path, format!("{file:#}\n")).context("não foi possível salvar providers.json")
 }
 
 fn new_id(name: &str, items: &[Value]) -> String {

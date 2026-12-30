@@ -4,11 +4,14 @@
 use super::adapter::uuid;
 use super::attach::Image;
 use super::tools::Definition;
+use crate::protocol::Limit;
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_RETRIES: u32 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
@@ -101,6 +104,8 @@ pub struct Model {
     pub api_key: Option<String>,
     pub name: String,
     pub client: Client,
+    /// Os informados na última resposta.
+    pub limits: Mutex<Vec<Limit>>,
 }
 
 impl Model {
@@ -129,7 +134,9 @@ impl Model {
             ),
         };
         let request = self.client.post(format!("{}{path}", self.base_url)).json(&body);
-        let mut events = Events::new(send(self.authorize(request)).await?);
+        let response = send(self.authorize(request)).await?;
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = read_limits(response.headers());
+        let mut events = Events::new(response);
         let mut add = |reply: &mut Reply, text: &str| {
             if !text.is_empty() {
                 reply.text.push_str(text);
@@ -190,6 +197,48 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     }
 }
 
+/// Limites que a OpenAI e os compatíveis com ela põem no cabeçalho das respostas.
+fn read_limits(headers: &HeaderMap) -> Vec<Limit> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |time| time.as_secs());
+    let limits = [("requests", "Pedidos"), ("tokens", "Tokens")];
+    let limits = limits.into_iter().filter_map(|(id, name)| {
+        let header = |part: &str| headers.get(format!("x-ratelimit-{part}-{id}"))?.to_str().ok();
+        let total = header("limit")?.parse::<u64>().ok().filter(|total| *total > 0)?;
+        let left = header("remaining")?.parse::<u64>().ok()?.min(total);
+        Some(Limit {
+            name: name.to_owned(),
+            used: ((total - left) * 100).div_ceil(total) as u8,
+            resets_at: header("reset").and_then(duration).map(|wait| now + wait),
+        })
+    });
+    limits.collect()
+}
+
+/// Segundos, arredondados para cima, de uma duração como "1h2m3.5s" ou "17ms".
+fn duration(text: &str) -> Option<u64> {
+    let (mut total, mut rest) = (0.0, text.trim());
+    while !rest.is_empty() {
+        let (number, after) = rest.split_at(rest.find(|c: char| c.is_ascii_alphabetic())?);
+        let (unit, after) = after.split_at(
+            after
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(after.len()),
+        );
+        let size = match unit {
+            "d" => 86_400.0,
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 0.001,
+            _ => return None,
+        };
+        total += number.parse::<f64>().ok()? * size;
+        rest = after;
+    }
+    Some(total.ceil() as u64)
+}
+
 pub fn network_error(error: reqwest::Error) -> anyhow::Error {
     let host = error
         .url()
@@ -235,6 +284,23 @@ pub struct Events {
     buffer: Vec<u8>,
     data: String,
     ended: bool,
+    /// O servidor disse que terminou; sem isso, a conexão pode ter caído no meio.
+    pub complete: bool,
+}
+
+/// A resposta parou antes do fim: o que chegou fica na tela, mas não vale como resposta nem
+/// autoriza as ações pedidas nela.
+fn cut(reason: &str) -> anyhow::Error {
+    match reason {
+        "" => anyhow!("a conexão caiu antes do fim da resposta; envie outra mensagem para continuar"),
+        "length" | "max_output_tokens" | "MAX_TOKENS" => anyhow!(
+            "a resposta chegou ao limite de tamanho do modelo e foi cortada; envie outra mensagem para continuar"
+        ),
+        "content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "RECITATION" => {
+            anyhow!("o provedor bloqueou o resto da resposta ({reason})")
+        }
+        reason => anyhow!("o provedor parou antes do fim da resposta ({reason})"),
+    }
 }
 
 impl Events {
@@ -244,6 +310,7 @@ impl Events {
             buffer: Vec::new(),
             data: String::new(),
             ended: false,
+            complete: false,
         }
     }
 
@@ -279,6 +346,7 @@ impl Events {
         }
         let data = std::mem::take(&mut self.data);
         if data == "[DONE]" {
+            self.complete = true;
             return Ok(None);
         }
         let event: Value = serde_json::from_str(&data).context("o provedor enviou uma resposta ilegível")?;
@@ -343,6 +411,19 @@ async fn read_chat(events: &mut Events, reply: &mut Reply, add: &mut Add<'_>) ->
     // (índice informado pelo provedor, pedido em montagem)
     let mut calls: Vec<(u64, Partial)> = Vec::new();
     while let Some(event) = events.next().await? {
+        match event["choices"][0]["finish_reason"].as_str() {
+            Some(reason @ ("length" | "content_filter")) => {
+                add(
+                    reply,
+                    event["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .unwrap_or_default(),
+                );
+                return Err(cut(reason));
+            }
+            Some(_) => events.complete = true,
+            None => {}
+        }
         let delta = &event["choices"][0]["delta"];
         add(reply, delta["content"].as_str().unwrap_or_default());
         for part in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -374,6 +455,9 @@ async fn read_chat(events: &mut Events, reply: &mut Reply, add: &mut Add<'_>) ->
                 object => call.arguments.push_str(&object.to_string()),
             }
         }
+    }
+    if !events.complete {
+        return Err(cut(""));
     }
     let calls = calls
         .iter()
@@ -427,6 +511,11 @@ async fn read_responses(events: &mut Events, reply: &mut Reply, add: &mut Add<'_
                 add(reply, event["delta"].as_str().unwrap_or_default());
             }
             "response.output_item.done" => items.push(event["item"].take()),
+            "response.completed" => events.complete = true,
+            "response.incomplete" => {
+                let reason = event["response"]["incomplete_details"]["reason"].as_str();
+                return Err(cut(reason.unwrap_or("sem motivo")));
+            }
             "response.failed" => {
                 bail!(
                     error_message(&event["response"])
@@ -436,6 +525,9 @@ async fn read_responses(events: &mut Events, reply: &mut Reply, add: &mut Add<'_
             "error" => bail!(error_message(&event).unwrap_or_else(|| "erro da OpenAI".into())),
             _ => {}
         }
+    }
+    if !events.complete {
+        return Err(cut(""));
     }
     let text = |item: &Value, field: &str| item[field].as_str().unwrap_or_default().to_owned();
     let calls = items.iter().filter(|item| item["type"] == "function_call");
@@ -546,14 +638,32 @@ async fn read_gemini(events: &mut Events, reply: &mut Reply, add: &mut Add<'_>) 
             parts.push(part);
         }
     }
-    if parts.is_empty() && finish != "STOP" {
-        bail!(
-            "o Gemini parou sem responder ({})",
-            if finish.is_empty() { "sem motivo" } else { &finish }
-        );
+    if finish != "STOP" && !(finish.is_empty() && events.complete) {
+        // Os pedidos de ferramenta podem ter chegado pela metade.
+        reply.calls.clear();
+        return Err(cut(&finish));
     }
     if !parts.is_empty() {
         reply.raw = Some(Raw::Gemini(parts));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duration;
+
+    #[test]
+    fn reads_how_long_a_limit_takes_to_reset() {
+        for (text, seconds) in [
+            ("17ms", 1),
+            ("1s", 1),
+            ("6m0s", 360),
+            ("1h2m3.5s", 3724),
+            ("2d", 172_800),
+        ] {
+            assert_eq!(duration(text), Some(seconds), "{text}");
+        }
+        assert_eq!((duration("12"), duration("3 dias")), (None, None));
+    }
 }

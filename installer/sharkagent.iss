@@ -1,4 +1,4 @@
-; Instalador do SharkAgent (Inno Setup 6), gerado por tools\package.ps1.
+; Instalador do SharkAgent (Inno Setup 6), gerado por app\examples\package.rs.
 ;
 ; Instala só para o usuário atual, sem pedir administrador. O WinUI e as bibliotecas do Visual C++
 ; vão junto; os modelos de voz e de ditado, se pedidos, são baixados do Hugging Face.

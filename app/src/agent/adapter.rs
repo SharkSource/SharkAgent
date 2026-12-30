@@ -3,6 +3,7 @@
 
 use super::attach::Attachments;
 use super::config::{Paths, ProviderConfig};
+use crate::protocol::{Limit, Status};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -18,6 +19,8 @@ pub struct SessionConfig {
     /// Resultado de um `snapshot` anterior, para continuar uma conversa salva;
     /// nulo em uma conversa nova.
     pub resume: Value,
+    /// O último conhecido; o esforço é o que a conversa deve usar.
+    pub status: Status,
     pub paths: Paths,
 }
 
@@ -28,7 +31,10 @@ pub enum AgentEvent {
     TextDelta(String),
     ToolUse { name: String, input: Value },
     PermissionRequest { id: String, tool: String, input: Value },
+    PermissionClosed { id: String, denied: bool },
     TurnEnd { ok: bool },
+    Status(Status),
+    Limits(Vec<Limit>),
     Error(String),
 }
 
@@ -42,6 +48,9 @@ pub trait AgentAdapter: Send + Sync {
     fn send(self: Arc<Self>, text: String, attachments: Attachments);
 
     fn respond_permission(&self, id: &str, allow: bool);
+
+    /// Vale a partir da próxima resposta. Só o Claude tem essa opção.
+    fn set_effort(&self, _effort: &str) {}
 
     /// Estado em JSON que permite retomar a conversa.
     fn snapshot(&self) -> Value;
@@ -75,10 +84,35 @@ impl Cancel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer {
+    Allowed,
+    Denied,
+    /// Quem pediu não precisa mais da resposta.
+    Withdrawn,
+}
+
 /// Pedidos de permissão em aberto.
 pub struct PermissionGate {
     emit: Emit,
-    waiting: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    waiting: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+}
+
+/// Avisa que o pedido acabou, mesmo que quem esperava a resposta tenha sido descartado.
+struct Open<'a> {
+    gate: &'a PermissionGate,
+    id: String,
+    answer: Answer,
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.gate.waiting().remove(&self.id);
+        (self.gate.emit)(AgentEvent::PermissionClosed {
+            id: std::mem::take(&mut self.id),
+            denied: self.answer == Answer::Denied,
+        });
+    }
 }
 
 impl PermissionGate {
@@ -89,7 +123,7 @@ impl PermissionGate {
         }
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<bool>>> {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Answer>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -97,13 +131,30 @@ impl PermissionGate {
     pub async fn request(&self, id: String, tool: String, input: Value) -> bool {
         let (sender, answer) = oneshot::channel();
         self.waiting().insert(id.clone(), sender);
+        let request = id.clone();
         (self.emit)(AgentEvent::PermissionRequest { id, tool, input });
-        answer.await.unwrap_or(false)
+        let mut open = Open {
+            gate: self,
+            id: request,
+            answer: Answer::Denied,
+        };
+        open.answer = answer.await.unwrap_or(Answer::Denied);
+        open.answer == Answer::Allowed
     }
 
     pub fn respond(&self, id: &str, allow: bool) {
-        if let Some(sender) = self.waiting().remove(id) {
-            _ = sender.send(allow);
+        self.close(id, if allow { Answer::Allowed } else { Answer::Denied });
+    }
+
+    /// O pedido foi resolvido de outro modo, e a resposta do usuário não importa mais.
+    pub fn withdraw(&self, id: &str) {
+        self.close(id, Answer::Withdrawn);
+    }
+
+    fn close(&self, id: &str, answer: Answer) {
+        let sender = self.waiting().remove(id);
+        if let Some(sender) = sender {
+            _ = sender.send(answer);
         }
     }
 
