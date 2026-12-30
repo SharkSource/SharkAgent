@@ -1,0 +1,132 @@
+# 6. Plano de construção
+
+Regras para todas as etapas:
+
+- O app abre e funciona no fim de cada uma.
+- Pronto exige `cargo fmt --check`, `cargo clippy --all-targets` sem avisos, `cargo test` e, a partir da etapa 1, `node --test` na ponte.
+- `README.md` e `CLAUDE.md` são atualizados na mesma etapa que muda o que eles descrevem.
+- Etapa com tela nova começa pelos modelos visuais, e a construção espera a escolha.
+- Commit, push e versão dependem do seu sim, cada vez.
+
+## Etapa 0 — Salvar e juntar o que existe
+
+- **O quê:** salvar as alterações pendentes no ramo `reforma-2.0`, juntar a 1.1.0 publicada, testar e marcar `antes-da-reforma`.
+- **Atende:** nenhuma função; protege o que existe (S5).
+- **Depende de:** seu sim para o commit.
+- **Conferir:** testes, e o app aberto com uma conversa real.
+- **Pronto:** `git status` limpo e a marca criada.
+
+## Etapa 1 — Uma conversa pela ponte
+
+- **O quê:** criar `bridge/` e `agent/bridge.rs`. O Claude passa a responder pelo SDK, na janela atual. Baixar o SDK com a soma conferida. Dizer o que falta quando não há Claude Code ou login.
+- **Atende:** F1, F2 (só detectar).
+- **Depende de:** etapa 0.
+- **Conferir:** enviar, interromper, permitir, negar e retomar. Encerrar o Node à força no meio de uma resposta. Fechar o app e ver que nenhum `node` ou `claude` dele sobrou.
+- **Pronto:** tudo o que o Claude fazia antes funciona pela ponte, e o `claude.rs` antigo saiu. Tamanho do pacote com o Node medido.
+
+## Etapa 2 — Só Claude
+
+- **O quê:** retirar os outros provedores e dividir `state.rs` e `ui/mod.rs`. A biblioteca antiga ainda funciona até a etapa 8.
+- **Atende:** prepara F3 a F15.
+- **Depende de:** etapa 1.
+- **Conferir:** os mesmos testes da etapa 1. `providers.json` e conversas antigas intactos.
+- **Pronto:** nenhuma tela ou menu cita outro provedor.
+
+## Etapa 3 — Configuração real, confiança e sessões
+
+- **O quê:** usar a configuração do Claude Code. Perguntar a confiança por pasta. Listar as sessões dele, com as marcas em `sessions.json`. Abrir no terminal.
+- **Atende:** F8, F19, F23.
+- **Depende de:** etapa 2.
+- **Conferir:** criar uma sessão no terminal e continuá-la no app, e o contrário. Abrir uma pasta com um hook de teste sem confiar: o hook não roda.
+- **Pronto:** a mesma pergunta usa as mesmas skills e o mesmo `CLAUDE.md` no app e no terminal.
+
+## Etapa 4 — Decisões
+
+- **O quê:** cartão de decisão para permissão, pergunta e plano. Modos de permissão na faixa.
+- **Atende:** F4, F5.
+- **Depende de:** etapa 3.
+- **Conferir:** "Permitir sempre" grava a regra mostrada, e o terminal a respeita. Perguntas com uma e com várias escolhas. Plano aprovado e plano recusado. `Enter` em digitação não concede nada.
+- **Pronto:** nenhum pedido do Claude fica sem tela ou sem fechamento.
+
+## Etapa 5 — Caixa de mensagem
+
+- **O quê:** menu `/`, citações `@`, modelo, esforço, modo rápido, estilo, e anexos por arrastar e colar.
+- **Atende:** F6, F7, F17.
+- **Depende de:** etapa 3.
+- **Conferir:** uma skill pessoal, uma de plugin e `/compact` pelo menu. Trocar o modelo no meio da conversa. O teste de cobertura dos comandos passa.
+- **Pronto:** todo comando informado pelo Claude Code aparece ou está classificado.
+
+## Etapa 6 — Conversa completa
+
+- **O quê:** raciocínio, subagentes, modos de exibição, fila de mensagens e painel Tarefas.
+- **Atende:** F3, F12.
+- **Depende de:** etapa 4.
+- **Conferir:** pedir dois subagentes e um comando em segundo plano. Interromper a resposta e ver que continuam. Parar um só.
+- **Pronto:** uma conversa longa do terminal, aberta no app, mostra tudo na ordem certa e rola sem travar.
+
+## Etapa 7 — Alterações e pontos
+
+- **O quê:** painel Alterações, "Voltar até aqui", painel Contexto, Limites e cópia separada do projeto.
+- **Atende:** F9, F10, F11, F16.
+- **Depende de:** etapa 6.
+- **Conferir:** alterar três arquivos, voltar e comparar com o git. Repetir em uma pasta sem git. Criar uma conversa em cópia separada.
+- **Pronto:** os números mostrados antes de voltar são os que mudam de fato.
+
+## Etapa 8 — Extensões
+
+- **O quê:** Ajustes de Skills, Plugins, Agentes e MCP, ligados ao Claude Code. A biblioteca própria sai.
+- **Atende:** F13, F14.
+- **Depende de:** etapa 3.
+- **Conferir:** instalar, desligar e remover um plugin e um servidor no app, e comparar com `claude plugin list` e `claude mcp list`. Um servidor com login.
+- **Pronto:** app e terminal mostram a mesma lista.
+
+## Etapa 9 — Regras e memória
+
+- **O quê:** Ajustes de Permissões e Memória.
+- **Atende:** F15.
+- **Depende de:** etapas 4 e 8.
+- **Conferir:** criar e apagar uma regra em cada origem. Editar um `CLAUDE.md` que mudou no disco enquanto estava aberto.
+- **Pronto:** nenhuma edição apaga campos que o app não conhece.
+
+## Etapa 10 — Dados antigos
+
+- **O quê:** cópia de segurança, marcas das conversas do Claude, conversas antigas só para leitura, e cópia opcional de skills, plugins e servidores.
+- **Atende:** F21.
+- **Depende de:** etapas 3 e 8.
+- **Conferir:** rodar sobre uma cópia dos dados reais, por `SHARKAGENT_CONFIG` e `CLAUDE_CONFIG_DIR`, duas vezes seguidas.
+- **Pronto:** nada some, nada se repete e nenhum arquivo antigo muda.
+
+## Etapa 11 — Primeiro uso, voz e avisos
+
+- **O quê:** tela Primeiro uso, Ajustes › Conta, avisos do Windows, e revisão da voz com os cartões novos.
+- **Atende:** F2, F18, F20.
+- **Depende de:** etapas 4 e 10.
+- **Conferir:** simular cada falta: sem Claude Code, versão antiga, sem login e sem rede. Uma permissão durante a conversa por voz só aceita clique.
+- **Pronto:** alguém que nunca usou o app envia a primeira mensagem sem ajuda.
+
+## Etapa 12 — Publicar a 2.0.0
+
+- **O quê:** Node no pacote, testes de instalação, pacote da loja, atualização da 1.1.0 para a 2.0.0, README e imagens novas.
+- **Atende:** F22.
+- **Depende de:** todas, e da pergunta 1 de `1-requisitos.md` sobre as regras da Anthropic.
+- **Conferir:** as duas máquinas limpas do GitHub Actions, sem Node. Atualização com dados reais copiados.
+- **Pronto:** versão publicada, com o seu sim.
+
+## Ordem
+
+```mermaid
+flowchart LR
+    E0[0] --> E1[1] --> E2[2] --> E3[3]
+    E3 --> E4[4] --> E6[6] --> E7[7]
+    E3 --> E5[5]
+    E3 --> E8[8] --> E9[9]
+    E4 --> E9
+    E8 --> E10[10] --> E11[11]
+    E4 --> E11
+    E5 --> E12[12]
+    E7 --> E12
+    E9 --> E12
+    E11 --> E12
+```
+
+As funções de prioridade 3 (F16 e F20) podem sair da 2.0 sem afetar as outras.

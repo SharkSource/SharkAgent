@@ -1,0 +1,120 @@
+# 3. Fluxo de telas
+
+## Telas
+
+| Tela | Tipo | Funções | Situação |
+|---|---|---|---|
+| **Primeiro uso** | Página | F2, F21, F22 | Nova |
+| **Início** | Página | F6, F7, F16, F17, F23 | Muda |
+| **Conversa** | Página, em abas | F1, F3, F4, F5, F6, F7, F10, F17, F18, F19 | Muda |
+| **Alterações** | Painel à direita da Conversa | F9 | Nova |
+| **Tarefas** | Painel à direita da Conversa | F12 | Nova |
+| **Contexto** | Painel à direita da Conversa | F11 | Nova |
+| **Procurar** | Página | F8 | Muda |
+| **Projetos** | Página | F8 | Igual |
+| **Ajustes › Geral** | Seção | F18, F20 | Muda |
+| **Ajustes › Conta** | Seção | F2 | Substitui Provedores |
+| **Ajustes › Skills** | Seção | F13 | Muda |
+| **Ajustes › Plugins** | Seção | F13 | Muda |
+| **Ajustes › Agentes** | Seção | F13 | Nova |
+| **Ajustes › MCP** | Seção | F14 | Muda |
+| **Ajustes › Permissões** | Seção | F4, F15 | Nova, com regras e hooks |
+| **Ajustes › Memória** | Seção | F15 | Nova, com os `CLAUDE.md` |
+
+Só um painel à direita fica aberto por vez.
+
+## Navegação
+
+```mermaid
+flowchart TD
+    A[Abrir o app] --> B{Claude Code pronto?}
+    B -->|não| C[Primeiro uso]
+    B -->|sim| D[Início]
+    C --> D
+    D -->|pasta nova| E{Confiar na pasta?}
+    E --> F[Conversa]
+    D -->|enviar| F
+    F --> G[Alterações]
+    F --> H[Tarefas]
+    F --> I[Contexto]
+    F --> J[Terminal]
+    J -->|voltar| F
+    D --> K[Procurar]
+    D --> L[Projetos]
+    K --> F
+    L --> F
+    D --> M[Ajustes]
+```
+
+A lateral e as abas dão acesso a Início, Procurar, Projetos, Ajustes e conversas a partir de qualquer tela.
+
+## Primeiro uso
+
+Uma lista de verificação, que some quando tudo está certo:
+
+1. **Claude Code instalado.** Se faltar: botão que abre a página oficial de instalação e outro que verifica de novo.
+2. **Versão aceita.** Se for antiga: botão "Atualizar", que roda `claude update`.
+3. **Conta conectada.** Se não: "Entrar", que roda o login do Claude Code no navegador.
+4. **Ponte pronta.** Baixa o SDK, com progresso.
+5. **Dados da versão antiga.** Só aparece se houver: mostra o que será levado e deixa marcar.
+
+## Início
+
+- Caixa no centro, sem sugestões de tarefas.
+- Embaixo dela: pasta, modelo com esforço, modo de permissão e Limites.
+- Em projeto git, a pasta tem a opção "Trabalhar em uma cópia separada".
+- Pasta nova: antes do primeiro envio, um cartão lista os hooks, servidores e skills que ela traz. **Confiar** ou **Abrir sem eles**.
+
+## Conversa
+
+| Ação | Resultado |
+|---|---|
+| `Enter` | Envia. Durante uma resposta, a mensagem entra na fila e aparece como "na fila" |
+| `Esc` ou Parar | Interrompe a resposta. As tarefas em segundo plano continuam |
+| `/` no início | Abre o menu de comandos |
+| `@` | Abre a lista de arquivos e agentes |
+| `Shift+Tab` | Passa ao próximo modo de permissão |
+| `Ctrl+O` | Passa ao próximo modo de exibição |
+| Clique em uma ação | Abre os detalhes: comando, saída, linhas alteradas |
+| Menu de uma mensagem sua | Copiar, **Voltar até aqui**, **Ramificar daqui** |
+| Menu da conversa | Renomear, fixar, seção, exportar, arquivar, apagar, **Abrir no terminal** |
+
+### Pedido de permissão
+
+Um cartão acima da caixa, com o que será feito e o motivo. Botões: **Permitir**, **Permitir sempre** e **Negar**. "Permitir sempre" abre a regra e o lugar onde será gravada, antes de confirmar. Negar aceita um texto, que o Claude recebe.
+
+### Pergunta do Claude
+
+Um cartão com até quatro perguntas, as opções e um campo livre. `Esc` recusa responder.
+
+### Plano
+
+O plano formatado. Botões: **Aprovar e aceitar edições**, **Aprovar e pedir cada uma**, **Pedir mudanças**.
+
+### Voltar até aqui
+
+Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e conversa**, **Só a conversa**, **Só os arquivos**. Alterações feitas por comandos do terminal não são desfeitas, e a janela diz isso.
+
+## Estados
+
+| Tela | Vazio | Carregando | Erro | Sem permissão |
+|---|---|---|---|---|
+| **Primeiro uso** | Não se aplica | Item com progresso | Motivo e "Tentar de novo" | Conta sem acesso ao Claude Code: a mensagem da Anthropic |
+| **Início** | É o estado normal | Pasta e modelos aparecem quando chegam; já dá para digitar | Pasta que não existe mais: pede outra | Pasta sem confiança: cartão |
+| **Conversa** | Não se aplica | Histórico em blocos vazios | Faixa com o motivo e "Tentar de novo"; o texto digitado fica | Limite atingido: hora em que renova |
+| **Alterações** | "Nada mudou nesta conversa" | Barra fina no topo | Pasta sem git: mostra só as edições da conversa | Arquivo ilegível: diz qual |
+| **Tarefas** | "Nenhuma tarefa em segundo plano" | Situação de cada uma | Tarefa com falha fica na lista, com o motivo | Não se aplica |
+| **Contexto** | Antes da primeira resposta: "Ainda sem dados" | Barra fina | "Não foi possível medir" | Não se aplica |
+| **Procurar** | "Nenhuma conversa encontrada" | Lista cresce enquanto chega | Sessão ilegível: aparece, sem abrir | Não se aplica |
+| **Projetos** | "Nenhum projeto ainda" | Igual a Procurar | Pasta ausente: marcada | Não se aplica |
+| **Ajustes › Conta** | "Nenhuma conta conectada" e "Entrar" | Situação "verificando" | Motivo do Claude Code | Não se aplica |
+| **Ajustes › Skills, Plugins, Agentes** | O que são e "Adicionar" | Item com progresso | Motivo no próprio item | Item definido pela empresa: só leitura |
+| **Ajustes › MCP** | O que é e "Adicionar" | "Conectando" | Motivo no item e "Religar" | "Precisa de login" e "Entrar" |
+| **Ajustes › Permissões** | "Nenhuma regra" | Barra fina | Arquivo inválido: mostra o local e abre no editor | Regra da empresa: só leitura |
+| **Ajustes › Memória** | "Nenhum CLAUDE.md" e "Criar" | Barra fina | Arquivo mudou no disco: compara antes de gravar | Só leitura |
+
+## Conversa aberta no terminal
+
+1. O app encerra o processo dele e abre `claude --resume <id>` na pasta da conversa.
+2. A caixa dá lugar a "Esta conversa está aberta no terminal", com o botão "Continuar aqui".
+3. Ao continuar, o app lê o histórico de novo. Se o terminal ainda estiver aberto, avisa antes.

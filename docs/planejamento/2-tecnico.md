@@ -1,0 +1,165 @@
+# 2. Técnico
+
+## Desenho
+
+```mermaid
+flowchart LR
+    UI["ui/ (WinUI 3)"] --> ST["state.rs"]
+    ST -->|Command| HO["agent/host.rs"]
+    HO -->|Event| ST
+    HO --> BR["agent/bridge.rs"]
+    BR -->|JSON por linha| NO["Ponte: Node + Agent SDK"]
+    NO -->|um processo por conversa| CC["claude.exe instalado"]
+    BR -->|"plugin, mcp, auth"| CC
+```
+
+- **Rust** decide tudo: conversas, permissões, telas, arquivos.
+- **Node** só traduz. A ponte recebe um pedido, chama o SDK e devolve a mensagem do SDK sem interpretar.
+- **Claude Code** faz o trabalho: ferramentas, sessões, permissões, configurações.
+
+## Tecnologias
+
+| Parte | Escolha | Motivo |
+|---|---|---|
+| Janela e lógica | Rust + `windows-reactor` 0.101 (WinUI 3) | Já é a base do app |
+| Integração | Node + [`@anthropic-ai/claude-agent-sdk`](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) | Decisão do usuário. É o caminho oficial: troca mensagens sem documentação por funções com tipos |
+| Motor | Claude Code instalado, por `pathToClaudeCodeExecutable` | Usa o mesmo programa, login e versão do terminal |
+| Linguagem da ponte | TypeScript executado direto pelo Node 24 | Dispensa etapa de compilação e empacotador |
+| Dados do app | Arquivos JSON | Padrão atual; o volume é pequeno |
+
+### Alternativas descartadas
+
+- **Falar direto com o `claude`, sem Node** (como o `claude.rs` atual). Funciona, mas depende de mensagens sem documentação pública, e cada função nova exigiria descobrir o formato.
+- **Usar o Claude Code que vem com o SDK.** Seria uma segunda cópia do programa (o instalado nesta máquina tem 328 MB), que pode ter versão diferente da do terminal.
+- **Terminal embutido na janela.** Daria todas as funções de graça, mas não seria uma interface gráfica.
+
+## Ponte
+
+- Um só processo Node para o app. O SDK abre um `claude` por conversa.
+- Entrada e saída por JSON, uma mensagem por linha. Erros e diagnóstico saem pelo `stderr` e vão para o log.
+- Todo pedido tem `id`, e toda resposta o repete. Mensagens de conversa levam `session`.
+
+| Do app para a ponte | Uso no SDK |
+|---|---|
+| `start` | `query()`, com pasta, modelo, esforço, modo, `resume` e `settingSources` |
+| `send`, `interrupt`, `close` | entrada contínua, `interrupt()`, `close()` |
+| `permit`, `answer` | resposta ao `canUseTool` (permissão, pergunta ou plano) |
+| `configure` | `setModel`, `setPermissionMode`, `applyFlagSettings` |
+| `save_settings` | `updateSettings`, que só grava o estilo e o esforço padrão |
+| `inspect` | `supportedCommands`, `supportedModels`, `supportedAgents`, `getContextUsage`, `accountInfo`, `mcpServerStatus` |
+| `rewind` | Arquivos: `rewindFiles`, primeiro com `dryRun`. Conversa: `query()` com `resume` e `resumeSessionAt` |
+| `stop_task` | `stopTask` |
+| `mcp` | `reconnectMcpServer`, `toggleMcpServer` |
+| `reload` | `reloadPlugins`, `reloadSkills` |
+| `sessions` | `listSessions`, `getSessionMessages`, `renameSession`, `forkSession`, `archiveSession`, `unarchiveSession`, `deleteSession` |
+
+| Da ponte para o app | Conteúdo |
+|---|---|
+| `ready` | versões do Node, do SDK e do Claude Code |
+| `message` | uma `SDKMessage`, sem mudança |
+| `ask`, `ask_closed` | pedido do `canUseTool` e o fim dele |
+| `reply` | resposta a um pedido, com `ok` ou o erro |
+| `closed` | a conversa terminou, com o motivo |
+
+Opções ligadas em toda conversa: `includePartialMessages`, `enableFileCheckpointing`, `forwardSubagentText`, `perTaskStopAffordance`.
+
+### O que o SDK não oferece
+
+| Função | Caminho |
+|---|---|
+| Instalar, remover e atualizar plugins e lojas | `claude plugin …` |
+| Adicionar e remover servidores MCP; login neles | `claude mcp …`, com o JSON pelo `stdin` para a chave não aparecer na linha de comando |
+| Editar regras de permissão e desligar skills | O app altera só esses campos no `settings.json` da origem escolhida e mantém os demais. O SDK [não grava outros campos](https://code.claude.com/docs/en/agent-sdk/typescript) |
+| Entrar e sair da conta | `claude auth login`, `logout`, `status` |
+| Limites do plano | Evento `rate_limit_event` e a função de uso do SDK. O nome dela avisa que pode mudar, então a falha só esconde os números |
+
+## Estrutura de pastas
+
+```
+bridge/                   novo
+├── main.ts               leitura e escrita das mensagens
+├── session.ts            uma conversa: query() e respostas pendentes
+├── sessions.ts           lista e histórico
+└── test/                 SDK falso, para testar sem gastar cota
+app/src/agent/
+├── host.rs               conversas abertas e única saída de eventos (fica)
+├── bridge.rs             novo: abre e religa a ponte; pedidos e respostas
+├── claude.rs             refeito: SDKMessage → Event
+├── cli.rs                novo: comandos plugin, mcp e auth
+├── rules.rs              novo: regras e skills nos settings.json do Claude Code
+├── sessions.rs           novo: sessões do Claude Code + marcas do app
+├── trust.rs              novo: confiança na pasta
+├── migration.rs          novo: dados antigos
+└── attach, disk, log, paths, secrets, shell, tree   (ficam)
+```
+
+**Saem:** `generic.rs`, `models.rs`, `tools.rs`, `kit.rs`, `mcp.rs`, `providers.rs`, `servers.rs`, `source.rs`, `incoming.rs`, `collection.rs`, `library.rs`, `ui/adding.rs`, `adding.rs`. A leitura da biblioteca e do `mcp.json` antigos vai para `migration.rs`.
+
+**Dividem-se**, porque vão crescer: `state.rs` (2.777 linhas) em `state/` com um arquivo por assunto (conversa, sessões, permissões, extensões, voz); `ui/mod.rs` do mesmo modo.
+
+## Regras que continuam
+
+- Toda mensagem aceita termina com exatamente um `TurnEnd`, inclusive se a ponte cair.
+- Todo pedido de permissão ou pergunta termina com um fechamento. Sem resposta, conta como negado.
+- Chaves não entram em `protocol.rs`, e tudo o que sai do agente passa por `redact`.
+- A ponte e os filhos entram em um `Tree`: se o app cair, tudo encerra junto.
+- Caminho de rede só é tocado depois da permissão.
+
+## Regras que mudam
+
+- **Antes:** o app nunca altera `~/.claude`. **Agora:** altera só a pedido do usuário, na tela, e pelo próprio Claude Code (SDK ou `claude …`). Há duas exceções, gravadas por `disk::replace`: os `CLAUDE.md` e, nos `settings.json`, as regras de permissão e as skills desligadas.
+- **Antes:** só as skills da pasta pediam confiança. **Agora:** a confiança vale para tudo o que vem na pasta. Os tipos do SDK avisam que os hooks do projeto rodam sem perguntar, então a pasta sem confiança abre só com `settingSources: ['user']`.
+
+## Segurança
+
+- O login acontece só no programa da Anthropic. O app não lê `~/.claude/.credentials.json`.
+- O Claude Code não é modificado nem distribuído pelo app.
+- "Permitir sempre" mostra a regra exata e onde será gravada.
+- Descrições de plugins, nomes de servidores e textos de ferramentas são dados de fora: nunca viram comando nem formatação ativa.
+- O pacote do SDK só é usado se a soma conferir com a que está no app.
+
+## Versões
+
+- O SDK e o Claude Code são publicados em par: o SDK 0.3.358 declara o Claude Code 2.1.358.
+- O app fixa uma versão do SDK e uma versão mínima do Claude Code. O Claude Code se atualiza sozinho e pode ficar mais novo que o SDK.
+- Campo ou mensagem desconhecida é ignorada e registrada no log. Nunca derruba a conversa.
+
+## Testes
+
+| Nível | Como |
+|---|---|
+| Ponte | `node --test`, com SDK falso |
+| Agente em Rust | Uma ponte falsa no lugar do Node, no estilo do `Fixture` atual |
+| Estado da tela | Testes de `state/`, sem WinUI |
+| De verdade | `cargo test -- --ignored real_claude`, que gasta cota do plano |
+| Cobertura | Um teste compara os comandos informados pelo Claude Code com a classificação A, B, C, D |
+| Instalador | As duas máquinas limpas do GitHub Actions, sem Node instalado |
+
+## Publicação
+
+- O pacote leva `node.exe` (94 MB em disco na versão desta máquina; o tamanho do instalador será medido na etapa 1).
+- O SDK é baixado do npm no primeiro uso, com versão e soma fixas. Ele tem licença própria da Anthropic, e não ficou claro se podemos redistribuí-lo. São 5,7 MB sem o Claude Code embutido, que não é baixado.
+- O pacote da Microsoft Store (`tools/store.ps1`) precisa levar o Node e rodar a ponte de dentro do pacote. Falta conferir as regras da loja; ver a pergunta 3 em `1-requisitos.md`.
+- O `update.rs` e o fluxo de publicação continuam. Cada push e cada versão dependem do seu sim.
+
+## Backup
+
+- As conversas são do Claude Code e ficam em `~/.claude/projects`.
+- Antes da migração, o app copia os próprios arquivos para `%APPDATA%\SharkAgent\backup-1.x`.
+- O código antigo fica na marca `antes-da-reforma`.
+
+## Custos
+
+- Nenhum serviço novo. Cada pessoa usa a própria assinatura ou chave do Claude.
+- Os testes comuns não gastam cota.
+
+## Riscos
+
+| Risco | O que fazer |
+|---|---|
+| Regras de uso do SDK com assinatura em app público | Consultar a Anthropic antes de publicar; ver a pergunta 1 em `1-requisitos.md` |
+| Atualização do Claude Code quebra algo | Teste de cobertura a cada versão nova e a saída "Abrir no terminal" |
+| Queda da ponte afeta todas as conversas | Religar sozinha e retomar cada uma por `resume` |
+| Conversa aberta no app e no terminal ao mesmo tempo | O app fecha a dele antes de abrir o terminal (F19) |
+| O app estragar um `settings.json` do Claude Code | Ler de novo antes de gravar, manter campos desconhecidos, recusar arquivo inválido e guardar uma cópia da versão anterior |
+| Reforma longa sem versão utilizável | Cada etapa do `6-plano.md` termina com o app funcionando |

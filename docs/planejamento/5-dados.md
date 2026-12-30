@@ -1,0 +1,121 @@
+# 5. Dados
+
+Não há banco de dados nem servidor. São arquivos no computador do usuário, em dois donos:
+
+- **Claude Code** (`~/.claude`): conversas, configurações, skills, plugins, servidores, conta.
+- **SharkAgent** (`%APPDATA%\SharkAgent`): só o que o Claude Code não guarda.
+
+Regra: o app **não copia** dados do Claude Code. Ele os lê pelo SDK ou pelo `claude` e guarda apenas marcas ligadas pelo identificador da sessão.
+
+## Relações
+
+```mermaid
+erDiagram
+    SESSAO_CLAUDE ||--o| MARCA_SESSAO : "session_id"
+    PASTA ||--o{ SESSAO_CLAUDE : "cwd"
+    PASTA ||--o| MARCA_PROJETO : "folder"
+    PASTA ||--o| CONFIANCA : "folder"
+    CONVERSA_ANTIGA ||--o| SESSAO_CLAUDE : "se for do Claude"
+```
+
+## Arquivos do SharkAgent
+
+### `sessions.json` (novo) — MARCA_SESSAO
+
+| Campo | Tipo | Uso |
+|---|---|---|
+| `session_id` | texto, chave | A sessão do Claude Code |
+| `pinned` | sim/não | Fixada na lateral |
+| `section` | texto | Grupo criado pelo usuário |
+| `unread` | sim/não | Não lida |
+| `in_terminal` | sim/não | Aberta pelo app em um terminal (F19) |
+| `view` | texto | Modo de exibição; vazio usa o padrão |
+
+O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para valerem também no terminal. Marca de uma sessão que não existe mais é ignorada e sai na gravação seguinte.
+
+### `trust.json` (novo) — CONFIANCA
+
+| Campo | Tipo | Uso |
+|---|---|---|
+| `folder` | texto, chave | Caminho completo da pasta |
+| `trusted` | sim/não | Resposta do usuário |
+| `fingerprint` | texto | Soma dos hooks, servidores e nomes de skills mostrados. Se mudar, o app pergunta de novo |
+| `answered_at` | número | Milissegundos desde 1970 |
+
+### `settings.json` (muda)
+
+| Campo | Situação |
+|---|---|
+| `theme`, `font`, `code_font`, `pane_closed`, `tabs`, `work_dir`, `model`, `effort`, `read_aloud`, `voice_speedup`, `speaker`, `updates_off` | Continuam |
+| `projects` (`folder`, `name`, `section`, `pinned`, `archived`) — MARCA_PROJETO | Continua |
+| `provider` | Deixa de ser usado |
+| `mode` | Novo: último modo de permissão. "Sem perguntas" nunca é lembrado |
+| `view` | Novo: modo de exibição padrão |
+| `panel_width` | Novo: largura do painel à direita |
+| `bypass_allowed` | Novo: mostra "Sem perguntas" no seletor. Desligado por padrão |
+| `notifications` | Novo: avisos do Windows |
+| `migrated` | Novo: versão da última migração feita |
+
+### Demais
+
+| Caminho | Uso |
+|---|---|
+| `bridge\<versão>\` | O SDK baixado, conferido pela soma |
+| `voice\`, `dictation\`, `update\` | Continuam iguais |
+| `sharkagent.log` | Diagnóstico, sem conteúdo de conversa nem chaves |
+| `backup-1.x\` | Cópia feita antes da migração |
+
+### Antigos: só leitura
+
+| Caminho | O que acontece |
+|---|---|
+| `conversations\*.json` — CONVERSA_ANTIGA | Do Claude: viram marcas, se a sessão ainda existir. As outras aparecem em **Procurar**, em "Antigas", só para ler |
+| `library\`, `mcp.json` | Oferecidos para copiar ao Claude Code. Um nome que já existe lá não é trocado: o app mostra e pula |
+| `providers.json` | Só a entrada `claude-code` é lida, por causa da chave opcional, que `protect.rs` decifra. O arquivo não é alterado |
+
+## Dados do Claude Code
+
+| Dado | Tela que usa | Ler | Alterar |
+|---|---|---|---|
+| Sessões e mensagens | Conversa, Procurar, Projetos | SDK | SDK: nome, ramificar, arquivar, apagar |
+| Comandos, modelos, agentes | Início, Conversa, Ajustes › Agentes | SDK | Agentes: arquivo aberto no editor |
+| Contexto e uso | Contexto, Limites | SDK | Não se altera |
+| Tarefas | Tarefas | Eventos da conversa | SDK: parar |
+| Alterações | Alterações | Git e ações da conversa | SDK: voltar a um ponto |
+| Plugins e lojas | Ajustes › Plugins | `claude plugin list` | `claude plugin …` |
+| Skills | Ajustes › Skills | SDK | Campo `skillOverrides` do `settings.json` |
+| Servidores MCP | Ajustes › MCP | SDK e `claude mcp list` | `claude mcp …` |
+| Regras e hooks | Ajustes › Permissões | SDK (`resolveSettings`) | Campo `permissions` do `settings.json`; hooks no editor |
+| `CLAUDE.md` | Ajustes › Memória | Arquivo | Arquivo, por `disk::replace` |
+| Conta | Primeiro uso, Ajustes › Conta | SDK (`accountInfo`) | `claude auth …` |
+
+## Índices
+
+Não há índice em disco. A lista de sessões vem do SDK e fica na memória, por `session_id` e por pasta. O histórico só é lido quando a conversa abre.
+
+## Login e acesso
+
+- Um só usuário por instalação: a conta do Windows. Os arquivos têm a proteção do perfil dele.
+- A conta do Claude pertence ao Claude Code. O app mostra o e-mail e o plano, e não os grava.
+- Quem altera o quê:
+
+| Ação | Usuário na tela | Claude, na conversa | Pasta aberta |
+|---|---|---|---|
+| Alterar arquivos do projeto | Sim | Conforme o modo e as regras | Não |
+| Gravar regra de permissão | Sim | Só por "Permitir sempre", com clique | Só se houver confiança |
+| Instalar plugin ou servidor | Sim | Só com permissão | Não |
+| Ler `providers.json` e `mcp.json` antigos | Só pela migração | Não | Não |
+| Responder permissão por voz | Não | Não | Não |
+
+## Dados pessoais (LGPD)
+
+| Dado | Onde fica | Sai do computador? |
+|---|---|---|
+| Conversas, código e anexos | `~/.claude` | Sim, para a Anthropic, pelo Claude Code, conforme a conta do usuário |
+| E-mail da conta | Só na memória do app | Não pelo app |
+| Áudio da voz e do ditado | Não é gravado | Não |
+| Preferências e marcas | `%APPDATA%\SharkAgent` | Não |
+
+- O app não tem telemetria. Ele acessa sozinho apenas o GitHub (atualização), o npm (SDK) e o Hugging Face (modelos de voz).
+- Apagar uma conversa a apaga também do Claude Code, e a janela de confirmação diz isso.
+- Desinstalar pergunta se apaga os dados do SharkAgent. Os do Claude Code nunca são apagados.
