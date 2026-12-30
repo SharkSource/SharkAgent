@@ -1,5 +1,6 @@
 //! Preferências da interface, em `settings.json` ao lado do providers.json.
 
+use crate::voice::Speaker;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -33,6 +34,8 @@ pub struct Settings {
     pub read_aloud: bool,
     /// Quanto a voz fala mais rápido que o normal, em porcentagem.
     pub voice_speedup: u32,
+    /// Saída de som da voz; nada é a padrão do Windows.
+    pub speaker: Option<Speaker>,
     /// O usuário não quer que o app se atualize sozinho.
     pub updates_off: bool,
 }

@@ -10,6 +10,7 @@ use crate::protocol::Provider;
 use crate::settings::{Settings, Theme};
 use crate::state::{Dialog, Page, ProviderForm, State};
 use crate::update;
+use crate::voice::Speaker;
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -109,11 +110,35 @@ pub fn sections(page: &Page, context: &ViewContext<Chat>) -> Border {
 /// Quanto a voz pode falar mais rápido, em porcentagem.
 pub const SPEEDUPS: [u32; 4] = [0, 10, 20, 30];
 
+/// O que a lista de saídas de som mostra, e a escolhida nela. A escolhida continua na lista
+/// desconectada.
+fn speaker_options(
+    speakers: &[Speaker],
+    chosen: Option<&Speaker>,
+) -> (Vec<(String, Option<Speaker>)>, usize) {
+    let mut options = vec![("Usar a do Windows".to_owned(), None)];
+    options.extend(
+        speakers
+            .iter()
+            .map(|speaker| (speaker.name.clone(), Some(speaker.clone()))),
+    );
+    let Some(chosen) = chosen else { return (options, 0) };
+    let index = match speakers.iter().position(|speaker| speaker.id == chosen.id) {
+        Some(index) => index + 1,
+        None => {
+            options.push((format!("{} (desconectada)", chosen.name), Some(chosen.clone())));
+            options.len() - 1
+        }
+    };
+    (options, index)
+}
+
 /// `open_fonts` diz se os modelos de letra e os de letra do código estão à mostra.
 pub fn view(
     state: &State,
     settings: &Settings,
     open_fonts: [bool; 2],
+    speakers: &[Speaker],
     news: &update::State,
     palette: &Palette,
     context: &ViewContext<Chat>,
@@ -197,6 +222,33 @@ pub fn view(
             "Velocidade da voz",
             "Vale a partir da próxima leitura",
             speedup,
+        ),
+    ));
+    let (options, current) = speaker_options(speakers, settings.speaker.as_ref());
+    let names: Vec<String> = options.iter().map(|(name, _)| name.clone()).collect();
+    // Outra lista é outro controle: o do Windows perde a opção marcada quando as opções mudam.
+    let key = format!("speaker:{}", names.join("|"));
+    let choose = move |index: Option<usize>| match index {
+        // Também avisa quando é o app que muda a opção.
+        Some(index) if index != current && index < options.len() => {
+            Message::Speaker(options[index].1.clone())
+        }
+        _ => Message::Nothing,
+    };
+    let speaker = ComboBox::new()
+        .width(280.0)
+        .automation_name("Saída de som")
+        .is_enabled(state.has_voice)
+        .items_source(names)
+        .selected_index(current)
+        .on_selection_changed(context.callback(choose));
+    rows.push(keyed(
+        key,
+        setting(
+            palette,
+            "Saída de som",
+            "Vale a partir da próxima leitura. Com ela desconectada, a voz sai pela do Windows",
+            speaker,
         ),
     ));
     rows.push(keyed("version", group("Versão", 24.0)));
@@ -621,4 +673,28 @@ fn provider_form(form: &ProviderForm, palette: &Palette, context: &ViewContext<C
         .spacing(16.0)
         .width(440.0)
         .keyed_children(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chosen_speaker_stays_in_the_list() {
+        let speaker = |id: &str| Speaker {
+            id: id.to_owned(),
+            name: format!("Fone {id}"),
+        };
+        let found = [speaker("a"), speaker("b")];
+        let (options, index) = speaker_options(&found, None);
+        assert_eq!((options.len(), index, &options[0].1), (3, 0, &None));
+        let (options, index) = speaker_options(&found, Some(&speaker("b")));
+        assert_eq!((options.len(), &options[index].1), (3, &Some(speaker("b"))));
+        let (options, index) = speaker_options(&found, Some(&speaker("c")));
+        assert_eq!(options.len(), 4);
+        assert_eq!(
+            options[index],
+            ("Fone c (desconectada)".to_owned(), Some(speaker("c")))
+        );
+    }
 }

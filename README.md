@@ -179,7 +179,7 @@ anexos fica guardado no arquivo da conversa, para ela poder ser continuada.
 ## Voz
 
 O alto-falante embaixo de uma resposta a lê em voz alta, e o mesmo botão para a leitura. Em
-**Ajustes** dá para ler todas automaticamente, enquanto são escritas, e escolher a velocidade.
+**Ajustes** dá para ler todas automaticamente, enquanto são escritas, e escolher a velocidade e a saída de som.
 Trechos de código não são lidos. Enviar uma mensagem, ditar ou sair da conversa cala a voz.
 
 Tudo roda neste computador: o texto em códigos de fala no processador, o som na placa de

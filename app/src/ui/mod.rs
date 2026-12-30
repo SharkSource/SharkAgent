@@ -19,8 +19,8 @@ use crate::protocol::{Command, Event, LibraryChange, ServerChange};
 use crate::settings::{Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Link, Page, Reading, State, Talk};
 use crate::update;
-use crate::voice::Narrator;
 use crate::voice::script::Part;
+use crate::voice::{Narrator, Speaker, speakers};
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +31,9 @@ use windows_reactor::*;
 
 /// Tamanho inicial da janela.
 const SIZE: (f64, f64) = (1240.0, 820.0);
+/// Com os ajustes abertos, de quanto em quanto tempo se procuram fones e caixas ligados ou
+/// desligados.
+const SPEAKERS_PACE: Duration = Duration::from_secs(2);
 const LAYOUT_DELAY: Duration = Duration::from_millis(50);
 /// Uma repetição costuma bastar; o limite só impede que os pedidos continuem para sempre.
 const TAB_TRIES: u8 = 20;
@@ -57,6 +60,10 @@ struct Chat {
     state: State,
     settings: Settings,
     narrator: Narrator,
+    /// Saídas de som conectadas; em dia só com os ajustes abertos.
+    speakers: Vec<Speaker>,
+    /// Ligado enquanto os ajustes estão abertos, também durante a busca.
+    speakers_timer: Option<ComponentTimer>,
     /// Vez da leitura atual.
     turn: u64,
     /// Por onde a leitura atual recebe o que falar; fechar diz que não há mais nada.
@@ -197,6 +204,10 @@ enum Message {
     ReadAloud(bool),
     /// Posição em `settings::SPEEDUPS`.
     VoiceSpeedup(Option<usize>),
+    /// Saída de som da voz; nada é a padrão do Windows.
+    Speaker(Option<Speaker>),
+    FindSpeakers,
+    Speakers(Vec<Speaker>),
     AutoUpdate(bool),
     /// O botão da atualização, que procura, baixa ou abre a página.
     Update,
@@ -413,6 +424,7 @@ impl Component for Chat {
         let mut state = State::new(bridge.work_dir.clone());
         state.preferred = (settings.provider.clone(), settings.model.clone());
         let narrator = Narrator::new(Paths::from_env().providers.with_file_name("voice"));
+        narrator.use_speaker(settings.speaker.clone().map(|speaker| speaker.id));
         state.has_voice = narrator.is_installed();
         if state.has_voice {
             // Aberto desde já, para a primeira leitura não esperar.
@@ -427,6 +439,8 @@ impl Component for Chat {
             state,
             settings,
             narrator,
+            speakers: Vec::new(),
+            speakers_timer: None,
             turn: 0,
             script: None,
             listener,
@@ -600,6 +614,11 @@ impl Component for Chat {
         if let Some(tabs) = self.state.saved_tabs() {
             self.change_settings(|settings| settings.tabs = tabs);
         }
+        if self.state.page != Page::Settings {
+            self.speakers_timer = None;
+        } else if self.speakers_timer.is_none() {
+            self.speakers_timer = Some(context.set_timeout(Duration::ZERO, Message::FindSpeakers));
+        }
         self.follow_reading(reading, context);
         self.follow_dictation(dictation, context);
         self.follow_talk(talking, context);
@@ -691,6 +710,7 @@ impl Component for Chat {
                 state,
                 &self.settings,
                 self.open_fonts,
+                &self.speakers,
                 &self.update,
                 palette,
                 context,
@@ -1213,6 +1233,18 @@ impl Chat {
             Message::VoiceSpeedup(Some(index)) => {
                 let speedup = settings::SPEEDUPS[index.min(settings::SPEEDUPS.len() - 1)];
                 self.change_settings(|settings| settings.voice_speedup = speedup);
+            }
+            Message::Speaker(speaker) => {
+                self.narrator
+                    .use_speaker(speaker.clone().map(|speaker| speaker.id));
+                self.change_settings(|settings| settings.speaker = speaker);
+            }
+            Message::FindSpeakers => {
+                _ = context.spawn_background(|_| Message::Speakers(speakers()));
+            }
+            Message::Speakers(found) => {
+                self.speakers = found;
+                self.speakers_timer = Some(context.set_timeout(SPEAKERS_PACE, Message::FindSpeakers));
             }
             Message::AutoUpdate(on) => self.change_settings(|settings| settings.updates_off = !on),
             Message::Update => {
