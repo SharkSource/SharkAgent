@@ -1,0 +1,451 @@
+//! O que acontece na janela e as mudanças que não pedem nada ao agente.
+
+use super::{Chat, LAYOUT_DELAY, NARROW, SPEAKERS_PACE, settings, tabs, theme};
+use crate::adding::Step;
+use crate::agent::attach;
+use crate::agent::config::Paths;
+use crate::agent::servers::ServerForm;
+use crate::dictation::Heard;
+use crate::protocol::{Event, ItemChange, LibraryChange};
+use crate::settings::Theme;
+use crate::state::{Dialog, Dictation, Page, ProjectChange, Talk, Target};
+use crate::update;
+use crate::voice::{Speaker, speakers};
+use windows_reactor::*;
+
+#[derive(Clone)]
+pub(super) enum Message {
+    Agent(Vec<Event>),
+    Scheme(ColorScheme),
+    /// Largura da janela.
+    Width(f64),
+    TogglePane,
+    /// O Windows abriu ou fechou a lateral.
+    PaneOpen(bool),
+    ComposerFocus(bool),
+    /// Item escolhido na navegação.
+    Navigate(Option<String>),
+    Open(Page),
+    NewChat,
+    /// Fecha a aba; sem página, a que está na tela.
+    CloseTab(Option<Page>),
+    /// Vai para a aba ao lado; verdadeiro é para a esquerda.
+    NextTab(bool),
+    /// Rola as abas até a da tela; o número diz quantas vezes ainda tentar de novo.
+    ShowTab(u8),
+    TabHidden(u8),
+    /// Aba sob o mouse, que mostra o botão de fechar.
+    HoverTab(Page, bool),
+    HoverItem(String, bool),
+    /// O clique não era com o botão do meio.
+    Nothing,
+    Project(String),
+    UseSkill(String),
+    /// Muda a skill destacada na lista do "@"; verdadeiro desce.
+    MoveSkill(bool),
+    /// Completa com a skill da posição informada.
+    ChooseSkill(usize),
+    CloseSkills,
+    CaretToEnd,
+    PickFiles,
+    /// Abre o seletor de arquivos sobre a janela informada.
+    PickFilesOver(isize),
+    /// Arquivos escolhidos e o motivo de algum ter sido recusado.
+    Attach(Vec<String>, Option<String>),
+    Detach(String),
+    /// Modelo, pela posição na lista.
+    Select(usize),
+    Query(String),
+    /// Abre a página de busca, com o foco no campo.
+    Search,
+    /// Abre a primeira conversa encontrada.
+    OpenFirst,
+    LeaveSearch,
+    DismissError,
+    PickFolder,
+    WindowReady(isize),
+    Mark,
+    FocusInput,
+    /// Abre o seletor de pastas sobre a janela informada.
+    PickFolderOver(isize),
+    Folder(Option<String>),
+    Draft(String),
+    /// Tecla Enter: completa a skill destacada ou envia, se houver o que enviar.
+    Enter,
+    Stop,
+    Permit(bool),
+    Change(String, ItemChange),
+    ChangeProject(String, ProjectChange),
+    AskDeleteProject(String),
+    AskSection(Target),
+    PickMove(String),
+    PickMoveOver(isize, String),
+    AskRename(Target),
+    AskDelete(String),
+    /// Abre o campo da chave de API.
+    EditKey,
+    AskRemoveKey,
+    FormName(String),
+    FormUrl(String),
+    FormKey(String),
+    DialogClosed(ContentDialogResult),
+    Theme(Option<usize>),
+    /// Letra escolhida, pela posição em `theme::FONTS`.
+    Font(usize),
+    ShowFonts(usize, bool),
+    /// O mesmo, em `theme::CODE_FONTS`.
+    CodeFont(usize),
+    /// Lê ou para de ler a resposta da posição informada.
+    Listen(usize),
+    /// Para a leitura em andamento.
+    Quiet,
+    /// Começa a ouvir o microfone ou termina e transcreve.
+    Dictate,
+    CancelDictation,
+    /// Número da gravação e o que foi dito; nada, se foi descartada.
+    Dictated(u64, Result<Option<String>, String>),
+    /// Começa ou encerra a conversa por voz.
+    Talk,
+    /// Número da conversa por voz e o que ela percebeu.
+    Heard(u64, Heard),
+    /// O microfone da conversa por voz fechou, com o motivo se não deu certo.
+    TalkEnded(u64, Option<String>),
+    /// A leitura desta vez começou a soar.
+    Sounding(u64),
+    /// A leitura desta vez acabou, com o motivo se não deu certo.
+    Silent(u64, Option<String>),
+    ReadAloud(bool),
+    /// Posição em `settings::SPEEDUPS`.
+    VoiceSpeedup(Option<usize>),
+    /// Saída de som da voz; nada é a padrão do Windows.
+    Speaker(Option<Speaker>),
+    FindSpeakers,
+    Speakers(Vec<Speaker>),
+    AutoUpdate(bool),
+    /// O botão da atualização, que procura, baixa ou abre a página.
+    Update,
+    Updated(update::State),
+    Library(LibraryChange),
+    /// Plugin e se deve ficar ligado.
+    SetPlugin(String, bool),
+    AskRemoveSkill(String),
+    /// Id e nome do plugin.
+    AskRemovePlugin(String, String),
+    /// Procura o que importar do Claude Code.
+    FindImports,
+    Add(Step),
+    /// Nome da seção dos ajustes.
+    Section(Option<String>),
+    /// Servidor MCP e se deve ficar ligado.
+    SetServer(String, bool),
+    CheckServer(String),
+    /// Abre o formulário; sem nome, para um servidor novo.
+    EditServer(Option<String>),
+    AskRemoveServer(String),
+    /// Programa ou endereço, pela posição na lista.
+    ServerKind(Option<usize>),
+    /// Um de `protocol::EFFORTS`.
+    Effort(String),
+    ViewLimits,
+    /// Só desenha de novo, para o tempo que falta andar.
+    Tick,
+    /// Escolhe a pasta de onde adicionar.
+    PickSource,
+    PickSourceOver(isize),
+    /// Marca ou desmarca um item a importar: se é plugin, a posição e a escolha.
+    ChooseImport(bool, usize, bool),
+    Refresh,
+    ScrollToEnd,
+}
+
+impl Chat {
+    /// Mensagens que só mudam a tela, sem nada a pedir ao agente.
+    pub(super) fn change(&mut self, message: Message, context: &ComponentContext<Self>) {
+        let state = &mut self.state;
+        match message {
+            Message::Scheme(scheme) => self.scheme = scheme,
+            Message::Width(width) => {
+                self.width = width;
+                self.peeking &= width < NARROW;
+            }
+            Message::TogglePane if self.width < NARROW => self.peeking = !self.peeking,
+            Message::TogglePane => {
+                self.change_settings(|settings| settings.pane_closed = !settings.pane_closed);
+            }
+            // Um clique fora fecha a lateral que está por cima da página.
+            Message::PaneOpen(open) => self.peeking &= open,
+            Message::ComposerFocus(focused) => self.composer_focused = focused,
+            Message::ScrollToEnd => self.scroll_to_end(),
+            Message::Mark => self.marked = true,
+            Message::HoverItem(id, true) => self.hovered_item = Some(id),
+            Message::HoverItem(id, false) => {
+                if self.hovered_item.as_ref() == Some(&id) {
+                    self.hovered_item = None;
+                }
+            }
+            Message::HoverTab(page, true) => self.hovered_tab = Some(page),
+            Message::HoverTab(page, false) => {
+                if self.hovered_tab.as_ref() == Some(&page) {
+                    self.hovered_tab = None;
+                }
+            }
+            Message::ShowTab(tries) => {
+                let (window, pane) = (self.width, self.pane_width());
+                let offset = tabs::offset(&self.state, window, pane);
+                let extent = tabs::extent(&self.state, window, pane);
+                let sender = context.sender();
+                let finished = move |result: Result<ScrollViewMetrics, IntegrationError>| {
+                    // Logo que uma aba surge, o WinUI às vezes ignora o pedido e a faixa não sai do lugar.
+                    let there = result.is_ok_and(|view| {
+                        let end = (view.extent_width - view.viewport_width).max(0.0);
+                        view.extent_width + 1.0 >= extent
+                            && (view.horizontal_offset - offset.min(end)).abs() < 1.0
+                    });
+                    if !there && tries > 0 {
+                        _ = sender.send(Message::TabHidden(tries - 1));
+                    }
+                };
+                _ = self.refs.tabs.request_scroll_to(offset, 0.0, false, finished);
+            }
+            Message::TabHidden(tries) => {
+                self.tab_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ShowTab(tries)));
+            }
+            // Ao abrir, o Windows daria o foco a outro controle.
+            Message::WindowReady(window) => {
+                self.window = window;
+                if let Err(code) = crate::menus::open_below() {
+                    crate::agent::log::log(format!("menus abrem para cima: erro {code:#010x}"));
+                }
+                self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
+            }
+            Message::FocusInput => {
+                _ = self.refs.input.request_focus();
+            }
+            Message::MoveSkill(down) => {
+                state.move_mention(down);
+                if let Some(mention) = &state.mention {
+                    self.refs.show_skill(mention.selected);
+                }
+            }
+            Message::ChooseSkill(index) => {
+                state.complete_mention(index);
+                _ = self.refs.input.request_focus();
+                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
+            }
+            Message::CloseSkills => state.mention = None,
+            Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
+            Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
+            Message::AskRemoveServer(name) => state.dialog = Some(Dialog::RemoveServer(name)),
+            Message::EditServer(name) => {
+                match ServerForm::open(&Paths::from_env().servers, name.as_deref()) {
+                    Ok(form) => state.dialog = Some(Dialog::Server(form)),
+                    Err(error) => state.error = Some(format!("{error:#}")),
+                }
+            }
+            Message::ServerKind(Some(kind)) => {
+                if let Some(Dialog::Server(form)) = &mut state.dialog
+                    && form.remote != (kind == 1)
+                {
+                    form.remote = kind == 1;
+                    // O que estava escrito era para o outro tipo.
+                    form.target.clear();
+                    form.fields.clear();
+                }
+            }
+            Message::ChooseImport(is_plugin, index, chosen) => {
+                if let Some(Dialog::Import(form)) = &mut state.dialog {
+                    let mark = if is_plugin {
+                        form.plugins.get_mut(index).map(|(_, mark)| mark)
+                    } else {
+                        form.skills.get_mut(index).map(|(_, mark)| mark)
+                    };
+                    if let Some(mark) = mark {
+                        *mark = chosen;
+                    }
+                }
+            }
+            Message::CaretToEnd => crate::caret::to_end(self.window as _),
+            Message::PickFiles => {
+                _ = context.run_window(|window| Message::PickFilesOver(window.as_raw() as isize));
+            }
+            Message::PickFilesOver(window) => {
+                let start = state
+                    .current()
+                    .map_or(&state.work_dir, |current| &current.item.work_dir);
+                let start = start.clone();
+                _ = context.spawn_background(move |_| {
+                    let protected = Paths::from_env().providers;
+                    let mut refused = None;
+                    let mut files = crate::picker::files(window, &start);
+                    files.retain(|file| match attach::check(file, &protected) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            refused = Some(format!("{error:#}"));
+                            false
+                        }
+                    });
+                    Message::Attach(files, refused)
+                });
+            }
+            Message::Attach(files, refused) => {
+                state.attach(files);
+                state.error = refused;
+                _ = self.refs.input.request_focus();
+            }
+            Message::Detach(file) => {
+                state.detach(&file);
+                _ = self.refs.input.request_focus();
+            }
+            Message::DismissError => state.error = None,
+            Message::Draft(text) => state.set_draft(text),
+            Message::PickFolder => {
+                _ = context.run_window(|window| Message::PickFolderOver(window.as_raw() as isize));
+            }
+            Message::PickFolderOver(window) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    Message::Folder(crate::picker::folder(window, &start, "Escolher pasta do projeto"))
+                });
+            }
+            Message::PickSource => {
+                _ = context.run_window(|window| Message::PickSourceOver(window.as_raw() as isize));
+            }
+            Message::PickSourceOver(window) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    let title = "Escolher pasta de skills ou plugins";
+                    match crate::picker::folder(window, &start, title) {
+                        Some(folder) => Message::Add(Step::Folder(folder)),
+                        None => Message::Nothing,
+                    }
+                });
+            }
+            Message::AskRename(target) => state.ask_rename(target),
+            Message::AskDeleteProject(folder) => state.ask_delete_project(folder),
+            Message::AskDelete(id) => state.ask_delete(id),
+            Message::AskSection(target) => {
+                let name = String::new();
+                state.dialog = Some(Dialog::Section { target, name });
+            }
+            Message::PickMove(id) => {
+                let over = |window: isize| Message::PickMoveOver(window, id);
+                _ = context.run_window(|window| over(window.as_raw() as isize));
+            }
+            Message::PickMoveOver(window, id) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    match crate::picker::folder(window, &start, "Escolher pasta do projeto") {
+                        Some(folder) => Message::Change(id, ItemChange::Move(folder)),
+                        None => Message::Nothing,
+                    }
+                });
+            }
+            Message::EditKey => state.dialog = Some(Dialog::Key(String::new())),
+            Message::AskRemoveKey => state.dialog = Some(Dialog::RemoveKey),
+            Message::FormName(text) => match &mut state.dialog {
+                Some(Dialog::Rename { title, .. }) => *title = text,
+                Some(Dialog::Section { name, .. }) => *name = text,
+                Some(Dialog::Server(form)) => form.name = text,
+                _ => {}
+            },
+            Message::FormUrl(text) => {
+                if let Some(Dialog::Server(form)) = &mut state.dialog {
+                    form.target = text;
+                }
+            }
+            Message::FormKey(text) => match &mut state.dialog {
+                Some(Dialog::Key(key)) => *key = text,
+                Some(Dialog::Server(form)) => form.fields = text,
+                _ => {}
+            },
+            Message::Listen(entry) => state.toggle_reading(entry),
+            Message::Quiet => state.reading = None,
+            Message::Dictate => {
+                let free = state.talk.is_none() && state.dictation != Dictation::Transcribing;
+                if state.has_dictation && state.has_box() && free {
+                    state.toggle_dictation();
+                    _ = self.refs.input.request_focus();
+                }
+            }
+            Message::CancelDictation => state.cancel_dictation(),
+            Message::Talk => {
+                state.toggle_talk();
+                _ = self.refs.input.request_focus();
+            }
+            Message::Heard(number, heard) if number == self.talking.0 && state.talk.is_some() => {
+                state.talk = Some(match heard {
+                    Heard::Speaking => Talk::Hearing,
+                    Heard::Finished => Talk::Understanding,
+                    Heard::Quiet | Heard::Said(_) => Talk::Listening,
+                });
+            }
+            Message::TalkEnded(number, error) if number == self.talking.0 => {
+                state.talk = None;
+                state.error = error.or(state.error.take());
+            }
+            Message::Dictated(number, heard) if number == self.recording.0 => {
+                match heard {
+                    Ok(Some(text)) => state.dictated(&text),
+                    Ok(None) => state.dictation = Dictation::Off,
+                    Err(error) => {
+                        state.dictation = Dictation::Off;
+                        state.error = Some(error);
+                    }
+                }
+                _ = self.refs.input.request_focus();
+                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
+            }
+            Message::Sounding(turn) if turn == self.turn => {
+                if let Some(reading) = &mut state.reading {
+                    reading.sounding = true;
+                }
+            }
+            Message::Silent(turn, error) if turn == self.turn => {
+                state.reading = None;
+                state.error = error.or(state.error.take());
+            }
+            Message::ReadAloud(on) => {
+                state.read_aloud = on;
+                self.change_settings(|settings| settings.read_aloud = on);
+            }
+            Message::VoiceSpeedup(Some(index)) => {
+                let speedup = settings::SPEEDUPS[index.min(settings::SPEEDUPS.len() - 1)];
+                self.change_settings(|settings| settings.voice_speedup = speedup);
+            }
+            Message::Speaker(speaker) => {
+                self.narrator
+                    .use_speaker(speaker.clone().map(|speaker| speaker.id));
+                self.change_settings(|settings| settings.speaker = speaker);
+            }
+            Message::FindSpeakers => {
+                _ = context.spawn_background(|_| Message::Speakers(speakers()));
+            }
+            Message::Speakers(found) => {
+                self.speakers = found;
+                self.speakers_timer = Some(context.set_timeout(SPEAKERS_PACE, Message::FindSpeakers));
+            }
+            Message::AutoUpdate(on) => self.change_settings(|settings| settings.updates_off = !on),
+            Message::Update => {
+                let news = context.completion();
+                self.update = self
+                    .update
+                    .act(move |state| _ = news.clone().complete(Message::Updated(state)));
+            }
+            Message::Updated(state) => self.update = state,
+            Message::Theme(Some(index)) => {
+                let theme = [Theme::System, Theme::Light, Theme::Dark][index.min(2)];
+                self.change_settings(|settings| settings.theme = theme);
+            }
+            Message::ShowFonts(index, open) => self.open_fonts[index] = open,
+            Message::Font(index) => {
+                self.change_settings(|settings| settings.font = theme::FONTS[index].to_owned());
+                theme::use_fonts(&self.settings.font, &self.settings.code_font);
+            }
+            Message::CodeFont(index) => {
+                self.change_settings(|settings| settings.code_font = theme::CODE_FONTS[index].to_owned());
+                theme::use_fonts(&self.settings.font, &self.settings.code_font);
+            }
+            _ => {}
+        }
+    }
+}

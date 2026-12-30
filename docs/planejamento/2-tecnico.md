@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    UI["ui/ (WinUI 3)"] --> ST["state.rs"]
+    UI["ui/ (WinUI 3)"] --> ST["state/"]
     ST -->|Command| HO["agent/host.rs"]
     HO -->|Event| ST
     HO --> BR["agent/bridge.rs"]

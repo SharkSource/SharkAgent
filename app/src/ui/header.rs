@@ -1,0 +1,173 @@
+//! O topo da página, com o título e as ações dela, e os avisos.
+
+use super::theme::{BODY, MARGIN, line};
+use super::{Chat, Message, NARROW, adding, chat, library, settings, sidebar, theme};
+use crate::state::{Link, Page};
+use std::rc::Rc;
+use windows_reactor::*;
+
+impl Chat {
+    pub(super) fn pane_open(&self) -> bool {
+        if self.width < NARROW {
+            self.peeking
+        } else {
+            !self.settings.pane_closed
+        }
+    }
+
+    /// Largura da página, sem as margens.
+    pub(super) fn page_width(&self) -> f64 {
+        (self.width - self.pane_width() - 2.0 * MARGIN).max(0.0)
+    }
+
+    /// O que a lateral ocupa, sem contar quando ela abre por cima da página.
+    pub(super) fn pane_width(&self) -> f64 {
+        if self.pane_open() && self.width >= NARROW {
+            sidebar::WIDTH
+        } else {
+            sidebar::COMPACT
+        }
+    }
+
+    pub(super) fn search_box(&self, context: &ViewContext<Self>) -> Border {
+        let sender = context.sender();
+        Border::new()
+            .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+                let message = match info.key {
+                    VirtualKey::ENTER => Message::OpenFirst,
+                    VirtualKey::ESCAPE => Message::LeaveSearch,
+                    _ => return false,
+                };
+                if !info.status.was_down {
+                    _ = sender.send(message);
+                }
+                true
+            }))
+            .content(
+                TextBox::new()
+                    .element_ref(&self.refs.search)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .placeholder_text("Procurar por título ou pasta")
+                    .automation_name("Procurar conversas")
+                    .text(&self.state.query)
+                    .on_text_changed(context.callback(|text: Rc<str>| Message::Query(text.to_string()))),
+            )
+    }
+
+    /// Título da página, quantos itens ela tem e as ações à direita.
+    pub(super) fn header(&self, available: f64, context: &ViewContext<Self>) -> Grid {
+        let state = &self.state;
+        let palette = &theme::palette(self.scheme);
+        let count = |count: usize| {
+            if count > 0 {
+                count.to_string()
+            } else {
+                String::new()
+            }
+        };
+        let adding_title;
+        let (title, detail, actions) = match &state.page {
+            Page::New => {
+                let settings = Button::new()
+                    .content("Abrir Conta")
+                    .on_click(context.message(Message::Open(Page::Account)));
+                let actions = self.lacks_model().then(|| keyed("settings", settings));
+                ("", String::new(), actions.into_iter().collect())
+            }
+            // O título está na aba.
+            Page::Conversation(_) => {
+                return state
+                    .current()
+                    .map_or_else(Grid::new, |current| chat::about(state, current, palette, context));
+            }
+            Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
+            Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
+            Page::Skills | Page::Plugins => ("Ajustes", String::new(), library::actions(context)),
+            Page::Servers => ("Ajustes", String::new(), library::server_actions(context)),
+            Page::Add => match &state.adding {
+                Some(adding) => {
+                    adding_title = adding::title(adding);
+                    let actions = adding::actions(adding, context);
+                    (adding_title.as_str(), String::new(), actions)
+                }
+                None => ("", String::new(), Vec::new()),
+            },
+            Page::Settings => ("Ajustes", String::new(), Vec::new()),
+            Page::Account => (
+                "Ajustes",
+                String::new(),
+                settings::account_actions(state, palette, context),
+            ),
+        };
+        if title.is_empty() && actions.is_empty() {
+            return Grid::new();
+        }
+        let title = theme::text(title, theme::TITLE, palette.primary)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .max_width((available.min(theme::PAGE) - 264.0).max(120.0))
+            .max_lines(1)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .automation_heading_level(AutomationHeadingLevel::Level1);
+        let detail = line(detail, BODY, palette.secondary)
+            .max_width(180.0)
+            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0));
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .min_height(40.0)
+            .max_width(theme::PAGE)
+            .margin(Thickness::new(MARGIN, 16.0, MARGIN, 12.0))
+            .children((
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .spacing(12.0)
+                    .children((title, detail)),
+                StackPanel::new()
+                    .grid_column(1)
+                    .orientation(Orientation::Horizontal)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .spacing(8.0)
+                    .keyed_children(actions),
+            ))
+    }
+
+    /// O problema atual, dito de forma que dê para resolver.
+    pub(super) fn warning(&self, context: &ViewContext<Self>) -> Option<KeyedView> {
+        let state = &self.state;
+        // Sem o título da página, o aviso encostaria nas abas.
+        let above = if state.page == Page::New { 12.0 } else { 0.0 };
+        let bar = InfoBar::new()
+            .max_width(theme::PAGE)
+            .margin(Thickness::new(MARGIN, above, MARGIN, 12.0))
+            .severity(InfoBarSeverity::Warning)
+            .is_open(true);
+        if state.link == Link::Dead {
+            let message = "O agente encerrou; feche e abra o SharkAgent de novo";
+            return Some(keyed("dead", bar.is_closable(false).message(message)));
+        }
+        if let Some(error) = &state.error {
+            let bar = bar
+                .message(error)
+                .on_closed(context.message(Message::DismissError));
+            return Some(keyed(error.as_str(), bar));
+        }
+        let unanswered = state.unanswered_skills();
+        if !unanswered.is_empty() && !self.lacks_model() {
+            let palette = &theme::palette(self.scheme);
+            let question = library::trust_question(unanswered, above, palette, context);
+            return Some(keyed("trust", question));
+        }
+        self.lacks_model().then(|| {
+            let problem = state.account.problem.as_deref();
+            let message = settings::capitalize(problem.unwrap_or("o Claude Code não informou nenhum modelo"));
+            keyed("no-model", bar.is_closable(false).message(message))
+        })
+    }
+
+    /// Não há com quem conversar, e não é porque a lista ainda está chegando.
+    fn lacks_model(&self) -> bool {
+        let state = &self.state;
+        let waiting = state.link != Link::Ready || state.checking;
+        state.page == Page::New && !waiting && state.selected_model().is_none()
+    }
+}

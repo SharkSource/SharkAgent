@@ -1,0 +1,576 @@
+//! Estado da interface, sem nada de WinUI: recebe eventos do agente e ações do
+//! usuário e devolve os comandos a enviar.
+
+mod account;
+mod conversation;
+mod draft;
+mod extensions;
+mod places;
+mod speech;
+mod tabs;
+#[cfg(test)]
+mod tests;
+
+use crate::action::Stage;
+use crate::adding::Adding;
+use crate::agent::servers::ServerForm;
+use crate::protocol::{
+    Account, Command, ConversationItem, Event, HistoryEntry, ItemChange, Limit, Plugin, ProjectSkills,
+    Server, Skill, Status,
+};
+use crate::settings::ProjectMark;
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+pub use account::remaining;
+pub use conversation::{Conversation, Entry, Permission, Signal, Step};
+pub use draft::{Draft, Mention};
+use draft::{append, title};
+pub use extensions::{Check, ImportForm, size_label};
+pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
+pub use speech::{Dictation, Reading, Talk};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Page {
+    /// Conversa ainda não iniciada, na pasta `State::work_dir`.
+    New,
+    Conversation(String),
+    Search,
+    Projects,
+    Skills,
+    Plugins,
+    /// Servidores MCP.
+    Servers,
+    /// Adicionar à biblioteca; veja `crate::adding`.
+    Add,
+    /// A seção geral dos ajustes.
+    Settings,
+    /// O Claude Code e a chave de API.
+    Account,
+}
+
+impl Page {
+    /// As seções dos ajustes, na ordem em que aparecem.
+    pub const SECTIONS: [(Self, &'static str); 5] = [
+        (Self::Settings, "Geral"),
+        (Self::Account, "Conta"),
+        (Self::Skills, "Skills"),
+        (Self::Plugins, "Plugins"),
+        (Self::Servers, "MCP"),
+    ];
+
+    pub fn is_section(&self) -> bool {
+        Self::SECTIONS.iter().any(|(page, _)| page == self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Link {
+    Connecting,
+    Ready,
+    /// O agente terminou.
+    Dead,
+}
+
+/// Diálogo aberto sobre a janela.
+#[derive(Clone, PartialEq)]
+pub enum Dialog {
+    Delete {
+        session_id: String,
+        title: String,
+    },
+    Rename {
+        target: Target,
+        title: String,
+    },
+    /// Seção nova, para pôr a conversa ou o projeto nela.
+    Section {
+        target: Target,
+        name: String,
+    },
+    DeleteProject {
+        folder: String,
+        name: String,
+        conversations: usize,
+    },
+    /// Chave de API recém-digitada. Por causa dela, este tipo não tem `Debug`.
+    Key(String),
+    RemoveKey,
+    Import(ImportForm),
+    RemoveSkill(String),
+    RemovePlugin {
+        id: String,
+        name: String,
+    },
+    Server(ServerForm),
+    RemoveServer(String),
+}
+
+impl Dialog {
+    /// O que ele propõe não dá para desfazer.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::Delete { .. }
+            | Self::DeleteProject { .. }
+            | Self::RemoveKey
+            | Self::RemoveSkill(_)
+            | Self::RemovePlugin { .. }
+            | Self::RemoveServer(_) => true,
+            Self::Rename { .. } | Self::Section { .. } | Self::Key(_) | Self::Import(_) | Self::Server(_) => {
+                false
+            }
+        }
+    }
+}
+
+pub struct State {
+    pub link: Link,
+    pub page: Page,
+    /// Conversas abertas em abas; `Page::New` aparece no máximo uma vez.
+    pub tabs: Vec<Page>,
+    /// Abas da última vez, até a lista de conversas dizer quais ainda existem.
+    pub restoring: Option<Vec<String>>,
+    pub account: Account,
+    /// Modelo da próxima conversa, pela posição em `account`.
+    pub model: Option<usize>,
+    pub list: Vec<ConversationItem>,
+    /// Escolhas do usuário para os projetos, salvas nas preferências.
+    pub marks: Vec<ProjectMark>,
+    pub open: HashMap<String, Conversation>,
+    pub skills: Vec<Skill>,
+    pub plugins: Vec<Plugin>,
+    pub servers: Vec<Server>,
+    /// Último teste de cada servidor, pelo nome.
+    pub checks: HashMap<String, Check>,
+    /// Skills que vêm na pasta das próximas conversas.
+    pub project: ProjectSkills,
+    /// Adição em andamento, mesmo com outra página na tela.
+    pub adding: Option<Adding>,
+    /// Número da última adição pedida ao agente.
+    pub tickets: u64,
+    /// Pasta das próximas conversas.
+    pub work_dir: String,
+    /// Mensagem da conversa nova.
+    pub draft: Draft,
+    pub mention: Option<Mention>,
+    /// Primeira mensagem, guardada enquanto a sessão inicia.
+    pub starting: Option<Draft>,
+    pub error: Option<String>,
+    pub dialog: Option<Dialog>,
+    /// Esperando o Claude Code dizer se está pronto.
+    pub checking: bool,
+    /// Modelo da última vez, escolhido quando a lista chegar.
+    pub preferred: String,
+    /// Esforço das próximas conversas; nenhum, o padrão do modelo.
+    pub effort: Option<String>,
+    /// Limites de uso do plano; nada, até o Claude Code os informar.
+    pub limits: Option<Vec<Limit>>,
+    limits_asked: Option<Instant>,
+    /// Texto da página de busca.
+    pub query: String,
+    /// O modelo de voz está neste computador.
+    pub has_voice: bool,
+    /// Ler em voz alta cada resposta que termina na tela.
+    pub read_aloud: bool,
+    pub reading: Option<Reading>,
+    /// O modelo de ditado está neste computador.
+    pub has_dictation: bool,
+    pub dictation: Dictation,
+    /// Onde o ditado começou, e para onde vai o texto.
+    dictating_on: Page,
+    pub talk: Option<Talk>,
+    /// Conversa interrompida pela voz: ao parar, recebe a mensagem que está na caixa.
+    cut: Option<String>,
+}
+
+pub type Commands = Vec<Command>;
+
+impl State {
+    pub fn new(work_dir: String) -> Self {
+        Self {
+            link: Link::Connecting,
+            page: Page::New,
+            tabs: vec![Page::New],
+            restoring: None,
+            account: Account::default(),
+            model: None,
+            list: Vec::new(),
+            marks: Vec::new(),
+            open: HashMap::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            servers: Vec::new(),
+            checks: HashMap::new(),
+            project: ProjectSkills::default(),
+            adding: None,
+            tickets: 0,
+            work_dir,
+            draft: Draft::default(),
+            mention: None,
+            starting: None,
+            error: None,
+            dialog: None,
+            checking: false,
+            preferred: String::new(),
+            effort: None,
+            limits: None,
+            limits_asked: None,
+            query: String::new(),
+            has_voice: false,
+            read_aloud: false,
+            reading: None,
+            has_dictation: false,
+            dictation: Dictation::Off,
+            dictating_on: Page::New,
+            talk: None,
+            cut: None,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Conversation> {
+        match &self.page {
+            Page::Conversation(id) => self.open.get(id),
+            _ => None,
+        }
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Conversation> {
+        match &self.page {
+            Page::Conversation(id) => self.open.get_mut(id),
+            _ => None,
+        }
+    }
+
+    pub fn can_send(&self) -> bool {
+        if self.link != Link::Ready || self.dictation != Dictation::Off {
+            return false;
+        }
+        match &self.page {
+            Page::New => self.starting.is_none() && !self.draft.is_empty() && self.selected_model().is_some(),
+            Page::Conversation(_) => self
+                .current()
+                .is_some_and(|c| !c.item.old && !c.busy && !c.draft.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// Há onde escrever nesta tela.
+    pub fn has_box(&self) -> bool {
+        match &self.page {
+            Page::New => true,
+            Page::Conversation(_) => !self.current().is_some_and(|current| current.item.old),
+            _ => false,
+        }
+    }
+
+    // Ações do usuário
+
+    pub fn show(&mut self, page: Page) -> Commands {
+        self.dialog = None;
+        self.error = None;
+        self.mention = None;
+        if page != Page::Search {
+            self.query.clear();
+        }
+        if page != self.page {
+            // O botão de parar ficaria fora da tela.
+            self.reading = None;
+            self.cancel_dictation();
+            self.talk = None;
+        }
+        let has_tab = matches!(page, Page::New | Page::Conversation(_));
+        if has_tab && !self.tabs.contains(&page) {
+            self.tabs.push(page.clone());
+        }
+        self.page = page;
+        match &self.page {
+            Page::Conversation(session_id) => {
+                let session_id = session_id.clone();
+                let mut commands = vec![Command::OpenConversation {
+                    session_id: session_id.clone(),
+                }];
+                if self.find(&session_id).is_some_and(|item| item.unread) {
+                    commands.extend(self.change(session_id, ItemChange::Unread(false)));
+                }
+                commands
+            }
+            Page::Skills | Page::Plugins | Page::Servers => vec![Command::ListLibrary {
+                work_dir: self.work_dir.clone(),
+            }],
+            Page::Account => self.check_account(),
+            Page::New => self.check_limits(),
+            Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
+        }
+    }
+
+    /// Abre a tela de conversa nova. Sem pasta, usa a da conversa aberta.
+    pub fn new_conversation(&mut self, work_dir: Option<String>) -> Commands {
+        let current = self.current().map(|c| c.item.work_dir.clone());
+        let work_dir = work_dir.or(current).unwrap_or_else(|| self.work_dir.clone());
+        let mut commands = if same_folder(&work_dir, &self.work_dir) {
+            Vec::new()
+        } else {
+            self.set_folder(work_dir)
+        };
+        commands.extend(self.show(Page::New));
+        commands
+    }
+
+    // Eventos do agente
+
+    pub fn event(&mut self, event: Event) -> Commands {
+        match event {
+            Event::Ready => {
+                self.link = Link::Ready;
+                self.checking = true;
+                return vec![
+                    Command::CheckAccount,
+                    Command::ListConversations,
+                    Command::ListLibrary {
+                        work_dir: self.work_dir.clone(),
+                    },
+                ];
+            }
+            Event::Account { account } => {
+                self.set_account(account);
+                return self.check_limits();
+            }
+            Event::Conversations { items } => {
+                for item in &items {
+                    if let Some(conversation) = self.open.get_mut(&item.session_id) {
+                        conversation.item = item.clone();
+                    }
+                }
+                self.list = items;
+                if let Some(mut ids) = self.restoring.take() {
+                    ids.retain(|id| self.list.iter().any(|item| item.session_id == *id));
+                    let mut tabs: Vec<_> = ids.into_iter().map(Page::Conversation).collect();
+                    tabs.retain(|tab| !self.tabs.contains(tab));
+                    self.tabs.splice(0..0, tabs);
+                }
+            }
+            Event::Library {
+                skills,
+                plugins,
+                servers,
+                project,
+            } => {
+                (self.skills, self.plugins) = (skills, plugins);
+                (self.servers, self.project) = (servers, project);
+            }
+            Event::ServerChecked { name, result } => {
+                let check = result.map_or_else(Check::Failed, Check::Works);
+                self.checks.insert(name, check);
+            }
+            // Quem já saiu da página não quer mais a resposta.
+            Event::Imports { skills, plugins } if matches!(self.page, Page::Skills | Page::Plugins) => {
+                self.dialog = Some(Dialog::Import(ImportForm {
+                    skills: skills.into_iter().map(|skill| (skill, true)).collect(),
+                    plugins: plugins
+                        .into_iter()
+                        .map(|plugin| (plugin.clone(), plugin.on))
+                        .collect(),
+                }));
+            }
+            Event::Imports { .. } => {}
+            event @ (Event::Offers { .. }
+            | Event::Review { .. }
+            | Event::AddFailed { .. }
+            | Event::Installed { .. }) => return self.adding_event(event),
+            Event::History {
+                item,
+                busy,
+                entries,
+                status,
+            } => {
+                self.set_history(item, busy, entries, status);
+                return self.check_limits();
+            }
+            Event::Status { session_id, status } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.status = status;
+                }
+            }
+            Event::Limits { limits } => {
+                self.limits_asked = Some(Instant::now());
+                self.limits = Some(limits);
+            }
+            Event::Session { session_id, model } => return self.session(session_id, model),
+            Event::TextDelta { session_id, text } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    match conversation.entries.last_mut() {
+                        Some(Entry::Agent(last)) => last.push_str(&text),
+                        _ => conversation.entries.push(Entry::Agent(text)),
+                    }
+                }
+            }
+            Event::ToolUse {
+                session_id,
+                name,
+                input,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    let step = Step::new(name, input, &conversation.item.work_dir, Stage::Done);
+                    conversation.entries.push(Entry::Tool(step));
+                }
+            }
+            Event::PermissionRequest {
+                session_id,
+                id,
+                tool,
+                input,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.ask(id, &tool, &input);
+                }
+            }
+            Event::PermissionClosed {
+                session_id,
+                id,
+                denied,
+            } => {
+                // O que o usuário respondeu já saiu da fila.
+                if let Some(conversation) = self.open.get_mut(&session_id)
+                    && let Some(at) = conversation.permissions.iter().position(|p| p.id == id)
+                    && let Some(permission) = conversation.permissions.remove(at)
+                {
+                    conversation.settle(permission.entry, denied);
+                }
+            }
+            Event::TurnEnd { session_id, ok } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.stop_waiting();
+                    if !ok && !matches!(conversation.entries.last(), Some(Entry::Error(_))) {
+                        conversation
+                            .entries
+                            .push(Entry::Notice("Resposta interrompida".into()));
+                    }
+                }
+                let this = |reading: &Reading| reading.live && reading.session_id == session_id;
+                if !ok && self.reading.as_ref().is_some_and(this) {
+                    self.reading = None;
+                }
+                let shown = self.page == Page::Conversation(session_id.clone());
+                if self.cut.take_if(|cut| *cut == session_id).is_some() && shown {
+                    return self.send();
+                }
+            }
+            Event::Error {
+                session_id: Some(session_id),
+                message,
+            } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.entries.push(Entry::Error(message));
+                }
+            }
+            Event::Error {
+                session_id: None,
+                message,
+            } => {
+                self.checking = false;
+                self.error = Some(message);
+            }
+            Event::StartFailed { message } => {
+                self.give_back();
+                self.error = Some(message);
+            }
+            Event::Exited => {
+                self.link = Link::Dead;
+                self.give_back();
+                self.talk = None;
+                for conversation in self.open.values_mut() {
+                    conversation.stop_waiting();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// A mensagem de uma conversa que não começou volta para a caixa de texto, antes do que
+    /// já tiver sido escrito nela.
+    fn give_back(&mut self) {
+        if let Some(message) = self.starting.take() {
+            let written = std::mem::replace(&mut self.draft, message);
+            if !written.text.is_empty() {
+                append(&mut self.draft.text, &written.text);
+            }
+            self.draft.files.extend(written.files);
+        }
+    }
+
+    fn set_history(
+        &mut self,
+        item: ConversationItem,
+        busy: bool,
+        entries: Vec<HistoryEntry>,
+        status: Status,
+    ) {
+        let entries = entries.into_iter().map(|entry| match entry {
+            HistoryEntry::User { text, files } => Entry::User { text, files },
+            HistoryEntry::Agent { text } => Entry::Agent(text),
+            HistoryEntry::Error { text } => Entry::Error(text),
+            HistoryEntry::Tool { name, input, denied } => {
+                let stage = if denied { Stage::Denied } else { Stage::Done };
+                Entry::Tool(Step::new(name, input, &item.work_dir, stage))
+            }
+        });
+        match self.open.get_mut(&item.session_id) {
+            // Já aberta nesta execução: o que está na tela tem também os avisos.
+            Some(conversation) => (conversation.busy, conversation.status) = (busy, status),
+            None => {
+                let entries = entries.collect();
+                let conversation = Conversation {
+                    active_model: item.model.clone(),
+                    status,
+                    entries,
+                    permissions: VecDeque::new(),
+                    busy,
+                    draft: Draft::default(),
+                    item,
+                };
+                self.open
+                    .insert(conversation.item.session_id.clone(), conversation);
+            }
+        }
+    }
+
+    fn session(&mut self, session_id: String, model: String) -> Commands {
+        if let Some(conversation) = self.open.get_mut(&session_id) {
+            conversation.active_model = model;
+            return Vec::new();
+        }
+        let Some(message) = self.starting.take() else {
+            return Vec::new();
+        };
+        let mut conversation = Conversation {
+            item: ConversationItem {
+                session_id: session_id.clone(),
+                title: title(&message),
+                model: model.clone(),
+                work_dir: self.work_dir.trim().to_owned(),
+                ..ConversationItem::default()
+            },
+            active_model: model,
+            status: Status {
+                effort: self.effort.clone(),
+                ..Status::default()
+            },
+            entries: Vec::new(),
+            permissions: VecDeque::new(),
+            busy: false,
+            draft: Draft::default(),
+        };
+        let say = conversation.say(message);
+        self.open.insert(session_id.clone(), conversation);
+        // A aba nova vira a da conversa, no mesmo lugar.
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| **tab == Page::New) {
+            *tab = Page::Conversation(session_id.clone());
+        }
+        // Se o usuário já foi para outra tela, a conversa começa em segundo plano.
+        if self.page == Page::New {
+            self.page = Page::Conversation(session_id);
+            self.read_along();
+        }
+        vec![say]
+    }
+}

@@ -1,0 +1,937 @@
+//! Testes do estado da interface.
+
+use super::*;
+use crate::protocol::{LibraryChange, ModelItem, ServerChange};
+use serde_json::json;
+
+#[test]
+fn long_paths_lose_the_middle() {
+    assert_eq!(short_path(r"D:\DEV\loja", 20), r"D:\DEV\loja");
+    assert_eq!(
+        short_path(r"C:\Users\Ana\projetos\loja", 20),
+        r"C:\…\projetos\loja"
+    );
+    assert_eq!(
+        short_path(r"C:\Users\pasta-de-nome-muito-comprido", 20),
+        r"C:\…\pasta-de-nome-muito-comprido"
+    );
+    assert_eq!(short_path("", 20), "");
+}
+
+fn item(id: &str, work_dir: &str) -> ConversationItem {
+    ConversationItem {
+        session_id: id.into(),
+        title: id.into(),
+        model: "m1".into(),
+        work_dir: work_dir.into(),
+        updated_at: 1,
+        ..ConversationItem::default()
+    }
+}
+
+fn ready() -> State {
+    let mut state = State::new(r"C:\proj".into());
+    state.event(Event::Ready);
+    let account = Account {
+        models: ["m1", "m2"].map(|id| ModelItem::plain(id.into())).into(),
+        ..Account::default()
+    };
+    state.event(Event::Account { account });
+    state
+}
+
+fn started() -> State {
+    let mut state = ready();
+    state.set_draft("olá\rmundo ".into());
+    state.send();
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    state
+}
+
+#[test]
+fn first_message_starts_a_session_and_is_sent_after_it() {
+    let mut state = ready();
+    assert!(!state.can_send());
+    state.set_draft("olá\rmundo ".into());
+    let start = Command::StartSession {
+        model: "m1".into(),
+        work_dir: r"C:\proj".into(),
+        effort: None,
+    };
+    assert_eq!(state.send(), [start]);
+    assert!(!state.can_send(), "não inicia duas vezes");
+    let sent = state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!(
+        sent,
+        [Command::UserMessage {
+            session_id: "s".into(),
+            text: "olá\nmundo".into(),
+            files: Vec::new(),
+        }]
+    );
+    assert_eq!(state.page, Page::Conversation("s".into()));
+    assert_eq!(state.signal("s"), Signal::Working);
+}
+
+#[test]
+fn effort_and_limits_follow_the_conversation_on_screen() {
+    let mut state = ready();
+    state.set_effort("high".into());
+    assert_eq!(state.shown_effort(), None, "o modelo não aceita esforço");
+    for model in &mut state.account.models {
+        (model.name, model.effort) = ("Opus 5.5".into(), Some("medium".into()));
+    }
+    state.effort = None;
+    assert_eq!(state.shown_effort(), Some("medium"), "o padrão do modelo");
+    state.set_effort("high".into());
+    assert!(state.select(0).is_empty(), "acabou de perguntar");
+    state.limits_asked = None;
+    assert_eq!(state.select(0), [Command::CheckLimits]);
+    assert!(state.no_limits().contains("Consultando"));
+    state.event(Event::Limits { limits: Vec::new() });
+    assert!(state.no_limits().contains("chave de API"));
+    state.set_draft("olá".into());
+    let sent = state.send();
+    assert!(matches!(&sent[..], [Command::StartSession { effort: Some(effort), .. }] if effort == "high"));
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!(state.shown_effort(), Some("high"));
+    let conversation = state.current_mut().unwrap();
+    (conversation.status.effort, conversation.active_model) = (None, "default".into());
+    assert_eq!(state.model_name(state.current().unwrap()), "Opus 5.5");
+    assert_eq!(state.shown_effort(), Some("medium"));
+    let change = Command::SetEffort {
+        session_id: "s".into(),
+        effort: "max".into(),
+    };
+    assert_eq!(state.set_effort("max".into()), [change]);
+    let status = Status {
+        model: "Opus 5.5".into(),
+        effort: Some("xhigh".into()),
+    };
+    state.event(Event::Status {
+        session_id: "s".into(),
+        status: status.clone(),
+    });
+    assert_eq!(
+        state.current().unwrap().status,
+        status,
+        "vale o que o Claude Code aplicou"
+    );
+    assert_eq!(
+        state.effort.as_deref(),
+        Some("max"),
+        "a próxima começa com a última escolha"
+    );
+    assert_eq!(state.shown_effort(), Some("xhigh"));
+    let status = Status {
+        effort: None,
+        ..status
+    };
+    state.event(Event::Status {
+        session_id: "s".into(),
+        status,
+    });
+    assert_eq!(state.shown_effort(), None, "o modelo não aceita esforço");
+}
+
+#[test]
+fn tells_how_long_until_a_limit_resets() {
+    let text = |seconds: u64| remaining(1000 + seconds, 1000);
+    assert_eq!(text(1).as_deref(), Some("1m"));
+    assert_eq!(text(20 * 60).as_deref(), Some("20m"));
+    assert_eq!(text(3 * 3600 + 300).as_deref(), Some("3h 5m"));
+    assert_eq!(text(45 * 3600).as_deref(), Some("1d 21h"));
+    assert_eq!((text(0), remaining(1, 2)), (None, None));
+}
+
+fn delta(text: &str) -> Event {
+    Event::TextDelta {
+        session_id: "s".into(),
+        text: text.into(),
+    }
+}
+
+fn end(ok: bool) -> Event {
+    Event::TurnEnd {
+        session_id: "s".into(),
+        ok,
+    }
+}
+
+/// O que a voz receberia agora, separado por barras, e se a leitura acabou.
+fn spoken(state: &mut State) -> (String, bool) {
+    let (parts, done) = state.next_parts();
+    let texts: Vec<_> = parts.into_iter().map(|part| part.text).collect();
+    (texts.join("|"), done)
+}
+
+#[test]
+fn reads_along_while_the_agent_works() {
+    let mut state = started();
+    assert_eq!(state.reading, None, "só quando o usuário pede");
+    state.event(end(true));
+    (state.has_voice, state.read_aloud) = (true, true);
+    state.set_draft("outra".into());
+    state.send();
+    assert_eq!(spoken(&mut state), ("".into(), false));
+    state.event(delta("Vou olhar o arquivo. Depois eu corr"));
+    assert_eq!(spoken(&mut state), ("Vou olhar o arquivo.".into(), false));
+    state.event(delta("ijo"));
+    assert_eq!(
+        spoken(&mut state),
+        ("".into(), false),
+        "a frase ainda não terminou"
+    );
+    state.event(Event::ToolUse {
+        session_id: "s".into(),
+        name: "Read".into(),
+        input: json!({}),
+    });
+    assert_eq!(spoken(&mut state), ("Depois eu corrijo.".into(), false));
+    state.event(delta("Está tudo pronto"));
+    state.event(end(true));
+    assert_eq!(spoken(&mut state), ("Está tudo pronto.".into(), true));
+    let last = state.current().unwrap().entries.len() - 1;
+    assert!(state.reading_of(last).is_some());
+    state.toggle_reading(last);
+    assert_eq!(state.reading, None, "o botão da resposta para a leitura");
+}
+
+#[test]
+fn voice_stops_when_it_would_be_in_the_way() {
+    let mut state = started();
+    state.event(delta("Uma resposta. Com duas frases."));
+    state.event(end(true));
+    let current = state.current().unwrap();
+    assert!(current.ends_turn(1) && !current.ends_turn(0));
+    state.toggle_reading(1);
+    assert_eq!(
+        spoken(&mut state),
+        ("Uma resposta.|Com duas frases.".into(), true)
+    );
+    state.show(Page::Settings);
+    assert_eq!(state.reading, None, "sair da conversa cala a voz");
+
+    state.show(Page::Conversation("s".into()));
+    (state.has_voice, state.read_aloud) = (true, true);
+    state.set_draft("outra".into());
+    state.send();
+    state.event(delta("quase"));
+    state.event(end(false));
+    assert_eq!(state.reading, None, "resposta interrompida não é lida");
+
+    state.toggle_reading(1);
+    state.toggle_dictation();
+    assert_eq!(state.reading, None, "o microfone não pode ouvir a voz");
+}
+
+#[test]
+fn dictation_goes_to_the_message_where_it_started() {
+    let mut state = started();
+    state.event(end(true));
+    state.set_draft("Corrija isto:".into());
+    state.toggle_dictation();
+    assert_eq!(state.dictation, Dictation::Listening);
+    assert!(!state.can_send(), "o texto ditado ainda não chegou");
+    state.toggle_dictation();
+    assert_eq!(state.dictation, Dictation::Transcribing);
+    state.show(Page::New);
+    state.dictated("o total está errado.");
+    assert_eq!(state.composing().text, "");
+    state.show(Page::Conversation("s".into()));
+    assert_eq!(state.composing().text, "Corrija isto: o total está errado.");
+    assert!(state.can_send());
+
+    state.toggle_dictation();
+    state.show(Page::New);
+    assert_eq!(
+        state.dictation,
+        Dictation::Off,
+        "sair da tela descarta a gravação"
+    );
+}
+
+fn message(text: &str) -> Command {
+    Command::UserMessage {
+        session_id: "s".into(),
+        text: text.into(),
+        files: Vec::new(),
+    }
+}
+
+#[test]
+fn talking_sends_each_sentence_and_reads_the_answer() {
+    let mut state = ready();
+    state.toggle_talk();
+    assert_eq!(state.talk, None, "sem os modelos não há conversa");
+    (state.has_voice, state.has_dictation) = (true, true);
+    state.toggle_talk();
+    assert_eq!(state.talk_status(), Some("Abrindo o microfone"));
+    state.talk = Some(Talk::Listening);
+    assert_eq!(state.talk_status(), Some("Pode falar"));
+    assert_eq!(state.said("Olá.").len(), 1, "inicia a sessão");
+    assert_eq!(state.talk_status(), Some("Pensando"));
+    assert_eq!(
+        state.said("Tudo bem?"),
+        [],
+        "completa a mensagem que ainda não saiu"
+    );
+    let sent = state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!(sent, [message("Olá. Tudo bem?")]);
+    state.event(delta("Está tudo ótimo por aqui. Depois eu corr"));
+    assert_eq!(spoken(&mut state), ("Está tudo ótimo por aqui.".into(), false));
+
+    // Falar por cima cala a voz e interrompe; a mensagem sai quando o agente parar.
+    let stop = Command::Interrupt {
+        session_id: "s".into(),
+    };
+    assert_eq!(state.said("Espere."), [stop]);
+    assert_eq!(state.reading, None);
+    assert_eq!(state.said("Faça outra coisa."), [], "não interrompe duas vezes");
+    assert_eq!(state.event(end(false)), [message("Espere. Faça outra coisa.")]);
+    assert!(state.reading.is_some() && state.composing().is_empty());
+
+    state.show(Page::Settings);
+    assert_eq!(state.talk, None, "sair da conversa fecha o microfone");
+    assert_eq!(state.said("atrasada"), []);
+}
+
+#[test]
+fn voice_never_grants_a_permission() {
+    let mut state = started();
+    (state.has_voice, state.has_dictation) = (true, true);
+    state.event(end(true));
+    state.toggle_talk();
+    state.said("Apague a pasta.");
+    state.event(Event::PermissionRequest {
+        session_id: "s".into(),
+        id: "p".into(),
+        tool: "Bash".into(),
+        input: json!({}),
+    });
+    let (warning, _) = spoken(&mut state);
+    assert!(warning.starts_with("Preciso da sua permissão"), "{warning}");
+    assert_eq!(spoken(&mut state).0, "", "avisa uma vez só");
+    assert_eq!(state.said("Sim, pode."), []);
+    assert_eq!(state.signal("s"), Signal::Waiting);
+    assert_eq!(state.talk_status(), Some("Responda ao pedido de permissão acima"));
+}
+
+#[test]
+fn tabs_follow_the_open_conversations() {
+    let conversation = |id: &str| Page::Conversation(id.into());
+    let mut state = started();
+    assert_eq!(state.tabs, [conversation("s")], "a aba nova virou a conversa");
+    state.event(Event::Conversations {
+        items: vec![
+            item("s", r"C:\proj"),
+            item("b", r"C:\proj"),
+            item("c", r"C:\proj"),
+        ],
+    });
+    state.new_conversation(None);
+    state.new_conversation(None);
+    state.show(conversation("b"));
+    state.show(Page::Settings);
+    state.show(conversation("s"));
+    assert_eq!(state.tabs, [conversation("s"), Page::New, conversation("b")]);
+
+    state.next_tab(true);
+    assert_eq!(state.page, conversation("b"));
+    state.next_tab(false);
+    assert_eq!(state.page, conversation("s"));
+    // Fechar não interrompe nem esquece a conversa.
+    assert_eq!(state.close_tab(&conversation("s")), []);
+    assert_eq!(state.page, Page::New);
+    assert_eq!(state.signal("s"), Signal::Working);
+    assert_eq!(state.saved_tabs(), Some(vec!["b".to_owned()]));
+    state.close_tab(&conversation("b"));
+    assert_eq!(state.page, Page::New, "fechar outra aba não muda a tela");
+    state.close_tab(&Page::New);
+    assert_eq!(
+        (state.page.clone(), state.tabs.len()),
+        (Page::New, 1),
+        "sempre sobra uma"
+    );
+
+    // Excluir a conversa na tela leva à aba vizinha, que precisa ser carregada.
+    state.show(conversation("b"));
+    state.show(conversation("c"));
+    let commands = state.delete("c".into());
+    assert!(matches!(&commands[0], Command::OpenConversation { session_id } if session_id == "b"));
+    assert_eq!(state.tabs, [Page::New, conversation("b")]);
+}
+
+#[test]
+fn tabs_come_back_when_the_app_opens() {
+    let mut state = ready();
+    state.restoring = Some(vec!["b".into(), "apagada".into()]);
+    assert_eq!(
+        state.saved_tabs(),
+        None,
+        "ainda não pode gravar por cima das antigas"
+    );
+    state.event(Event::Conversations {
+        items: vec![item("a", r"C:\proj"), item("b", r"C:\proj")],
+    });
+    assert_eq!(state.tabs, [Page::Conversation("b".into()), Page::New]);
+    assert_eq!(state.page, Page::New);
+    assert_eq!(state.saved_tabs(), Some(vec!["b".to_owned()]));
+}
+
+#[test]
+fn failed_start_gives_the_text_back() {
+    let mut state = ready();
+    state.set_draft("olá".into());
+    state.send();
+    // Outra falha, no meio do caminho, não desfaz o envio.
+    state.event(Event::Error {
+        session_id: None,
+        message: "lista ilegível".into(),
+    });
+    assert!(state.starting.is_some());
+    state.set_draft("e mais".into());
+    state.event(Event::StartFailed {
+        message: "sem chave".into(),
+    });
+    assert_eq!(
+        (state.draft.text.as_str(), state.error.as_deref()),
+        ("olá e mais", Some("sem chave"))
+    );
+    assert!(state.can_send());
+    state.send();
+    state.event(Event::Exited);
+    assert_eq!(state.draft.text, "olá e mais", "o agente caiu antes de receber");
+}
+
+#[test]
+fn a_step_shows_whether_it_was_done() {
+    let mut state = started();
+    let tool = |command: &str| Event::ToolUse {
+        session_id: "s".into(),
+        name: "Bash".into(),
+        input: json!({ "command": command }),
+    };
+    let ask = |id: &str, command: &str| Event::PermissionRequest {
+        session_id: "s".into(),
+        id: id.into(),
+        tool: "Bash".into(),
+        input: json!({ "command": command }),
+    };
+    let close = |id: &str, denied| Event::PermissionClosed {
+        session_id: "s".into(),
+        id: id.into(),
+        denied,
+    };
+    for command in ["a", "b", "c", "d"] {
+        state.event(tool(command));
+    }
+    for (id, command) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "outro")] {
+        state.event(ask(id, command));
+    }
+    let stages = |state: &State| -> Vec<Stage> {
+        let entries = state.current().unwrap().entries.iter();
+        let steps = entries.filter_map(|entry| match entry {
+            Entry::Tool(step) => Some(step.stage),
+            _ => None,
+        });
+        steps.collect()
+    };
+    assert_eq!(
+        stages(&state),
+        [Stage::Waiting; 4],
+        "o alterado fica com o que sobrou"
+    );
+    state.permit(true);
+    state.permit(false);
+    // A confirmação do agente não mexe no pedido seguinte.
+    state.event(close("1", false));
+    state.event(close("2", true));
+    assert_eq!(state.current().unwrap().permissions.len(), 2);
+    // Resolvido sem o usuário: o cartão some.
+    state.event(close("3", false));
+    assert_eq!(state.current().unwrap().permissions.len(), 1);
+    state.event(end(false));
+    assert_eq!(
+        stages(&state),
+        [Stage::Done, Stage::Denied, Stage::Done, Stage::Denied]
+    );
+    assert!(state.current().unwrap().permissions.is_empty());
+}
+
+#[test]
+fn background_conversation_keeps_receiving_and_signals() {
+    let mut state = started();
+    state.new_conversation(None);
+    state.event(Event::TextDelta {
+        session_id: "s".into(),
+        text: "a".into(),
+    });
+    state.event(Event::TextDelta {
+        session_id: "s".into(),
+        text: "b".into(),
+    });
+    let request = |id: &str| Event::PermissionRequest {
+        session_id: "s".into(),
+        id: id.into(),
+        tool: "run_command".into(),
+        input: json!({"command": "x"}),
+    };
+    state.event(request("1"));
+    state.event(request("2"));
+    assert_eq!(state.signal("s"), Signal::Waiting);
+    assert!(
+        state.permit(true).is_empty(),
+        "não responde a uma conversa que não está na tela"
+    );
+
+    state.show(Page::Conversation("s".into()));
+    assert_eq!(state.current().unwrap().entries[1], Entry::Agent("ab".into()));
+    let allow = |id: &str, allow| Command::PermissionResponse {
+        session_id: "s".into(),
+        id: id.into(),
+        allow,
+    };
+    assert_eq!(state.permit(true), [allow("1", true)]);
+    assert_eq!(state.permit(false), [allow("2", false)]);
+    assert_eq!(state.signal("s"), Signal::Working);
+    state.event(Event::TurnEnd {
+        session_id: "s".into(),
+        ok: true,
+    });
+    assert_eq!(state.signal("s"), Signal::None);
+}
+
+#[test]
+fn searches_titles_and_folders() {
+    let mut state = ready();
+    let items = vec![item("Corrigir Frete", r"D:\loja"), item("Resumo", r"D:\site")];
+    state.event(Event::Conversations { items });
+    let mut found = |query: &str| {
+        state.query = query.into();
+        state.search().map(|item| item.title.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(found(" frete "), ["Corrigir Frete"]);
+    assert_eq!(found("SITE"), ["Resumo"]);
+    assert_eq!(found("").len(), 2);
+    assert!(found("nada").is_empty());
+}
+
+fn with_skills(mut state: State) -> State {
+    let skill = |name: &str| Skill {
+        name: name.into(),
+        ..Skill::default()
+    };
+    state.event(Event::Library {
+        skills: ["kit:revisar", "medir", "revisar"].map(skill).into(),
+        plugins: Vec::new(),
+        servers: Vec::new(),
+        project: ProjectSkills::default(),
+    });
+    state
+}
+
+#[test]
+fn at_sign_completes_a_skill_anywhere_in_the_text() {
+    let mut state = with_skills(started());
+    let names = |state: &State| state.matches().iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    state.set_draft("veja @".into());
+    assert_eq!(names(&state).len(), 3);
+    state.set_draft("veja @re".into());
+    assert_eq!(
+        names(&state),
+        ["revisar", "kit:revisar"],
+        "primeiro as que começam assim"
+    );
+    state.move_mention(false);
+    assert_eq!(state.mention.as_ref().unwrap().selected, 1);
+    state.move_mention(true);
+    state.complete_mention(0);
+    assert_eq!(state.composing().text, "veja @revisar ");
+    assert!(state.mention.is_none());
+    state.set_draft("veja @revisar ".into());
+    assert!(
+        state.mention.is_none(),
+        "o aviso do próprio campo não reabre a lista"
+    );
+
+    // No meio do texto, com acentos por perto.
+    state.set_draft("é @ já".into());
+    state.set_draft("é @m já".into());
+    state.complete_mention(0);
+    assert_eq!(state.composing().text, "é @medir já");
+    for text in ["a@m", "@nada", "@m x"] {
+        state.set_draft(String::new());
+        state.set_draft(text.into());
+        assert!(state.mention.is_none(), "{text}");
+    }
+}
+
+fn plugin(name: &str, on: bool) -> Plugin {
+    Plugin {
+        id: name.into(),
+        name: name.into(),
+        description: String::new(),
+        version: String::new(),
+        on,
+        skills: 1,
+        agents: 0,
+        servers: 0,
+        origin: String::new(),
+    }
+}
+
+#[test]
+fn one_switch_turns_a_plugin_on_everywhere() {
+    let mut state = ready();
+    let skill = |name: &str, plugin: Option<&str>| Skill {
+        name: name.into(),
+        plugin: plugin.map(str::to_owned),
+        ..Skill::default()
+    };
+    state.event(Event::Library {
+        skills: vec![skill("kit:medir", Some("kit")), skill("minha", None)],
+        plugins: vec![plugin("kit", true)],
+        servers: Vec::new(),
+        project: ProjectSkills::default(),
+    });
+    let groups = state.skill_groups().into_iter();
+    let groups: Vec<_> = groups.map(|(name, skills)| (name, skills.len())).collect();
+    assert_eq!(groups, [("Suas", 1), ("kit", 1)]);
+    let off = LibraryChange::Plugin {
+        id: "kit".into(),
+        on: false,
+    };
+    let off = state.change_library(off);
+    assert_eq!(state.set_plugin("kit".into(), false), off);
+    assert!(
+        state.set_plugin("kit".into(), false).is_empty(),
+        "o aviso do próprio botão não repete o pedido"
+    );
+}
+
+#[test]
+fn servers_are_checked_when_saved() {
+    let mut state = ready();
+    let list = |on| Event::Library {
+        skills: Vec::new(),
+        plugins: Vec::new(),
+        servers: vec![Server {
+            name: "conta".into(),
+            plugin: None,
+            on,
+            address: "npx conta".into(),
+        }],
+        project: ProjectSkills::default(),
+    };
+    state.event(list(true));
+    assert_eq!(state.set_server("conta".into(), false).len(), 1);
+    assert!(
+        state.set_server("conta".into(), false).is_empty(),
+        "o aviso do próprio botão não repete o pedido"
+    );
+    state.checks.insert("antigo".into(), Check::Works(1));
+    let commands = state.server_saved(Some("antigo".into()), "conta".into());
+    assert!(matches!(
+        &commands[..],
+        [Command::ChangeServers { change: ServerChange::Saved, .. }, Command::CheckServer { name, .. }] if name == "conta"
+    ));
+    assert_eq!(state.checks, HashMap::from([("conta".into(), Check::Running)]));
+    state.event(Event::ServerChecked {
+        name: "conta".into(),
+        result: Ok(2),
+    });
+    assert_eq!(state.checks["conta"], Check::Works(2));
+    state.change_servers(ServerChange::Remove("conta".into()));
+    assert!(state.checks.is_empty());
+}
+
+#[test]
+fn folder_skills_wait_for_an_answer() {
+    let mut state = ready();
+    let project = |allowed| Event::Library {
+        skills: Vec::new(),
+        plugins: Vec::new(),
+        servers: Vec::new(),
+        project: ProjectSkills {
+            names: vec!["local".into()],
+            allowed,
+        },
+    };
+    state.event(project(None));
+    assert_eq!(state.unanswered_skills(), ["local"]);
+    for allowed in [true, false] {
+        state.event(project(Some(allowed)));
+        assert!(state.unanswered_skills().is_empty());
+    }
+    let commands = state.new_conversation(Some(r"E:\outra".into()));
+    let list = Command::ListLibrary {
+        work_dir: r"E:\outra".into(),
+    };
+    assert_eq!(commands, [list], "cada pasta tem as suas");
+}
+
+#[test]
+fn import_takes_only_what_is_checked() {
+    let mut state = ready();
+    let found = || Event::Imports {
+        skills: vec![Skill {
+            name: "unslop".into(),
+            ..Skill::default()
+        }],
+        plugins: vec![plugin("ligado", true), plugin("parado", false)],
+    };
+    state.event(found());
+    assert!(state.dialog.is_none(), "só a página que pediu mostra a lista");
+    state.show(Page::Skills);
+    state.event(found());
+    let Some(Dialog::Import(form)) = &mut state.dialog else {
+        panic!("sem a lista");
+    };
+    let expected = LibraryChange::Import {
+        skills: vec!["unslop".into()],
+        plugins: vec!["ligado".into()],
+    };
+    assert_eq!(form.change(), expected);
+    (form.skills[0].1, form.plugins[0].1) = (false, false);
+    assert!(!form.has_choice());
+}
+
+#[test]
+fn size_is_shown_in_thousands() {
+    assert_eq!(size_label(600), "menos de mil tokens");
+    assert_eq!(size_label(4000), "cerca de mil tokens");
+    assert_eq!(size_label(32_295), "cerca de 8 mil tokens");
+}
+
+#[test]
+fn skill_page_starts_a_message() {
+    let mut state = with_skills(ready());
+    state.set_draft("os testes".into());
+    state.show(Page::Skills);
+    state.use_skill("medir");
+    assert_eq!(
+        (state.page.clone(), state.draft.text.as_str()),
+        (Page::New, "@medir os testes")
+    );
+}
+
+#[test]
+fn attachments_go_with_the_message() {
+    let mut state = ready();
+    state.attach(vec![r"C:\a.png".into(), r"c:\A.png".into(), r"C:\b.txt".into()]);
+    assert_eq!(state.draft.files, [r"C:\a.png", r"C:\b.txt"], "sem repetir");
+    state.detach(r"C:\a.png");
+    assert!(state.can_send(), "um anexo basta");
+    state.send();
+    assert!(state.draft.is_empty());
+    let sent = state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert!(matches!(&sent[0], Command::UserMessage { files, .. } if files == &[r"C:\b.txt"]));
+    assert_eq!(state.current().unwrap().item.title, "b.txt");
+}
+
+#[test]
+fn groups_conversations_by_folder() {
+    let mut state = ready();
+    let items = vec![
+        item("1", r"D:\x\app"),
+        item("2", r"d:\x\App\"),
+        item("3", r"C:\proj"),
+    ];
+    state.event(Event::Conversations { items });
+    let projects = state.projects();
+    let summary: Vec<_> = projects
+        .iter()
+        .map(|p| (p.name.as_str(), p.conversations))
+        .collect();
+    assert_eq!(summary, [("app", 2), ("proj", 1)]);
+    state.new_conversation(Some(r"E:\novo".into()));
+    assert_eq!(state.projects()[0].name, "novo");
+    assert_eq!(folder_name(r"C:\"), r"C:\");
+}
+
+#[test]
+fn deleting_goes_back_to_a_new_conversation_in_the_same_folder() {
+    let mut state = started();
+    state.open.get_mut("s").unwrap().item.work_dir = r"D:\outro".into();
+    assert_eq!(
+        state.delete("s".into()),
+        [
+            Command::ListLibrary {
+                work_dir: r"D:\outro".into()
+            },
+            Command::DeleteConversation {
+                session_id: "s".into()
+            }
+        ]
+    );
+    assert_eq!(
+        (state.page.clone(), state.work_dir.as_str()),
+        (Page::New, r"D:\outro")
+    );
+    assert!(state.open.is_empty());
+}
+
+#[test]
+fn acts_on_conversations_that_are_not_open() {
+    let mut state = ready();
+    state.event(Event::Conversations {
+        items: vec![item("1", r"D:\x"), item("2", r"D:\x")],
+    });
+    state.ask_rename(Target::Conversation("1".into()));
+    assert!(matches!(&state.dialog, Some(Dialog::Rename { title, .. }) if title == "1"));
+    assert!(state.rename(Target::Conversation("1".into()), "  ").is_empty());
+    let changed = |id: &str, change| Command::ChangeConversation {
+        session_id: id.into(),
+        change,
+    };
+    let rename = ItemChange::Rename("novo".into());
+    assert_eq!(
+        state.rename(Target::Conversation("1".into()), " novo "),
+        [changed("1", rename)]
+    );
+    assert_eq!(state.list[0].title, "novo");
+    let pin = ItemChange::Pin(true);
+    assert_eq!(state.change("2".into(), pin.clone()), [changed("2", pin)]);
+    assert!(state.list[1].pinned);
+    state.show(Page::Conversation("2".into()));
+    state.delete("1".into());
+    assert_eq!(
+        state.page,
+        Page::Conversation("2".into()),
+        "excluir outra não troca de tela"
+    );
+}
+
+#[test]
+fn organizes_conversations() {
+    let mut state = ready();
+    let items = ["1", "2", "3"].map(|id| item(id, r"D:\x")).to_vec();
+    state.event(Event::Conversations { items });
+    let found = |state: &State| -> Vec<_> {
+        let ids = state.search().map(|item| item.session_id.clone());
+        ids.collect()
+    };
+    state.add_section(Target::Conversation("1".into()), " Trabalho ");
+    state.add_section(Target::Conversation("2".into()), "casa");
+    state.change("3".into(), ItemChange::Section("Trabalho".into()));
+    assert_eq!(state.places().sections, ["casa", "Trabalho"]);
+
+    state.show(Page::Conversation("2".into()));
+    state.change("2".into(), ItemChange::Archive(true));
+    assert!(!state.tabs.contains(&Page::Conversation("2".into())));
+    assert_eq!(state.places().sections, ["Trabalho"]);
+    assert_eq!(found(&state), ["1", "3", "2"], "as arquivadas vão para o fim");
+    assert_eq!(state.projects().last().unwrap().conversations, 2);
+
+    state.change("1".into(), ItemChange::Unread(true));
+    assert!(state.list[0].unread);
+    let sent = state.show(Page::Conversation("1".into()));
+    assert!(!state.list[0].unread && sent.len() == 2, "abrir marca como lida");
+
+    state.change("1".into(), ItemChange::Move(r"D:\y".into()));
+    assert_eq!(state.list[0].work_dir, r"D:\x", "o agente ainda pode recusar");
+}
+
+#[test]
+fn organizes_projects() {
+    let mut state = ready();
+    let items = vec![item("1", r"D:\x"), item("2", r"d:\X\"), item("3", r"D:\y")];
+    state.event(Event::Conversations { items });
+    let names = |state: &State| -> Vec<_> {
+        let projects = state.projects().into_iter();
+        projects.map(|project| project.name).collect()
+    };
+    assert_eq!(names(&state), ["proj", "x", "y"]);
+    let x = || Target::Project(r"D:\x".into());
+    assert!(
+        state.rename(x(), " Loja ").is_empty(),
+        "o agente não precisa saber"
+    );
+    state.add_section(x(), "Trabalho");
+    assert_eq!(names(&state), ["proj", "Loja", "y"]);
+    assert_eq!(state.project_name(r"d:\x\"), "Loja");
+    assert_eq!(state.places().sections, ["Trabalho"]);
+
+    state.new_conversation(Some(r"D:\x".into()));
+    let commands = state.change_project(r"D:\x".into(), ProjectChange::Archive(true));
+    let archived = commands.iter().filter(|command| {
+        matches!(command, Command::ChangeConversation { change, .. } if *change == ItemChange::Archive(true))
+    });
+    assert_eq!(archived.count(), 2);
+    assert_eq!(
+        (names(&state).as_slice(), state.work_dir.as_str()),
+        (&["y".to_owned()][..], r"D:\y")
+    );
+    assert!(state.places().sections.is_empty());
+    assert!(state.all_projects().last().unwrap().archived);
+    state.change("1".into(), ItemChange::Archive(false));
+    assert_eq!(names(&state), ["Loja", "y"], "volta com a primeira conversa");
+
+    state.ask_delete_project(r"D:\x".into());
+    assert!(matches!(
+        &state.dialog,
+        Some(Dialog::DeleteProject { conversations: 2, .. })
+    ));
+    let deleted = state.delete_project(r"D:\x");
+    let deleted = deleted
+        .iter()
+        .filter(|c| matches!(c, Command::DeleteConversation { .. }));
+    assert_eq!(deleted.count(), 2);
+    assert_eq!(names(&state), ["y"]);
+    assert!(state.marks.is_empty());
+}
+
+#[test]
+fn starts_with_the_model_used_last_time() {
+    let account = ready().account;
+    for (used, expected) in [("m2", 1), ("gpt", 0)] {
+        let mut state = State::new(String::new());
+        state.preferred = used.into();
+        state.event(Event::Account {
+            account: account.clone(),
+        });
+        assert_eq!(state.model, Some(expected));
+    }
+}
+
+#[test]
+fn conversations_with_other_providers_are_only_read() {
+    let mut state = ready();
+    let old = ConversationItem {
+        old: true,
+        ..item("velha", r"C:\proj")
+    };
+    let history = |item| Event::History {
+        item,
+        busy: false,
+        entries: Vec::new(),
+        status: Status::default(),
+    };
+    state.show(Page::Conversation("velha".into()));
+    state.event(history(old));
+    (state.has_voice, state.has_dictation) = (true, true);
+    state.set_draft("continue".into());
+    assert!(!state.has_box() && !state.can_send() && state.send().is_empty());
+    state.toggle_talk();
+    assert_eq!(state.talk, None);
+    assert_eq!(state.shown_effort(), None);
+    state.show(Page::Conversation("nova".into()));
+    state.event(history(item("nova", r"C:\proj")));
+    assert!(state.has_box());
+}

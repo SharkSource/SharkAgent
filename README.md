@@ -56,7 +56,7 @@ app/src/
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
-├── state.rs          estado da interface, sem nada de WinUI
+├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, projetos, abas, voz
 ├── ui/               janela: tema, navegação, conversa, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
