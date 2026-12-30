@@ -31,11 +31,11 @@ use windows_reactor::*;
 
 /// Tamanho inicial da janela.
 const SIZE: (f64, f64) = (1240.0, 820.0);
-const LAYOUT_DELAY: Duration = Duration::from_millis(50);
-const MINUTE: Duration = Duration::from_secs(60);
 /// Com os ajustes abertos, de quanto em quanto tempo se procuram fones e caixas ligados ou
 /// desligados.
 const SPEAKERS_PACE: Duration = Duration::from_secs(2);
+const LAYOUT_DELAY: Duration = Duration::from_millis(50);
+const MINUTE: Duration = Duration::from_secs(60);
 /// Uma repetição costuma bastar; o limite só impede que os pedidos continuem para sempre.
 const TAB_TRIES: u8 = 20;
 /// Abaixo desta largura a lateral se recolhe e, quando aberta, fica por cima da página.

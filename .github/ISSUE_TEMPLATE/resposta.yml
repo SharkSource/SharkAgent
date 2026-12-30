@@ -1,0 +1,37 @@
+name: Relatar uma resposta
+description: Resposta imprópria, ofensiva, perigosa ou errada dada por um modelo dentro do SharkAgent
+title: "Resposta: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        O SharkAgent não manda nada sozinho: só chega aqui o que você escrever.
+        **Este relato é público.** Tire nomes, chaves, código particular e outros dados pessoais antes de enviar.
+  - type: dropdown
+    id: problema
+    attributes:
+      label: O que há de errado
+      options:
+        - Conteúdo impróprio ou ofensivo
+        - Conteúdo perigoso ou ilegal
+        - Informação falsa
+        - O agente fez algo que não devia
+        - Outro
+    validations:
+      required: true
+  - type: input
+    id: modelo
+    attributes:
+      label: Provedor e modelo
+      description: Aparecem embaixo da caixa de mensagem.
+  - type: textarea
+    id: trecho
+    attributes:
+      label: O trecho da resposta
+      description: Cole só a parte que mostra o problema.
+    validations:
+      required: true
+  - type: textarea
+    id: pedido
+    attributes:
+      label: O que você tinha pedido

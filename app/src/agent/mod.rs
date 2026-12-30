@@ -16,6 +16,7 @@ pub mod log;
 mod mcp;
 mod models;
 pub mod paths;
+mod protect;
 mod providers;
 mod secrets;
 pub mod servers;

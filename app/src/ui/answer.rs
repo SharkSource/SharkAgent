@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 use windows_reactor::*;
 
+/// Só abre a página: nada da conversa vai junto, e quem relata decide o que escrever.
+const REPORT: &str = "https://github.com/SharkSource/SharkAgent/issues/new/choose";
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 const SIZE: f64 = BODY;
 
@@ -44,6 +46,7 @@ pub enum Voice {
 #[derive(Clone)]
 pub enum AnswerMessage {
     Copy(Option<usize>, String),
+    Report,
     Forget,
 }
 
@@ -66,6 +69,7 @@ impl Component for Answer {
                     self.timer = Some(context.set_timeout(COPIED_FOR, AnswerMessage::Forget));
                 }
             }
+            AnswerMessage::Report => crate::update::open(REPORT),
             AnswerMessage::Forget => self.copied = None,
         }
     }
@@ -114,6 +118,10 @@ impl Component for Answer {
                     .tooltip(name);
                 controls.push(keyed("listen", listen));
             }
+            let report = icon_button(glyph::REPORT, "Relatar resposta", palette.secondary)
+                .on_click(context.message(AnswerMessage::Report))
+                .tooltip("Relatar resposta");
+            controls.push(keyed("report", report));
             controls.push(keyed("time", text(time, CAPTION, palette.secondary)));
             let footer = StackPanel::new()
                 .orientation(Orientation::Horizontal)

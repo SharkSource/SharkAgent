@@ -48,6 +48,7 @@ app/src/
 │   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
 │   ├── config.rs     leitura e alteração do providers.json
+│   ├── protect.rs    cifra das chaves do providers.json
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um provedor falso
 ├── state.rs          estado da interface, sem nada de WinUI
@@ -111,8 +112,8 @@ Iniciado à mão, o fluxo **Publicar** faz tudo, menos publicar.
 
 Os provedores, as chaves, o tema e as letras ficam em **Ajustes**, dentro do app; a seção
 **Provedores** tem os dois primeiros. Os dados são
-gravados em `%APPDATA%\SharkAgent`: `providers.json` (provedores e chaves, em texto puro),
-`mcp.json` (servidores MCP e as chaves deles, também em texto puro) e `settings.json` (tema, letras,
+gravados em `%APPDATA%\SharkAgent`: `providers.json` (provedores e chaves, cifradas pelo
+Windows para a sua conta), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `settings.json` (tema, letras,
 lateral, abas, voz e últimas escolhas). O formato do primeiro, para quem quiser editar:
 
 ```json
@@ -134,6 +135,9 @@ lateral, abas, voz e últimas escolhas). O formato do primeiro, para quem quiser
 | `models`  | modelos do seletor; vazio consulta a lista no próprio provedor       |
 | `apiKey`  | chave; no Claude é opcional e substitui o login                      |
 | `baseUrl` | obrigatório em `openai-compatible`, opcional em `openai` e `google`  |
+
+Uma chave colada no arquivo vale na hora, e o app a troca pela forma cifrada (`dpapi:…`) na primeira
+leitura. Ela só abre na mesma conta do mesmo computador: em outro, cole a chave de novo.
 
 O Ollama costuma usar uma janela de contexto pequena e corta o início da conversa sem
 avisar. Para usar ferramentas, aumente-a (variável `OLLAMA_CONTEXT_LENGTH`) e escolha um

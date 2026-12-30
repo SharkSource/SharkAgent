@@ -525,6 +525,27 @@ async fn settings_change_only_what_was_edited() {
     assert_eq!(ids, ["open-ai", "open-ai-2"]);
     assert_eq!(saved[5].api_key.as_deref(), Some("sk-outra-chave-secreta"));
 
+    #[cfg(windows)]
+    {
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !file.contains("sk-outra") && !file.contains(API_KEY),
+            "chave sem cifra"
+        );
+        // Colada à mão, vale na hora e é cifrada na primeira leitura.
+        let mut json: Value = serde_json::from_str(&file).unwrap();
+        json["providers"][0]["apiKey"] = "sk-colada-no-arquivo".into();
+        // A de outro computador não abre: é como não ter chave.
+        json["providers"][1]["apiKey"] = "dpapi:00ff".into();
+        std::fs::write(&path, json.to_string()).unwrap();
+        for _ in 0..2 {
+            let saved = config::load(&path).unwrap();
+            assert_eq!(saved[0].api_key.as_deref(), Some("sk-colada-no-arquivo"));
+            assert_eq!(saved[1].api_key, None);
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-colada"));
+        }
+    }
+
     config::remove(&path, "open-ai-2").unwrap();
     fixture.send(Command::ListProviders);
     let items = fixture
@@ -1965,13 +1986,16 @@ async fn real_claude_asks_resumes_and_stops() {
     fixture.restart().await;
     fixture.seen.clear();
     fixture.say_with(
-        "@eco-teste diga o código do cofre e qual animal aparece na imagem, em português",
+        "@eco-teste diga o código do cofre e a cor do fundo da imagem, em português",
         &[&notes, &image],
     );
     assert!(fixture.turn_end().await);
     let reply = fixture.texts().concat().to_lowercase();
+    let purple = ["rox", "violeta", "lilás", "púrpura"]
+        .iter()
+        .any(|name| reply.contains(name));
     assert!(
-        reply.contains("pitanga") && reply.contains("7391") && reply.contains("tubar"),
+        reply.contains("pitanga") && reply.contains("7391") && purple,
         "{reply}"
     );
     assert!(!fixture.asked_permission());

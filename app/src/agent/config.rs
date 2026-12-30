@@ -3,11 +3,12 @@
 //! grava por aqui, sem passar a chave pelos canais de mensagens.
 
 use super::source::GitHub;
-use super::{disk, secrets};
+use super::{disk, protect, secrets};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderConfig {
@@ -73,8 +74,22 @@ fn template() -> Value {
     ]})
 }
 
-/// Os erros citam só o caminho e o nome do campo: o conteúdo pode ter chaves.
+/// Uma alteração por vez: a janela e o agente gravam o mesmo arquivo.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Uma chave escrita à mão, ou por uma versão antiga, sai daqui já cifrada no arquivo.
 pub fn load(path: &Path) -> Result<Vec<ProviderConfig>> {
+    let (providers, plain) = read(path)?;
+    if plain {
+        // Num arquivo só de leitura a chave continua valendo, como está.
+        _ = change(path, |_| Ok(()));
+    }
+    Ok(providers)
+}
+
+/// A lista e se há nela alguma chave sem cifra. Os erros citam só o caminho e o nome do campo: o
+/// conteúdo pode ter chaves.
+fn read(path: &Path) -> Result<(Vec<ProviderConfig>, bool)> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -93,13 +108,18 @@ pub fn load(path: &Path) -> Result<Vec<ProviderConfig>> {
             path.display()
         );
     };
+    let mut plain = false;
     let mut providers: Vec<ProviderConfig> = Vec::new();
     for (index, item) in items.iter().enumerate() {
+        let mut item = item.clone();
         // A chave é registrada antes de qualquer validação poder falhar.
-        if let Some(key) = item["apiKey"].as_str() {
-            secrets::register(key);
+        if let Some(stored) = item["apiKey"].as_str() {
+            plain |= is_plain(stored);
+            let key = protect::reveal(stored).unwrap_or_default();
+            secrets::register(&key);
+            item["apiKey"] = key.into();
         }
-        let provider = read_provider(item).map_err(|field| {
+        let provider = read_provider(&item).map_err(|field| {
             anyhow::anyhow!(
                 "providers.json tem um campo inválido: providers.{index}.{field} ({})",
                 path.display()
@@ -110,7 +130,11 @@ pub fn load(path: &Path) -> Result<Vec<ProviderConfig>> {
         }
         providers.push(provider);
     }
-    Ok(providers)
+    Ok((providers, plain))
+}
+
+fn is_plain(key: &str) -> bool {
+    !key.is_empty() && !protect::is_protected(key)
 }
 
 /// Alteração feita na tela de configurações.
@@ -163,16 +187,22 @@ pub fn remove(path: &Path, id: &str) -> Result<()> {
     })
 }
 
-/// Altera a lista, preservando os campos que o app não conhece.
+/// Altera a lista, preservando os campos que o app não conhece, e cifra as chaves.
 fn change(path: &Path, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
-    load(path)?; // cria o arquivo, se preciso, e recusa um que esteja inválido
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    read(path)?; // cria o arquivo, se preciso, e recusa um que esteja inválido
     let text = std::fs::read_to_string(path)?;
     let mut file: Value = serde_json::from_str(text.trim_start_matches('\u{FEFF}'))?;
-    edit(
-        file["providers"]
-            .as_array_mut()
-            .context("lista de provedores ausente")?,
-    )?;
+    let items = file["providers"]
+        .as_array_mut()
+        .context("lista de provedores ausente")?;
+    edit(items)?;
+    for item in items {
+        let plain = item["apiKey"].as_str().filter(|key| is_plain(key));
+        if let Some(key) = plain.and_then(protect::protect) {
+            item["apiKey"] = key.into();
+        }
+    }
     disk::replace(path, format!("{file:#}\n")).context("não foi possível salvar providers.json")
 }
 
