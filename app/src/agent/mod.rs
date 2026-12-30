@@ -3,6 +3,7 @@
 
 mod adapter;
 pub mod attach;
+mod bridge;
 mod claude;
 mod collection;
 pub mod config;

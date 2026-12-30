@@ -87,6 +87,8 @@ struct Fixture {
     github: GitHub,
     session: String,
     seen: Vec<Event>,
+    /// Usa o Claude Code instalado, e não o de mentira.
+    real: bool,
 }
 
 impl Drop for Fixture {
@@ -126,6 +128,7 @@ impl Fixture {
             { "id": "claude", "type": "claude-code" },
         ]});
         std::fs::write(root.join("providers.json"), format!("\u{FEFF}{providers}")).unwrap();
+        super::bridge::fake(&root.join("bridge"));
         let mut paths = paths(&root);
         paths.github = github.clone();
         let agent = Some(spawn(paths).unwrap());
@@ -138,7 +141,16 @@ impl Fixture {
             requests,
             session: String::new(),
             seen: Vec::new(),
+            real: false,
         }
+    }
+
+    /// O mesmo, com o Claude Code instalado. O SDK de verdade fica guardado entre os testes.
+    async fn real(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
+        let mut fixture = Self::new(handler);
+        fixture.real = true;
+        fixture.restart().await;
+        fixture
     }
 
     async fn started(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
@@ -264,6 +276,10 @@ impl Fixture {
         self.close().await;
         let mut paths = paths(&self.root);
         paths.github = self.github.clone();
+        if self.real {
+            paths.program = None;
+            paths.bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/real-bridge");
+        }
         self.agent = Some(spawn(paths).unwrap());
     }
 
@@ -334,7 +350,9 @@ impl Fixture {
 
 fn paths(root: &Path) -> Paths {
     // Nunca lê as skills reais.
-    Paths::new(root.join("providers.json"), root.join("claude"))
+    let mut paths = Paths::new(root.join("providers.json"), root.join("claude"));
+    paths.program = Some("claude-de-mentira".into());
+    paths
 }
 
 fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mutex<Vec<Value>>, hub: &Hub) {
@@ -485,13 +503,13 @@ async fn lists_providers_and_discovers_models() {
         ("sem-chave", ""),
     ];
     assert_eq!(summary, expected.map(|(name, models)| (name, models.to_owned())));
-    // Os do Claude dependem do Claude Code instalado.
+    // O padrão da conta aparece pelo nome verdadeiro, e só quem pensa tem esforço.
     let claude = items.iter().find(|p| p.kind == "claude-code").unwrap();
-    let nameless = |name: &str| name.to_lowercase().contains("default");
-    assert!(
-        !claude.models.iter().any(|model| nameless(&model.name)),
-        "{claude:?}"
-    );
+    let models = claude.models.iter();
+    let models: Vec<_> = models
+        .map(|model| (model.name.as_str(), model.effort.as_deref()))
+        .collect();
+    assert_eq!(models, [("Falso A", Some("medium")), ("Falso B", None)]);
 }
 
 #[tokio::test]
@@ -1939,7 +1957,7 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_asks_resumes_and_stops() {
-    let mut fixture = Fixture::new(|_| text(&[]));
+    let mut fixture = Fixture::real(|_| text(&[])).await;
     let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
     std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
     let work_dir = fixture.work_dir.display().to_string();
@@ -2041,7 +2059,7 @@ async fn limits_come_with_the_answer() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_reports_its_status() {
-    let mut fixture = Fixture::new(|_| text(&[]));
+    let mut fixture = Fixture::real(|_| text(&[])).await;
     let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["sonnet"] }] });
     std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
     let limits = |event: &Event| match event {
@@ -2109,7 +2127,7 @@ async fn real_claude_reports_its_status() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_uses_only_the_library() {
-    let mut fixture = Fixture::new(|_| text(&[]));
+    let mut fixture = Fixture::real(|_| text(&[])).await;
     let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
     std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
     let skills = fixture.root.join("library/skills");
@@ -2497,7 +2515,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_uses_the_users_servers() {
-    let mut fixture = Fixture::new(|body| mcp(body).unwrap_or_else(|| text(&[])));
+    let mut fixture = Fixture::real(|body| mcp(body).unwrap_or_else(|| text(&[]))).await;
     let providers = config::load(&fixture.root.join("providers.json")).unwrap();
     let file = fixture.root.join("mcp.json");
     let mut form = ServerForm::open(&file, None).unwrap();
@@ -2549,4 +2567,157 @@ async fn real_plugins_offer_their_tools() {
     kit.stop().await;
     println!("{}", super::secrets::redact(&found));
     assert!(!found.contains("Erro:"));
+}
+
+impl Fixture {
+    /// Uma conversa com o Claude, pela ponte de verdade e um SDK de mentira.
+    async fn with_claude() -> Self {
+        let mut fixture = Self::new(|_| text(&[]));
+        fixture.start_claude();
+        fixture.session = fixture
+            .until(|event| match event {
+                Event::Session { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .await;
+        fixture
+    }
+
+    fn start_claude(&self) {
+        self.send(Command::StartSession {
+            provider: "claude".into(),
+            model: "fake-a".into(),
+            work_dir: self.work_dir.display().to_string(),
+            effort: Some("low".into()),
+        });
+    }
+
+    async fn reply(&mut self, message: &str) -> String {
+        self.seen.clear();
+        self.say(message);
+        assert!(self.turn_end().await, "{:#?}", self.seen);
+        self.texts().concat()
+    }
+
+    fn turn_ends(&self) -> usize {
+        let ends = self.seen.iter();
+        ends.filter(|event| matches!(event, Event::TurnEnd { .. }))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn claude_answers_and_resumes_through_the_bridge() {
+    let mut fixture = Fixture::with_claude().await;
+    assert_eq!(fixture.reply("eco olá, ção").await, "olá, ção");
+    assert_eq!(fixture.reply("quem").await, "nova");
+    let limits = |event: &Event| match event {
+        Event::Limits { limits, .. } => Some(limits.len()),
+        _ => None,
+    };
+    assert_eq!(fixture.until(limits).await, 1);
+
+    let options: Value = serde_json::from_str(&fixture.reply("opcoes").await).unwrap();
+    assert_eq!(options["permissionMode"], "default");
+    assert_eq!(options["settingSources"], json!(["project", "local"]));
+    assert_eq!(options["effort"], "low");
+    assert_eq!(options["model"], "fake-a");
+
+    fixture.send(Command::SetEffort {
+        session_id: fixture.session.clone(),
+        effort: "high".into(),
+    });
+    let high = |event: &Event| match event {
+        Event::Status { status, .. } if status.effort.as_deref() == Some("high") => Some(()),
+        _ => None,
+    };
+    fixture.until(high).await;
+
+    fixture.restart().await;
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    let options: Value = serde_json::from_str(&fixture.reply("opcoes").await).unwrap();
+    assert_eq!(options["effort"], "high");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn claude_waits_for_the_answer_to_each_permission() {
+    let mut fixture = Fixture::with_claude().await;
+    for (allow, expected) in [(true, "permitido"), (false, "negado: O usuário negou esta ação.")] {
+        fixture.seen.clear();
+        fixture.say("grava");
+        fixture.answer(allow).await;
+        assert!(fixture.turn_end().await);
+        assert_eq!(fixture.texts().concat(), expected);
+        assert_eq!(fixture.closed(), [!allow]);
+    }
+    // O Claude desiste sozinho do pedido.
+    fixture.reply("desiste").await;
+    assert!(fixture.asked_permission());
+    if fixture.closed().is_empty() {
+        // O aviso não tem ordem certa com o fim da resposta.
+        let closed = |event: &Event| matches!(event, Event::PermissionClosed { .. }).then_some(());
+        fixture.until(closed).await;
+    }
+    assert_eq!(fixture.closed(), [false]);
+
+    fixture.seen.clear();
+    fixture.say("demora");
+    let started = |event: &Event| matches!(event, Event::TextDelta { .. }).then_some(());
+    fixture.until(started).await;
+    fixture.interrupt();
+    assert!(!fixture.turn_end().await);
+    assert!(
+        !fixture
+            .seen
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert_eq!(fixture.reply("eco segue").await, "segue");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_fallen_bridge_ends_the_turn_once_and_comes_back() {
+    let mut fixture = Fixture::with_claude().await;
+    fixture.say("cai");
+    let error = fixture.error().await;
+    assert!(error.contains("no meio da resposta"), "{error}");
+    assert!(!fixture.turn_end().await);
+    // A mensagem seguinte abre outra ponte e continua a mesma conversa.
+    fixture.say("quem");
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.texts().concat(), "metaderetomada");
+    assert_eq!(fixture.turn_ends(), 2);
+
+    // Só a conversa cai, e a ponte continua: o motivo aparece.
+    fixture.seen.clear();
+    fixture.say("sai");
+    let error = fixture.error().await;
+    assert!(error.contains("code 3"), "{error}");
+    assert!(!fixture.turn_end().await);
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn says_what_claude_code_needs() {
+    let mut fixture = Fixture::with_claude().await;
+    fixture.say("sem-conta");
+    let error = fixture.error().await;
+    assert!(error.contains("claude auth login"), "{error}");
+    assert!(!fixture.turn_end().await);
+    let errors = |event: &&Event| matches!(event, Event::Error { .. });
+    assert_eq!(fixture.seen.iter().filter(errors).count(), 1);
+
+    for (program, expected) in [("antigo", "claude update"), ("sem-conta", "claude auth login")] {
+        fixture.close().await;
+        let mut paths = paths(&fixture.root);
+        paths.program = Some(program.into());
+        fixture.agent = Some(spawn(paths).unwrap());
+        fixture.start_claude();
+        let error = fixture.error().await;
+        assert!(error.contains(expected), "{error}");
+    }
+    fixture.close().await;
 }

@@ -1,0 +1,106 @@
+// Uma conversa: um `query()` do Agent SDK, que abre um processo do Claude Code.
+
+import { randomUUID } from 'node:crypto';
+import type { Options, PermissionResult, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+
+export type Emit = (message: Record<string, unknown>) => void;
+export type Sdk = { query: (request: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => Query };
+
+/** O que o app pode chamar no SDK, pelo nome que usa. Alguns ainda não estão nos tipos dele. */
+const METHODS: Record<string, string> = {
+  interrupt: 'interrupt',
+  setModel: 'setModel',
+  applySettings: 'applyFlagSettings',
+  settings: 'getSettings',
+  usage: 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET',
+};
+
+export class Chat {
+  /** Termina quando o processo do Claude Code sai. */
+  readonly ended: Promise<void>;
+  #id: string;
+  #emit: Emit;
+  #query: Query;
+  #outbox: SDKUserMessage[] = [];
+  #wake: () => void = () => {};
+  #asks = new Map<string, (result: PermissionResult) => void>();
+  /** Última linha de diagnóstico do Claude Code, para explicar uma saída inesperada. */
+  #complaint = '';
+
+  constructor(sdk: Sdk, id: string, options: Options, apiKey: string | undefined, emit: Emit) {
+    this.#id = id;
+    this.#emit = emit;
+    const key = apiKey ? { ANTHROPIC_API_KEY: apiKey } : {};
+    this.#query = sdk.query({
+      prompt: this.#messages(),
+      options: {
+        ...options,
+        env: { ...process.env, ...key },
+        canUseTool: (tool, input, details) => this.#ask(tool, input, details.signal),
+        stderr: (text) => {
+          this.#complaint = text.trim().split('\n').at(-1) || this.#complaint;
+          console.error(`claude: ${text.trimEnd()}`);
+        },
+      },
+    });
+    this.ended = this.#read();
+  }
+
+  ready(): Promise<unknown> {
+    return this.#query.initializationResult();
+  }
+
+  send(content: unknown) {
+    const message = { role: 'user', content } as SDKUserMessage['message'];
+    this.#outbox.push({ type: 'user', message, parent_tool_use_id: null });
+    this.#wake();
+  }
+
+  answer(ask: string, result: unknown) {
+    this.#asks.get(ask)?.(result as PermissionResult);
+    this.#asks.delete(ask);
+  }
+
+  call(name: string, args: unknown[]): unknown {
+    const query = this.#query as unknown as Record<string, unknown>;
+    const method = Object.hasOwn(METHODS, name) ? query[METHODS[name]!] : undefined;
+    if (typeof method !== 'function') throw new Error(`o SDK não tem "${name}"`);
+    return method.apply(query, args);
+  }
+
+  /** O SDK fecha a entrada do Claude Code, espera ele sair e só então o encerra. */
+  close() {
+    this.#query.close();
+  }
+
+  async *#messages(): AsyncGenerator<SDKUserMessage> {
+    while (true) {
+      yield* this.#outbox.splice(0);
+      if (!this.#outbox.length) await new Promise<void>((wake) => (this.#wake = wake));
+    }
+  }
+
+  #ask(tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
+    const ask = randomUUID();
+    return new Promise((resolve) => {
+      const withdraw = () => {
+        if (this.#asks.delete(ask)) this.#emit({ type: 'ask_closed', chat: this.#id, ask });
+        resolve({ behavior: 'deny', message: 'O pedido foi cancelado.' });
+      };
+      if (signal.aborted) return withdraw();
+      this.#asks.set(ask, resolve);
+      signal.addEventListener('abort', withdraw, { once: true });
+      this.#emit({ type: 'ask', chat: this.#id, ask, tool, input });
+    });
+  }
+
+  async #read() {
+    let error: string | undefined;
+    try {
+      for await (const message of this.#query) this.#emit({ type: 'message', chat: this.#id, message });
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    }
+    this.#emit({ type: 'closed', chat: this.#id, error: error ?? (this.#complaint || null) });
+  }
+}

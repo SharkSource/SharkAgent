@@ -24,6 +24,13 @@ jobs:
         run: |
           $version = (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).packages[0].version
           if ($env:GITHUB_REF_NAME -ne "v$version") { throw "A tag é $env:GITHUB_REF_NAME, mas o Cargo.toml diz $version." }
+      # A ponte com o Claude Code: os testes do app também a usam.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - run: node --test
+        working-directory: bridge
       - run: cargo test --locked
         working-directory: app
       - name: Empacotar

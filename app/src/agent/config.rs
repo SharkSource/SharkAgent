@@ -34,6 +34,10 @@ pub struct Paths {
     pub github: GitHub,
     /// Servidores MCP do usuário, com as chaves deles; veja `servers`.
     pub servers: PathBuf,
+    /// A ponte com o Claude Code e o SDK dela; veja `bridge`.
+    pub bridge: PathBuf,
+    /// O programa do Claude Code; sem isto, ele é procurado.
+    pub program: Option<PathBuf>,
 }
 
 impl Paths {
@@ -52,6 +56,8 @@ impl Paths {
         let library = providers.with_file_name("library");
         Self {
             servers: servers_file(&providers),
+            bridge: providers.with_file_name("bridge"),
+            program: None,
             library,
             providers,
             conversations,

@@ -3,6 +3,7 @@
 
 use super::adapter::{AgentAdapter, AgentEvent, Cancel, SessionConfig, uuid};
 use super::attach::Attachments;
+use super::bridge::Link;
 use super::config::{self, Paths};
 use super::log::log;
 use super::secrets::redact_event;
@@ -179,6 +180,7 @@ pub async fn serve(
 ) {
     let outlet = Outlet(events);
     let live = Live::default();
+    let link = Link::new(paths.bridge.clone(), client.clone());
     let finder = Finder {
         paths: paths.clone(),
         client: client.clone(),
@@ -195,6 +197,7 @@ pub async fn serve(
         outlet: outlet.clone(),
         paths: paths.clone(),
         client: client.clone(),
+        link: Arc::clone(&link),
         store: Store::new(paths.conversations.clone()),
         live: Arc::clone(&live),
         additions: Arc::clone(&finder.additions),
@@ -212,7 +215,12 @@ pub async fn serve(
         match command {
             None => break,
             Some(Command::ListProviders) => {
-                tokio::spawn(list_providers(paths.clone(), client.clone(), outlet.clone()));
+                tokio::spawn(list_providers(
+                    paths.clone(),
+                    client.clone(),
+                    Arc::clone(&link),
+                    outlet.clone(),
+                ));
             }
             Some(Command::ListLibrary { work_dir }) => {
                 let (outlet, paths) = (outlet.clone(), paths.clone());
@@ -249,7 +257,12 @@ pub async fn serve(
                 }
             }
             Some(Command::CheckLimits { provider }) => {
-                tokio::spawn(check_limits(paths.clone(), provider, outlet.clone()));
+                tokio::spawn(check_limits(
+                    paths.clone(),
+                    provider,
+                    Arc::clone(&link),
+                    outlet.clone(),
+                ));
             }
             Some(Command::PermissionResponse {
                 session_id,
@@ -293,6 +306,7 @@ pub async fn serve(
     // Entra no fim da fila, para não perder o salvamento do último turno.
     _ = jobs.send(Job::Shutdown);
     _ = worker.await;
+    link.close().await;
 }
 
 fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
@@ -320,11 +334,11 @@ async fn check_server(mut shelf: library::Shelf, name: String, client: Client, o
 }
 
 /// Sem resposta, a tela só não mostra o uso; não é um erro para interromper o usuário.
-async fn check_limits(paths: Paths, id: String, outlet: Outlet) {
+async fn check_limits(paths: Paths, id: String, link: Arc<Link>, outlet: Outlet) {
     let check = async {
         let providers = config::load(&paths.providers)?;
         let provider = providers.iter().find(|provider| provider.id == id);
-        providers::limits(provider.context("provedor removido")?).await
+        providers::limits(provider.context("provedor removido")?, &paths, &link).await
     };
     match check.await {
         Ok(limits) => outlet.send(Event::Limits { provider: id, limits }),
@@ -332,14 +346,17 @@ async fn check_limits(paths: Paths, id: String, outlet: Outlet) {
     }
 }
 
-async fn list_providers(paths: Paths, client: Client, outlet: Outlet) {
+async fn list_providers(paths: Paths, client: Client, link: Arc<Link>, outlet: Outlet) {
     let list = match config::load(&paths.providers) {
         Ok(list) => list,
         Err(error) => return outlet.error(&error),
     };
     let tasks: Vec<_> = list
         .into_iter()
-        .map(|provider| tokio::spawn(providers::describe(provider, client.clone())))
+        .map(|provider| {
+            let (paths, client, link) = (paths.clone(), client.clone(), Arc::clone(&link));
+            tokio::spawn(providers::describe(provider, paths, client, link))
+        })
         .collect();
     let mut items = Vec::new();
     for task in tasks {
@@ -352,6 +369,7 @@ struct Host {
     outlet: Outlet,
     paths: Paths,
     client: Client,
+    link: Arc<Link>,
     store: Store,
     live: Live,
     additions: Additions,
@@ -546,7 +564,7 @@ impl Host {
     fn set_effort(&mut self, id: &str, effort: String) -> Result<()> {
         let conversation = match find(&self.live, id) {
             Some(session) => {
-                session.adapter().set_effort(&effort);
+                Arc::clone(session.adapter()).set_effort(&effort);
                 let mut conversation = session.conversation();
                 conversation.status.effort = Some(effort);
                 conversation.clone()
@@ -631,10 +649,19 @@ impl Host {
     /// O agente e os anexos de uma mensagem; nada, se o usuário mandou parar antes.
     async fn prepare(&mut self, message: &Message) -> Result<Option<(Arc<Session>, Attachments)>> {
         let session = match find(&self.live, &message.session_id) {
-            Some(session) => session,
-            // Uma conversa salva só volta a ter um agente quando recebe uma mensagem.
-            None => {
-                let conversation = self.store.read(&message.session_id)?;
+            Some(session) if session.adapter().is_alive() => session,
+            // Uma conversa salva só volta a ter um agente quando recebe uma mensagem. O mesmo
+            // vale para uma aberta em que ele caiu.
+            open => {
+                let conversation = match open {
+                    Some(session) => {
+                        let state = session.adapter().snapshot();
+                        let mut conversation = session.conversation().clone();
+                        conversation.state = state;
+                        conversation
+                    }
+                    None => self.store.read(&message.session_id)?,
+                };
                 tokio::select! {
                     session = self.connect(conversation) => session?,
                     () = message.cancel.wait() => return Ok(None),
@@ -698,7 +725,7 @@ impl Host {
                 forward(&session, event, &outlet, &jobs);
             }
         });
-        let adapter = providers::start(config, &self.client, emit).await?;
+        let adapter = providers::start(config, &self.client, &self.link, emit).await?;
         _ = session.adapter.set(adapter);
         self.live().insert(item.session_id, Arc::clone(&session));
         Ok(session)

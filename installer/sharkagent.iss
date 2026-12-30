@@ -59,6 +59,8 @@ Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: 
 Type: dirifempty; Name: "{userprograms}\SharkApps"
 ; O instalador que a atualização baixou.
 Type: filesandordirs; Name: "{userappdata}\SharkAgent\update"
+; A ponte com o Claude Code e o SDK dela, que o app baixa de novo se precisar.
+Type: filesandordirs; Name: "{userappdata}\SharkAgent\bridge"
 
 [Run]
 Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent

@@ -2,11 +2,11 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-SharkAgent (antes FinAgent; só a pasta mantém o nome antigo) é um cliente desktop de IA para programação, para Windows, com vários provedores. Um único crate Rust em `app/`, com interface WinUI 3 pelo `windows-reactor`. O `README.md` descreve o uso, o formato do `providers.json` e a função de cada arquivo.
+SharkAgent (antes FinAgent; só a pasta mantém o nome antigo) é um cliente desktop de IA para programação, para Windows, com vários provedores. Um único crate Rust em `app/`, com interface WinUI 3 pelo `windows-reactor`, e uma ponte em Node, em `bridge/`, que fala com o Claude Code. A reforma 2.0 em andamento está em `docs/planejamento/`. O `README.md` descreve o uso, o formato do `providers.json` e a função de cada arquivo.
 
 ## Comandos
 
-Tudo roda a partir de `app/`:
+Tudo roda a partir de `app/`, menos os testes da ponte (`node --test`, em `bridge/`; o Node 24 precisa estar no PATH, também para os testes do app):
 
 ```powershell
 cargo run -- C:\projeto                        # janela
@@ -36,13 +36,14 @@ cargo build --release                          # target\release\SharkAgent.exe
 Duas metades que só se falam por canais, com os tipos de `protocol.rs`: a interface envia `Command` e recebe `Event`.
 
 ```
-ui/ (WinUI) ── state.rs ──Command──▶ agent/host.rs ──▶ AgentAdapter ─┬─ claude.rs
+ui/ (WinUI) ── state.rs ──Command──▶ agent/host.rs ──▶ AgentAdapter ─┬─ claude.rs ─▶ bridge.rs ─▶ Node (bridge/) ─▶ claude
 console.rs ◀───────────────Event──── (Outlet: redact)                └─ generic.rs ─▶ models.rs, tools.rs, kit.rs
 ```
 
 - **`agent/` não conhece a interface.** O `host.rs` mantém as conversas (várias podem trabalhar ao mesmo tempo, separadas por `session_id`), grava em disco e é a única saída de eventos.
-- **Dois adaptadores.** `claude.rs` conduz o `claude` como processo filho, com JSON por linha; ferramentas, permissões e histórico são os do Claude Code. As mensagens `control_request` não têm documentação pública e são o primeiro lugar a olhar se uma atualização dele quebrar a integração. `generic.rs` é o agente próprio dos demais provedores: alterna modelo (`models.rs`, três formatos de API) e ferramentas (`tools.rs`, e `kit.rs` para as de plugins).
-- **Situação da conversa e limites.** `Status` (modelo e esforço) é de cada conversa e fica salvo com ela; `Limits` é do provedor e vale para todas. No Claude vêm de `control_request` (`get_settings`, `get_usage`), que não gastam cota, e o esforço muda por `apply_flag_settings`; `CheckLimits` pergunta sem conversa aberta, em um processo curto. Nos demais, os limites vêm do cabeçalho das respostas (`models.rs`). A lista de modelos do Claude, com o nome e o esforço padrão de cada um, também é perguntada a ele (`claude::models`); "default" é só um apelido e nunca aparece na tela.
+- **Dois adaptadores.** `claude.rs` traduz as mensagens do Agent SDK; ferramentas, permissões e histórico são os do Claude Code. `generic.rs` é o agente próprio dos demais provedores: alterna modelo (`models.rs`, três formatos de API) e ferramentas (`tools.rs`, e `kit.rs` para as de plugins).
+- **Situação da conversa e limites.** `Status` (modelo e esforço) é de cada conversa e fica salvo com ela; `Limits` é do provedor e vale para todas. No Claude vêm de `getSettings` e da função de uso do SDK, que não gastam cota, e o esforço muda por `applyFlagSettings`; `CheckLimits` pergunta sem conversa aberta, em um processo curto. Nos demais, os limites vêm do cabeçalho das respostas (`models.rs`). A lista de modelos do Claude, com o nome e o esforço padrão de cada um, também é perguntada a ele (`claude::models`); "default" é só um apelido e nunca aparece na tela.
+- **A ponte** é um só processo Node para todas as conversas, aberto no primeiro uso e de novo se cair; quem estava respondendo recebe um erro e um `TurnEnd`, e a mensagem seguinte retoma a conversa (`is_alive`). O código dela vai dentro do executável (`include_str!`) e é gravado na pasta `bridge`, ao lado do `providers.json`. O SDK não pode ser redistribuído: `bridge.rs` o baixa do npm, com versão e soma fixas, que mudam juntas. Funções do SDK só são chamadas se estiverem em `METHODS` (`chat.mts`); `getSettings` e a de uso não têm documentação e são o primeiro lugar a olhar se uma versão nova quebrar algo.
 - **Provedor novo:** compatível com a OpenAI, só uma entrada no `providers.json`; outro formato HTTP, uma variante de `Api` em `models.rs`; o resto, um `AgentAdapter`. O registro é em `providers.rs`, e a interface não muda.
 - **Skills e plugins são do SharkAgent**, não dos provedores: ficam na pasta `library`, copiados do Claude Code por `collection.rs`, que também guarda as escolhas do usuário (`library.json`). `library.rs` os lê e entrega. Ao Claude, `delivery` dá as pastas por `--plugin-dir`, esconde o que é do Claude Code pessoal (`--setting-sources=project,local` e `--settings`) e faz toda skill pedir permissão, que o adaptador concede sozinho às liberadas; as skills soltas chegam a ele como o plugin `shark`. Aos demais, `expand` troca `@nome` pelas instruções, `use_skill` deixa o modelo escolher uma, e `kit.rs` e `mcp.rs` oferecem agentes e servidores. As ativadas em um projeto (`guide`) entram nas instruções de sistema; no Claude isso exige `--system-prompt-snapshot=off`, senão a conversa retomada repetiria as da primeira mensagem.
 - **Servidores MCP do usuário** ficam no `mcp.json`, ao lado do `providers.json` (`servers.rs`), no formato do Claude Code, que o recebe por `--mcp-config`; os desligados ficam em `disabledMcpServers`, campo que ele ignora. Para os demais provedores, juntam-se aos dos plugins em `library::kit`. Têm chaves: a janela grava direto no arquivo e só depois avisa o agente (`ServerChange::Saved`), e `protocol::Server` leva o endereço sem nada que possa ser uma.
@@ -71,11 +72,11 @@ console.rs ◀───────────────Event──── (Ou
 
 ## Testes
 
-`agent/tests.rs` roda o agente inteiro contra um provedor falso, por HTTP de verdade: `Fixture::started(|requisição| Reply::…)` cria pastas temporárias e um servidor local, e `until` espera um evento. Prefira esse caminho para mudanças no agente; os demais módulos têm testes no próprio arquivo.
+`agent/tests.rs` roda o agente inteiro contra um provedor falso, por HTTP de verdade, e o Claude pela ponte de verdade com um SDK falso (`bridge/test/fake-sdk.mjs`, em que a primeira palavra da mensagem diz o que fazer; `Fixture::with_claude`): `Fixture::started(|requisição| Reply::…)` cria pastas temporárias e um servidor local, e `until` espera um evento. Prefira esse caminho para mudanças no agente; os demais módulos têm testes no próprio arquivo.
 
 ## Convenções
 
-- Rust sempre que possível; outra linguagem só quando ele não der conta.
+- Rust sempre que possível; outra linguagem só quando ele não der conta. A ponte é a exceção: TypeScript que o Node executa direto, sem compilar nem instalar pacotes, e que não decide nada.
 - Nomes em inglês; comentários, textos da interface e mensagens de erro em português.
 - O visual segue o Fluent Design do Windows 11 e o FinLauncher (`D:\DEV\Projetos\FinLancher`, só referência, não editar). Escala tipográfica, cores e cantos são os do WinUI 3, reproduzidos em `ui/theme.rs`: use as constantes de lá, não valores soltos. Cantos de 4 px nos controles e 8 px no que flutua; ícones da Segoe Fluent Icons.
 

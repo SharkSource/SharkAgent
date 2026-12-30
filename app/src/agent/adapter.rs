@@ -50,7 +50,12 @@ pub trait AgentAdapter: Send + Sync {
     fn respond_permission(&self, id: &str, allow: bool);
 
     /// Vale a partir da próxima resposta. Só o Claude tem essa opção.
-    fn set_effort(&self, _effort: &str) {}
+    fn set_effort(self: Arc<Self>, _effort: &str) {}
+
+    /// Falso se o programa por trás caiu: a próxima mensagem precisa de outro adaptador.
+    fn is_alive(&self) -> bool {
+        true
+    }
 
     /// Estado em JSON que permite retomar a conversa.
     fn snapshot(&self) -> Value;
@@ -85,7 +90,7 @@ impl Cancel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Answer {
+pub enum Answer {
     Allowed,
     Denied,
     /// Quem pediu não precisa mais da resposta.
@@ -129,13 +134,23 @@ impl PermissionGate {
 
     /// Pergunta ao usuário. Sem resposta possível, conta como negado.
     pub async fn request(&self, id: String, tool: String, input: Value) -> bool {
+        let answer = self.ask(id.clone(), tool, input);
+        self.wait(id, answer).await
+    }
+
+    /// A primeira metade de `request`, que vale já ao voltar: o pedido pode ser retirado antes
+    /// de alguém começar a esperar a resposta. Precisa ser seguida de `wait`.
+    pub fn ask(&self, id: String, tool: String, input: Value) -> oneshot::Receiver<Answer> {
         let (sender, answer) = oneshot::channel();
         self.waiting().insert(id.clone(), sender);
-        let request = id.clone();
         (self.emit)(AgentEvent::PermissionRequest { id, tool, input });
+        answer
+    }
+
+    pub async fn wait(&self, id: String, answer: oneshot::Receiver<Answer>) -> bool {
         let mut open = Open {
             gate: self,
-            id: request,
+            id,
             answer: Answer::Denied,
         };
         open.answer = answer.await.unwrap_or(Answer::Denied);

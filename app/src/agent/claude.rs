@@ -2,46 +2,39 @@
 //! são as dele. As skills e os plugins são os da biblioteca do SharkAgent: as
 //! configurações pessoais do Claude Code, com o CLAUDE.md global, não são lidas.
 //!
-//! O `claude` roda como processo filho e troca uma mensagem JSON por linha. As
-//! mensagens `control_request` e `control_response` são as que o SDK oficial usa;
-//! elas não têm documentação pública e podem mudar entre versões.
+//! Quem fala com ele é o Agent SDK, do outro lado da ponte; veja `bridge`. Aqui as
+//! mensagens do SDK viram eventos.
 
 use super::adapter::{AgentAdapter, AgentEvent, BoxFuture, Emit, PermissionGate, SessionConfig, uuid};
 use super::attach::Attachments;
+use super::bridge::{Chat, Incoming, Link};
 use super::config::ProviderConfig;
 use super::library::{self, Shelf};
-use super::log::log;
-use super::shell::{hidden, next_line};
-use super::tree::Tree;
 use crate::protocol::{Limit, ModelItem, Status};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-/// Tempo para o processo sair sozinho antes de ser encerrado.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// O SDK dá uns dois segundos para o Claude Code sair sozinho, e depois o encerra.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONSULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Como o Claude Code chama o modelo padrão da conta.
 pub const DEFAULT_MODEL: &str = "default";
-const INITIALIZE: &str = "initialize";
-/// Pedidos sobre a sessão, identificados pelo próprio nome. Nenhum usa o modelo.
-const GET_SETTINGS: &str = "get_settings";
-const GET_USAGE: &str = "get_usage";
-const CONSULT_TIMEOUT: Duration = Duration::from_secs(20);
+/// A primeira versão que aceita os plugins sem ser pela linha de comando.
+const OLDEST: [u32; 3] = [2, 1, 261];
+const SIGNED_OUT: &str =
+    "o Claude Code está sem uma conta; abra um terminal, rode \"claude auth login\" e tente de novo";
 
 pub struct Claude {
     emit: Emit,
     permissions: PermissionGate,
-    /// Vazio depois que o processo termina.
-    tree: Mutex<Option<Tree>>,
-    exited: watch::Receiver<bool>,
+    chat: Chat,
+    ended: watch::Receiver<bool>,
     shelf: Shelf,
     /// Skills que o Claude pode usar sem perguntar.
     free: Vec<String>,
@@ -49,158 +42,147 @@ pub struct Claude {
 }
 
 struct State {
-    /// Some enquanto o stdin do processo está aberto.
-    input: Option<mpsc::UnboundedSender<Value>>,
-    ready: Option<oneshot::Sender<Result<(), String>>>,
     session_id: String,
+    /// O Claude Code já conhece a conversa; antes disso, não há o que retomar.
+    begun: bool,
     model: String,
     busy: bool,
     interrupted: bool,
+    /// O usuário fechou a conversa; o fim dela não é um erro.
+    leaving: bool,
     /// Skills que o usuário chamou na última mensagem.
     called: Vec<String>,
     status: Status,
     /// Nome de cada modelo e se aceita esforço, pelo identificador.
     models: HashMap<String, (String, bool)>,
-    /// Últimas linhas do stderr, para explicar uma saída inesperada.
-    complaint: String,
 }
 
 /// O instalador oficial não põe o `claude` no PATH de processos já abertos, então
 /// a pasta dele também é conferida.
-pub fn find_claude() -> Result<PathBuf> {
+fn find_claude() -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         folders.push(PathBuf::from(home).join(".local").join("bin"));
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd"]
-    } else {
-        &["claude"]
-    };
     folders
         .iter()
-        .flat_map(|folder| names.iter().map(|name| folder.join(name)))
-        .find(|file| file.is_file())
+        .find_map(|folder| program_in(folder))
         .context("o Claude Code não foi encontrado; instale-o e faça login para usar o Claude")
 }
 
+fn program_in(folder: &Path) -> Option<PathBuf> {
+    let file = |name: &str| Some(folder.join(name)).filter(|file| file.is_file());
+    if !cfg!(windows) {
+        return file("claude");
+    }
+    // Instalado pelo npm, o `claude.cmd` só chama este outro, e o SDK não abre um .cmd.
+    let behind = || {
+        file("claude.cmd")?;
+        file("node_modules/@anthropic-ai/claude-code/bin/claude.exe")
+    };
+    file("claude.exe").or_else(behind)
+}
+
+/// As opções comuns a tudo que se pede ao SDK.
+fn options(program: Option<&PathBuf>, work_dir: &Path) -> Result<Value> {
+    let program = program.map_or_else(find_claude, |program| Ok(program.clone()))?;
+    Ok(json!({
+        "pathToClaudeCodeExecutable": program,
+        "cwd": work_dir,
+        "settingSources": ["project", "local"],
+        // Pela entrada do processo: na linha de comando, tudo isto ficaria à vista de outros
+        // programas e poderia não caber.
+        "settingsDelivery": "initialize",
+        "pluginDelivery": "initialize",
+    }))
+}
+
+/// O que impede de usar este Claude Code, dito antes de o usuário mandar uma mensagem.
+fn check(started: &Value, has_key: bool) -> Result<()> {
+    let version = started["claude_code_version"].as_str().unwrap_or_default();
+    let mut numbers = version.split('.').map_while(|number| number.parse::<u32>().ok());
+    if let (Some(a), Some(b), Some(c)) = (numbers.next(), numbers.next(), numbers.next()) {
+        ensure!(
+            [a, b, c] >= OLDEST,
+            "o Claude Code {version} é antigo demais; abra um terminal e rode \"claude update\""
+        );
+    }
+    let account = &started["account"];
+    let signed_out = account["tokenSource"] == "none" && account["apiKeySource"].is_null();
+    ensure!(!signed_out || has_key, SIGNED_OUT);
+    Ok(())
+}
+
 impl Claude {
-    pub async fn start(config: SessionConfig, emit: Emit) -> Result<Arc<dyn AgentAdapter>> {
+    pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<dyn AgentAdapter>> {
         let saved = config.resume["sessionId"].as_str().map(str::to_owned);
-        let mut command = hidden(find_claude()?);
-        command
-            .args([
-                "-p",
-                "--input-format=stream-json",
-                "--output-format=stream-json",
-                "--verbose",
-            ])
-            .args(["--include-partial-messages", "--permission-prompt-tool=stdio"])
-            // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
-            .arg("--permission-mode=default")
-            // Exige uma resposta estruturada, que permitir ou negar não carrega.
-            .arg("--disallowedTools=AskUserQuestion");
-        if config.model != DEFAULT_MODEL {
-            command.arg(format!("--model={}", config.model));
-        }
-        if let Some(effort) = &config.status.effort {
-            command.arg(format!("--effort={effort}"));
-        }
         let shelf = Shelf::new(&config.paths, &config.work_dir);
         // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
         let delivery = library::delivery(&shelf);
-        command
-            .arg("--setting-sources=project,local")
-            .arg(format!("--settings={}", delivery.settings))
+        let folders = delivery.folders.iter();
+        let plugins: Vec<_> = folders
+            .map(|folder| json!({ "type": "local", "path": folder }))
+            .collect();
+        let session_id = saved.clone().unwrap_or_else(uuid);
+        let mut options = options(config.paths.program.as_ref(), &shelf.work_dir)?;
+        options["includePartialMessages"] = true.into();
+        // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
+        options["permissionMode"] = "default".into();
+        // Exige uma resposta estruturada, que permitir ou negar não carrega.
+        options["disallowedTools"] = json!(["AskUserQuestion"]);
+        options["settings"] = delivery.settings;
+        options["plugins"] = plugins.into();
+        options[if saved.is_some() { "resume" } else { "sessionId" }] = session_id.as_str().into();
+        options["systemPrompt"] = json!({
+            "type": "preset",
+            "preset": "claude_code",
+            "append": library::guide(&shelf),
             // Senão, a conversa retomada repetiria as instruções da primeira mensagem, e
             // ativar uma skill no projeto só valeria nas conversas novas.
-            .arg("--system-prompt-snapshot=off");
-        let folders = delivery.folders.iter().map(|folder| ("--plugin-dir=", folder));
-        // Pelo arquivo: na linha de comando, as chaves ficariam à vista de outros programas.
-        let servers = delivery.servers.iter().map(|file| ("--mcp-config=", file));
-        for (name, path) in folders.chain(servers) {
-            let mut option = std::ffi::OsString::from(name);
-            option.push(path);
-            command.arg(option);
-        }
-        let session_id = saved.clone().unwrap_or_else(uuid);
-        let option = if saved.is_some() {
-            "--resume"
-        } else {
-            "--session-id"
-        };
-        command.arg(format!("{option}={session_id}"));
-        if let Some(key) = &config.provider.api_key {
-            command.env("ANTHROPIC_API_KEY", key);
-        }
-        let mut child = command
-            // Presente quando o próprio SharkAgent foi aberto de dentro do Claude Code.
-            .env_remove("CLAUDECODE")
-            .current_dir(&shelf.work_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("não foi possível iniciar o Claude Code")?;
-        let tree = Tree::of(&child);
-
-        let mut stdin = child.stdin.take().expect("pipe");
-        let (input, mut lines) = mpsc::unbounded_channel::<Value>();
-        // Termina, fechando o stdin, quando `State::input` é descartado.
-        tokio::spawn(async move {
-            while let Some(message) = lines.recv().await {
-                if stdin.write_all(format!("{message}\n").as_bytes()).await.is_err() {
-                    break;
-                }
-            }
+            "snapshot": false,
         });
+        if config.model != DEFAULT_MODEL {
+            options["model"] = config.model.as_str().into();
+        }
+        if let Some(effort) = &config.status.effort {
+            options["effort"] = effort.as_str().into();
+        }
+        if let Some(servers) = delivery.servers {
+            // O arquivo, e não o conteúdo: é o Claude Code que troca as `${VARIAVEIS}` dele.
+            options["extraArgs"] = json!({ "mcp-config": servers });
+        }
 
-        let (ready, started) = oneshot::channel();
-        let (exit, exited) = watch::channel(false);
+        let opening = link.open(options, config.provider.api_key.as_deref());
+        let (chat, incoming, started) = tokio::time::timeout(START_TIMEOUT, opening)
+            .await
+            .context("o Claude Code não respondeu ao iniciar")?
+            .context("o Claude Code não abriu")?;
+        check(&started, config.provider.api_key.is_some())?;
+        let (end, ended) = watch::channel(false);
         let this = Arc::new(Self {
             permissions: PermissionGate::new(Arc::clone(&emit)),
             emit,
-            tree: Mutex::new(Some(tree)),
-            exited,
+            chat,
+            ended,
             shelf,
             free: delivery.free,
             state: Mutex::new(State {
-                input: Some(input),
-                ready: Some(ready),
+                begun: saved.is_some(),
                 session_id,
                 model: config.model,
                 busy: false,
                 interrupted: false,
+                leaving: false,
                 called: Vec::new(),
                 status: config.status,
-                models: HashMap::new(),
-                complaint: String::new(),
+                models: names(&started),
             }),
         });
-        let stdout = child.stdout.take().expect("pipe");
-        tokio::spawn(Arc::clone(&this).read(child, stdout, exit));
-        let mut abandoned = Abandoned(Some(Arc::clone(&this)));
-
-        // Pelo stdin, porque as instruções não caberiam na linha de comando do Windows.
-        let guide = library::guide(&this.shelf);
-        let start = json!({ "subtype": INITIALIZE, "appendSystemPrompt": guide });
-        this.write(json!({ "type": "control_request", "request_id": INITIALIZE, "request": start }));
-        let started = match tokio::time::timeout(START_TIMEOUT, started).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("o Claude Code encerrou ao iniciar".to_owned()),
-            Err(_) => Err("o Claude Code não respondeu ao iniciar".to_owned()),
-        };
-        if let Err(message) = started {
-            this.dispose().await;
-            return Err(anyhow!(message));
-        }
-        abandoned.0 = None;
+        tokio::spawn(Arc::clone(&this).read(incoming, end));
         this.announce();
-        for question in [GET_SETTINGS, GET_USAGE] {
-            this.ask(question);
-        }
+        this.ask_status();
+        this.ask_limits();
         Ok(this)
     }
 
@@ -208,46 +190,32 @@ impl Claude {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn tree(&self) -> MutexGuard<'_, Option<Tree>> {
-        self.tree.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Pergunta o modelo e o esforço que estão valendo. Não usa o modelo.
+    fn ask_status(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(answer) = this.chat.call("settings", json!([])).await else {
+                return;
+            };
+            let applied = &answer["applied"];
+            let model = applied["model"].as_str().unwrap_or_default();
+            this.change_status(|state| {
+                let (name, thinks) = state.models.get(model).cloned().unwrap_or((String::new(), true));
+                state.status.model = name;
+                // O Claude Code informa um esforço até para os modelos que o ignoram.
+                let effort = applied["effort"].as_str().filter(|_| thinks);
+                state.status.effort = effort.map(str::to_owned);
+            });
+        });
     }
 
-    fn write(&self, message: Value) -> bool {
-        self.state()
-            .input
-            .as_ref()
-            .is_some_and(|input| input.send(message).is_ok())
-    }
-
-    fn request(&self, id: &str, subtype: &str) {
-        self.write(json!({ "type": "control_request", "request_id": id, "request": { "subtype": subtype } }));
-    }
-
-    /// Pergunta algo sobre a sessão; a resposta chega em `answered`.
-    fn ask(&self, question: &str) {
-        let mut request = json!({ "subtype": question });
-        if question == GET_USAGE {
-            request["skip_behaviors"] = json!(true);
-        }
-        self.write(json!({ "type": "control_request", "request_id": question, "request": request }));
-    }
-
-    fn answered(&self, question: &str, answer: &Value) {
-        match question {
-            GET_SETTINGS => {
-                let applied = &answer["applied"];
-                let model = applied["model"].as_str().unwrap_or_default();
-                self.change_status(|state| {
-                    let (name, thinks) = state.models.get(model).cloned().unwrap_or((String::new(), true));
-                    state.status.model = name;
-                    // O Claude Code informa um esforço até para os modelos que o ignoram.
-                    let effort = applied["effort"].as_str().filter(|_| thinks);
-                    state.status.effort = effort.map(str::to_owned);
-                });
+    fn ask_limits(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Ok(usage) = this.chat.call("usage", usage()).await {
+                (this.emit)(AgentEvent::Limits(read_limits(&usage)));
             }
-            GET_USAGE => (self.emit)(AgentEvent::Limits(read_limits(answer))),
-            _ => {}
-        }
+        });
     }
 
     fn change_status(&self, change: impl FnOnce(&mut State)) {
@@ -278,84 +246,45 @@ impl Claude {
         }
     }
 
-    async fn read(self: Arc<Self>, mut child: Child, stdout: ChildStdout, exit: watch::Sender<bool>) {
-        let stderr = child.stderr.take().expect("pipe");
-        let this = Arc::clone(&self);
-        let complaints = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr);
-            while let Some(line) = next_line(&mut lines).await {
-                log(format!("claude: {line}"));
-                this.state().complaint = line;
-            }
-        });
-
-        let mut lines = BufReader::new(stdout);
-        while let Some(line) = next_line(&mut lines).await {
-            match serde_json::from_str(&line) {
-                Ok(message) => self.handle(message),
-                Err(error) => log(format!("linha do claude ignorada: {error}")),
+    async fn read(
+        self: Arc<Self>,
+        mut incoming: mpsc::UnboundedReceiver<Incoming>,
+        end: watch::Sender<bool>,
+    ) {
+        let mut reason = None;
+        while let Some(message) = incoming.recv().await {
+            match message {
+                Incoming::Message(message) => self.handle(message),
+                Incoming::Ask { id, tool, input } => self.decide(id, tool, input),
+                // O Claude desistiu do pedido, por exemplo porque um hook respondeu antes.
+                Incoming::AskClosed(id) => self.permissions.withdraw(&id),
+                Incoming::Closed(why) => {
+                    reason = why;
+                    break;
+                }
             }
         }
-        _ = child.wait().await;
-        if let Some(tree) = self.tree().take() {
-            tree.release();
-        }
-        _ = complaints.await;
-        exit.send_replace(true);
-
-        let (expected, ready, busy, complaint) = {
-            let mut state = self.state();
-            let expected = state.input.take().is_none();
-            (
-                expected,
-                state.ready.take(),
-                state.busy,
-                std::mem::take(&mut state.complaint),
-            )
-        };
+        end.send_replace(true);
         self.permissions.deny_all();
-        let detail = if complaint.is_empty() {
-            String::new()
-        } else {
-            format!(": {complaint}")
+        let (busy, leaving) = {
+            let state = self.state();
+            (state.busy, state.leaving)
         };
-        if let Some(ready) = ready {
-            _ = ready.send(Err(format!("o Claude Code encerrou ao iniciar{detail}")));
-        } else if busy && !expected {
-            self.fail(format!("o Claude Code encerrou no meio da resposta{detail}"));
+        if busy && !leaving {
+            let detail = reason.map(|reason| format!(" ({reason})")).unwrap_or_default();
+            self.fail(format!(
+                "o Claude Code encerrou no meio da resposta{detail}; envie outra mensagem para continuar"
+            ));
         }
+        self.end_turn(false);
     }
 
     fn handle(self: &Arc<Self>, mut message: Value) {
         match message["type"].as_str().unwrap_or_default() {
-            "control_response" => {
-                let response = &message["response"];
-                let question = response["request_id"].as_str().unwrap_or_default();
-                if question != INITIALIZE && response["subtype"] == "success" {
-                    self.answered(question, &response["response"]);
-                }
-                if question == INITIALIZE {
-                    self.state().models = names(&response["response"]);
-                }
-                if question == INITIALIZE
-                    && let Some(ready) = self.state().ready.take()
-                {
-                    let error = response["error"]
-                        .as_str()
-                        .unwrap_or("o Claude Code recusou a conexão");
-                    let ok = response["subtype"] == "success";
-                    _ = ready.send(if ok { Ok(()) } else { Err(error.to_owned()) });
-                }
-            }
-            "control_request" => self.answer(message),
-            // O Claude desistiu do pedido, por exemplo porque um hook respondeu antes.
-            "control_cancel_request" => {
-                self.permissions
-                    .withdraw(message["request_id"].as_str().unwrap_or_default());
-            }
             "system" if message["subtype"] == "init" => {
                 let model = message["model"].as_str().unwrap_or_default();
                 let mut state = self.state();
+                state.begun = true;
                 if let Some(id) = message["session_id"].as_str() {
                     state.session_id = id.to_owned();
                 }
@@ -364,7 +293,7 @@ impl Claude {
                     state.model = model.to_owned();
                     drop(state);
                     self.announce();
-                    self.ask(GET_SETTINGS);
+                    self.ask_status();
                 }
             }
             "stream_event" => {
@@ -378,6 +307,9 @@ impl Claude {
                 }
             }
             "assistant" => {
+                if message["error"] == "authentication_failed" {
+                    return self.fail(SIGNED_OUT.into());
+                }
                 // O texto já chegou via stream_event; aqui interessam só as ferramentas.
                 for block in message["message"]["content"].as_array_mut().into_iter().flatten() {
                     if block["type"] == "tool_use" {
@@ -389,55 +321,47 @@ impl Claude {
             }
             "result" => {
                 let ok = message["subtype"] == "success" && message["is_error"] != true;
-                if !ok && !self.state().interrupted {
+                let (busy, interrupted) = {
+                    let state = self.state();
+                    (state.busy, state.interrupted)
+                };
+                if !ok && busy && !interrupted {
                     (self.emit)(AgentEvent::Error(result_error(&message)));
                 }
-                self.ask(GET_USAGE);
+                self.ask_limits();
                 self.end_turn(ok);
             }
             _ => {}
         }
     }
 
-    /// Responde a um pedido do Claude, perguntando ao usuário quando for de permissão.
-    fn answer(self: &Arc<Self>, mut message: Value) {
-        let id = message["request_id"].as_str().unwrap_or_default().to_owned();
-        let mut request = message["request"].take();
-        if request["subtype"] != "can_use_tool" {
-            let response = json!({ "subtype": "error", "request_id": id, "error": "pedido não suportado" });
-            self.write(json!({ "type": "control_response", "response": response }));
-            return;
-        }
-        let tool = request["tool_name"].as_str().unwrap_or_default().to_owned();
-        let input = request["input"].take();
+    /// Responde a um pedido do Claude, perguntando ao usuário quando for preciso.
+    fn decide(self: &Arc<Self>, id: String, tool: String, input: Value) {
         let this = Arc::clone(self);
         // Uma skill que o usuário liberou ou acabou de chamar não precisa de outra resposta.
         let skill = input["skill"].as_str().filter(|_| tool == "Skill");
         let known = |names: &[String]| skill.is_some_and(|skill| names.iter().any(|name| name == skill));
         let free = known(&self.free) || known(&self.state().called);
+        // Registrado antes de a próxima mensagem, que pode ser a desistência, ser lida.
+        let answer = (!free).then(|| self.permissions.ask(id.clone(), tool, input.clone()));
         tokio::spawn(async move {
-            let allowed = free || this.permissions.request(id.clone(), tool, input.clone()).await;
+            let allowed = match answer {
+                Some(answer) => this.permissions.wait(id.clone(), answer).await,
+                None => true,
+            };
             let decision = if allowed {
                 json!({ "behavior": "allow", "updatedInput": input })
             } else {
                 json!({ "behavior": "deny", "message": "O usuário negou esta ação." })
             };
-            let response = json!({ "subtype": "success", "request_id": id, "response": decision });
-            this.write(json!({ "type": "control_response", "response": response }));
+            this.chat.answer(&id, decision);
         });
     }
 }
 
-/// Encerra o Claude Code se o usuário desistir enquanto ele abre.
-struct Abandoned(Option<Arc<Claude>>);
-
-impl Drop for Abandoned {
-    fn drop(&mut self) {
-        if let Some(claude) = self.0.take() {
-            claude.state().input = None;
-            claude.tree().take();
-        }
-    }
+/// O pedido de uso do plano, sem a análise das conversas gravadas, que é demorada.
+fn usage() -> Value {
+    json!([{ "skipBehaviors": true }])
 }
 
 /// Nome para mostrar de cada modelo e se aceita esforço. O "default" aponta para um dos outros.
@@ -486,88 +410,52 @@ fn seconds(date: &str) -> Option<u64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
-/// Um Claude Code aberto só para perguntar algo, sem conversa e sem gastar a cota.
-struct Consultation {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    _child: Child,
-    /// Encerra tudo ao fim da consulta, mesmo abandonada.
-    _tree: Tree,
-}
-
-impl Consultation {
-    fn start(provider: &ProviderConfig) -> Result<Self> {
-        let mut command = hidden(find_claude()?);
-        command
-            .args(["-p", "--input-format=stream-json", "--output-format=stream-json"])
-            .args(["--verbose", "--setting-sources=project,local"]);
-        if let Some(key) = &provider.api_key {
-            command.env("ANTHROPIC_API_KEY", key);
-        }
-        let mut child = command
-            .env_remove("CLAUDECODE")
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("não foi possível iniciar o Claude Code")?;
-        Ok(Self {
-            input: child.stdin.take().expect("pipe"),
-            output: BufReader::new(child.stdout.take().expect("pipe")),
-            _tree: Tree::of(&child),
-            _child: child,
-        })
-    }
-
-    /// Um pedido recusado volta como resposta vazia.
-    async fn ask(&mut self, request: Value) -> Result<Value> {
-        let id = request["subtype"].clone();
-        let message = json!({ "type": "control_request", "request_id": id, "request": request });
-        self.input.write_all(format!("{message}\n").as_bytes()).await?;
-        while let Some(line) = next_line(&mut self.output).await {
-            let mut message: Value = serde_json::from_str(&line).unwrap_or_default();
-            if message["type"] == "control_response" && message["response"]["request_id"] == id {
-                return Ok(message["response"]["response"].take());
-            }
-        }
-        Err(anyhow!("o Claude Code encerrou sem responder"))
-    }
-
-    async fn run<T>(mut self, questions: impl AsyncFnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let answer = tokio::time::timeout(CONSULT_TIMEOUT, questions(&mut self)).await;
-        answer.context("o Claude Code não respondeu")?
-    }
+/// Um Claude Code aberto só para perguntar algo, sem conversa e sem gastar a cota. Fecha ao
+/// fim da consulta, mesmo abandonada.
+async fn consult<T>(
+    provider: &ProviderConfig,
+    program: Option<&PathBuf>,
+    link: &Link,
+    questions: impl AsyncFnOnce(&Chat, Value) -> Result<T>,
+) -> Result<T> {
+    let mut options = options(program, &std::env::temp_dir())?;
+    options["persistSession"] = false.into();
+    let key = provider.api_key.as_deref();
+    let consulting = async {
+        // Fica até o fim: sem quem as receba, as mensagens se perderiam com um aviso.
+        let (chat, _incoming, started) = link.open(options, key).await?;
+        check(&started, key.is_some())?;
+        questions(&chat, started).await
+    };
+    let answer = tokio::time::timeout(CONSULT_TIMEOUT, consulting).await;
+    answer.context("o Claude Code não respondeu")?
 }
 
 /// Quanto do plano foi usado.
-pub async fn limits(provider: &ProviderConfig) -> Result<Vec<Limit>> {
-    let questions = async |claude: &mut Consultation| {
-        claude.ask(json!({ "subtype": INITIALIZE })).await?;
-        let usage = json!({ "subtype": GET_USAGE, "skip_behaviors": true });
-        Ok(read_limits(&claude.ask(usage).await?))
-    };
-    Consultation::start(provider)?.run(questions).await
+pub async fn limits(provider: &ProviderConfig, program: Option<&PathBuf>, link: &Link) -> Result<Vec<Limit>> {
+    let questions = async |chat: &Chat, _| Ok(read_limits(&chat.call("usage", usage()).await?));
+    consult(provider, program, link, questions).await
 }
 
 /// Os modelos da conta, com o padrão dela em primeiro, e o esforço que cada um usa.
-pub async fn models(provider: &ProviderConfig) -> Result<Vec<ModelItem>> {
-    let questions = async |claude: &mut Consultation| {
-        let started = claude.ask(json!({ "subtype": INITIALIZE })).await?;
+pub async fn models(
+    provider: &ProviderConfig,
+    program: Option<&PathBuf>,
+    link: &Link,
+) -> Result<Vec<ModelItem>> {
+    let questions = async |chat: &Chat, started: Value| {
         let mut models = Vec::new();
         for (mut model, thinks) in offered(&started) {
             if thinks {
-                let choose = json!({ "subtype": "set_model", "model": model.id });
-                claude.ask(choose).await?;
-                let settings = claude.ask(json!({ "subtype": GET_SETTINGS })).await?;
+                chat.call("setModel", json!([model.id])).await?;
+                let settings = chat.call("settings", json!([])).await?;
                 model.effort = settings["applied"]["effort"].as_str().map(str::to_owned);
             }
             models.push(model);
         }
         Ok(models)
     };
-    Consultation::start(provider)?.run(questions).await
+    consult(provider, program, link, questions).await
 }
 
 /// Os que o providers.json pede, ou todos. O "default" dele vira o modelo que está por trás,
@@ -662,25 +550,31 @@ impl AgentAdapter for Claude {
             let mut state = self.state();
             (state.busy, state.interrupted, state.called) = (true, false, called);
         }
-        let message = json!({ "role": "user", "content": content });
-        if !self.write(json!({ "type": "user", "message": message, "parent_tool_use_id": null })) {
-            self.fail("a sessão do Claude foi encerrada; abra a conversa de novo para continuar".into());
+        if !self.chat.send(content) {
+            self.fail("a conversa com o Claude Code fechou; envie outra mensagem para continuar".into());
         }
+    }
+
+    fn is_alive(&self) -> bool {
+        !*self.ended.borrow()
     }
 
     fn respond_permission(&self, id: &str, allow: bool) {
         self.permissions.respond(id, allow);
     }
 
-    fn set_effort(&self, effort: &str) {
-        // Soma-se ao que foi dado em `--settings`, e some com o processo.
-        let request = json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } });
-        self.write(json!({ "type": "control_request", "request_id": uuid(), "request": request }));
-        self.ask(GET_SETTINGS);
+    fn set_effort(self: Arc<Self>, effort: &str) {
+        // Soma-se às configurações dadas ao abrir, e some com o processo.
+        let settings = json!([{ "effortLevel": effort }]);
+        tokio::spawn(async move {
+            _ = self.chat.call("applySettings", settings).await;
+            self.ask_status();
+        });
     }
 
     fn snapshot(&self) -> Value {
-        json!({ "sessionId": self.state().session_id })
+        let state = self.state();
+        json!({ "sessionId": state.begun.then_some(&state.session_id) })
     }
 
     fn interrupt(&self) {
@@ -692,23 +586,18 @@ impl AgentAdapter for Claude {
             state.interrupted = true;
         }
         self.permissions.deny_all();
-        self.request(&uuid(), "interrupt");
+        self.chat.tell("interrupt", json!([]));
     }
 
     fn dispose(&self) -> BoxFuture<'_, ()> {
         self.interrupt();
         self.permissions.deny_all();
-        self.state().input = None;
+        self.state().leaving = true;
+        self.chat.close();
         Box::pin(async {
-            let mut exited = self.exited.clone();
-            let mut left = async || {
-                let exit = exited.wait_for(|exited| *exited);
-                tokio::time::timeout(EXIT_TIMEOUT, exit).await.is_ok()
-            };
-            if !left().await {
-                self.tree().take();
-                left().await;
-            }
+            let mut ended = self.ended.clone();
+            let end = ended.wait_for(|ended| *ended);
+            _ = tokio::time::timeout(EXIT_TIMEOUT, end).await;
         })
     }
 }
@@ -786,5 +675,21 @@ mod tests {
         assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(seconds("2024-02-29T12:00:00+00:00"), Some(1_709_208_000));
         assert_eq!(seconds("2026-12-20T03:40:00-03:00"), None);
+    }
+
+    #[test]
+    fn says_what_is_missing_before_the_first_message() {
+        let account = |source: &str| json!({ "tokenSource": source });
+        let started =
+            |version: &str, account: Value| json!({ "claude_code_version": version, "account": account });
+        assert!(check(&started("2.1.358", json!({ "email": "x" })), false).is_ok());
+        assert!(check(&started("2.1.261", account("claude.ai")), false).is_ok());
+        let old = check(&started("2.1.99", json!({})), false).unwrap_err();
+        assert!(old.to_string().contains("claude update"));
+        let out = check(&started("3.0.0", account("none")), false).unwrap_err();
+        assert!(out.to_string().contains("auth login"));
+        assert!(check(&started("3.0.0", account("none")), true).is_ok());
+        let key = json!({ "tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY" });
+        assert!(check(&started("3.0.0", key), false).is_ok());
     }
 }

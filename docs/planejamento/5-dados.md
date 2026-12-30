@@ -60,7 +60,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 
 | Caminho | Uso |
 |---|---|
-| `bridge\<versão>\` | O SDK baixado, conferido pela soma |
+| `bridge\` | O código da ponte, que o app grava, e o SDK baixado em `sdk-<versão>\`, conferido pela soma |
 | `voice\`, `dictation\`, `update\` | Continuam iguais |
 | `sharkagent.log` | Diagnóstico, sem conteúdo de conversa nem chaves |
 | `backup-1.x\` | Cópia feita antes da migração |

@@ -35,6 +35,7 @@ app/src/
 │   ├── adapter.rs    trait AgentAdapter e pedidos de permissão
 │   ├── providers.rs  liga cada "type" do providers.json a um adaptador
 │   ├── claude.rs     Claude, pelo Claude Code instalado
+│   ├── bridge.rs     abre a ponte em Node (pasta bridge/) e baixa o Agent SDK
 │   ├── generic.rs    agente próprio, para os demais provedores
 │   ├── models.rs     formatos de API: Chat Completions, Responses e Gemini
 │   ├── tools.rs      ferramentas do agente próprio (com paths.rs, shell.rs e tree.rs)
@@ -78,7 +79,8 @@ app/src/
 
 - Windows com o Windows App Runtime 2.x, que só a versão empacotada leva junto
 - Rust com a toolchain MSVC
-- Para o Claude: Claude Code instalado, com login feito ou `apiKey` no `providers.json`
+- Para o Claude: Claude Code 2.1.261 ou mais novo, com login feito ou `apiKey` no `providers.json`, e
+  o Node 24 no PATH. O Agent SDK é baixado do npm no primeiro uso, para `%APPDATA%\SharkAgent\bridge`
 
 ## Rodando
 
@@ -330,10 +332,11 @@ A interface envia `Command` e recebe `Event` (em `protocol.rs`) por canais. Regr
 - Várias conversas podem trabalhar ao mesmo tempo; `session_id` diz de qual é cada evento.
 - `Session` pode se repetir: o Claude só informa o modelo real no primeiro turno.
 
-O Claude roda como processo filho (`claude -p --input-format=stream-json`), com uma
-mensagem JSON por linha. Os pedidos de permissão usam as mensagens `control_request`, as
-mesmas do SDK oficial, que não têm documentação pública. Se uma atualização do Claude
-Code quebrar a integração, o lugar de olhar é `agent/claude.rs`.
+O Claude é conduzido pelo Agent SDK oficial, em um processo Node que serve a todas as
+conversas: a ponte, na pasta `bridge/`. Ela troca com o app uma mensagem JSON por linha e só
+repassa o que o SDK diz; `agent/bridge.rs` a abre e a religa se cair, e `agent/claude.rs`
+interpreta as mensagens. O SDK não vai no pacote, porque a licença dele não permite: a versão e
+a soma ficam fixas em `agent/bridge.rs`.
 
 ## Novo provedor
 
@@ -351,6 +354,8 @@ cargo test -- --ignored real_claude    # usa o Claude real e um pouco da cota
 cargo test -- --ignored real_preparation   # gera uma frase com o modelo de voz, sem som
 cargo test -- --ignored real_transcription # o ditado transcreve a voz do app, sem som
 cargo clippy --all-targets
+cd ../bridge
+node --test                            # a ponte, com um SDK de mentira
 ```
 
 ## Licença

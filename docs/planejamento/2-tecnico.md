@@ -37,28 +37,32 @@ flowchart LR
 
 - Um só processo Node para o app. O SDK abre um `claude` por conversa.
 - Entrada e saída por JSON, uma mensagem por linha. Erros e diagnóstico saem pelo `stderr` e vão para o log.
-- Todo pedido tem `id`, e toda resposta o repete. Mensagens de conversa levam `session`.
+- Todo pedido tem `id`, e toda resposta o repete. Mensagens de conversa levam `chat`.
 
 | Do app para a ponte | Uso no SDK |
 |---|---|
 | `start` | `query()`, com pasta, modelo, esforço, modo, `resume` e `settingSources` |
-| `send`, `interrupt`, `close` | entrada contínua, `interrupt()`, `close()` |
-| `permit`, `answer` | resposta ao `canUseTool` (permissão, pergunta ou plano) |
-| `configure` | `setModel`, `setPermissionMode`, `applyFlagSettings` |
-| `save_settings` | `updateSettings`, que só grava o estilo e o esforço padrão |
-| `inspect` | `supportedCommands`, `supportedModels`, `supportedAgents`, `getContextUsage`, `accountInfo`, `mcpServerStatus` |
-| `rewind` | Arquivos: `rewindFiles`, primeiro com `dryRun`. Conversa: `query()` com `resume` e `resumeSessionAt` |
-| `stop_task` | `stopTask` |
-| `mcp` | `reconnectMcpServer`, `toggleMcpServer` |
-| `reload` | `reloadPlugins`, `reloadSkills` |
+| `send`, `close` | entrada contínua e `close()` |
+| `answer` | resposta ao `canUseTool` (permissão, pergunta ou plano) |
+| `call` | uma função do `query()`, pelo nome, só entre as liberadas em `chat.mts` |
 | `sessions` | `listSessions`, `getSessionMessages`, `renameSession`, `forkSession`, `archiveSession`, `unarchiveSession`, `deleteSession` |
+
+Funções que `call` libera ou vai liberar, cada uma na etapa que a usa:
+
+| Grupo | Funções do SDK |
+|---|---|
+| Etapa 1, prontas | `interrupt`, `setModel`, `applyFlagSettings`, `getSettings` e a de uso do plano |
+| Ajustes | `setPermissionMode`; `updateSettings`, que só grava o estilo e o esforço padrão |
+| Consultas | `supportedCommands`, `supportedModels`, `supportedAgents`, `getContextUsage`, `accountInfo`, `mcpServerStatus` |
+| Voltar | Arquivos: `rewindFiles`, primeiro com `dryRun`. Conversa: `start` com `resume` e `resumeSessionAt` |
+| Tarefas e servidores | `stopTask`, `reconnectMcpServer`, `toggleMcpServer`, `reloadPlugins`, `reloadSkills` |
 
 | Da ponte para o app | Conteúdo |
 |---|---|
-| `ready` | versões do Node, do SDK e do Claude Code |
+| `ready` | versão do Node; a do Claude Code vem na resposta ao `start` |
 | `message` | uma `SDKMessage`, sem mudança |
 | `ask`, `ask_closed` | pedido do `canUseTool` e o fim dele |
-| `reply` | resposta a um pedido, com `ok` ou o erro |
+| `reply` | resposta a um pedido, com `result` ou `error` |
 | `closed` | a conversa terminou, com o motivo |
 
 Opções ligadas em toda conversa: `includePartialMessages`, `enableFileCheckpointing`, `forwardSubagentText`, `perTaskStopAffordance`.
@@ -77,9 +81,9 @@ Opções ligadas em toda conversa: `includePartialMessages`, `enableFileCheckpoi
 
 ```
 bridge/                   novo
-├── main.ts               leitura e escrita das mensagens
-├── session.ts            uma conversa: query() e respostas pendentes
-├── sessions.ts           lista e histórico
+├── main.mts              leitura e escrita das mensagens
+├── chat.mts              uma conversa: query() e respostas pendentes
+├── sessions.mts          lista e histórico
 └── test/                 SDK falso, para testar sem gastar cota
 app/src/agent/
 ├── host.rs               conversas abertas e única saída de eventos (fica)

@@ -23,6 +23,7 @@ Regras para todas as etapas:
 - **Depende de:** etapa 0.
 - **Conferir:** enviar, interromper, permitir, negar e retomar. Encerrar o Node à força no meio de uma resposta. Fechar o app e ver que nenhum `node` ou `claude` dele sobrou.
 - **Pronto:** tudo o que o Claude fazia antes funciona pela ponte, e o `claude.rs` antigo saiu. Tamanho do pacote com o Node medido.
+- **Situação:** feita em 30/12/2026. O Node 24.22.3 ocupa 90 MB e acrescenta cerca de 35 MB ao pacote, que hoje tem 44 MB. Uma versão publicada antes da etapa 12 não levaria o Node.
 
 ## Etapa 2 — Só Claude
 

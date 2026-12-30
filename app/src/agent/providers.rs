@@ -2,8 +2,9 @@
 //! aqui, sem nenhuma mudança na interface.
 
 use super::adapter::{AgentAdapter, Emit, SessionConfig};
+use super::bridge::Link;
 use super::claude::{self, Claude};
-use super::config::ProviderConfig;
+use super::config::{Paths, ProviderConfig};
 use super::generic::Generic;
 use super::log::log;
 use super::models::{Api, Model, http_error, network_error};
@@ -85,9 +86,14 @@ fn model(provider: &ProviderConfig, api: Api, name: &str, client: &Client) -> Re
     })
 }
 
-pub async fn start(config: SessionConfig, client: &Client, emit: Emit) -> Result<Arc<dyn AgentAdapter>> {
+pub async fn start(
+    config: SessionConfig,
+    client: &Client,
+    link: &Link,
+    emit: Emit,
+) -> Result<Arc<dyn AgentAdapter>> {
     match kind(&config.provider)? {
-        Kind::ClaudeCode => Claude::start(config, emit).await,
+        Kind::ClaudeCode => Claude::start(config, link, emit).await,
         Kind::Http(api) => {
             let model = model(&config.provider, api, &config.model, client)?;
             Generic::start(config, model, emit)
@@ -96,16 +102,16 @@ pub async fn start(config: SessionConfig, client: &Client, emit: Emit) -> Result
 }
 
 /// Quanto já foi usado do plano. Os provedores HTTP só informam isso junto com uma resposta.
-pub async fn limits(provider: &ProviderConfig) -> Result<Vec<Limit>> {
+pub async fn limits(provider: &ProviderConfig, paths: &Paths, link: &Link) -> Result<Vec<Limit>> {
     match kind(provider)? {
-        Kind::ClaudeCode => claude::limits(provider).await,
+        Kind::ClaudeCode => claude::limits(provider, paths.program.as_ref(), link).await,
         Kind::Http(_) => bail!("{} só informa os limites ao responder", provider.name),
     }
 }
 
 /// Nunca falha: um provedor fora do ar aparece na lista, com o motivo e sem modelos.
-pub async fn describe(provider: ProviderConfig, client: Client) -> Provider {
-    let (models, problem) = match list_models(&provider, &client).await {
+pub async fn describe(provider: ProviderConfig, paths: Paths, client: Client, link: Arc<Link>) -> Provider {
+    let (models, problem) = match list_models(&provider, &paths, &client, &link).await {
         Ok(models) if models.is_empty() => (models, Some("nenhum modelo disponível".to_owned())),
         Ok(models) => (models, None),
         Err(error) => {
@@ -124,11 +130,16 @@ pub async fn describe(provider: ProviderConfig, client: Client) -> Provider {
     }
 }
 
-async fn list_models(provider: &ProviderConfig, client: &Client) -> Result<Vec<ModelItem>> {
+async fn list_models(
+    provider: &ProviderConfig,
+    paths: &Paths,
+    client: &Client,
+    link: &Link,
+) -> Result<Vec<ModelItem>> {
     let api = match kind(provider)? {
         Kind::Http(api) => api,
         Kind::ClaudeCode => {
-            let known = claude::models(provider).await?;
+            let known = claude::models(provider, paths.program.as_ref(), link).await?;
             ensure!(!known.is_empty(), "o Claude Code não informou nenhum modelo");
             return Ok(claude::choose(known, &provider.models));
         }
