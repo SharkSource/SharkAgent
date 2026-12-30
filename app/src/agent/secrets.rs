@@ -12,7 +12,7 @@ fn secrets() -> MutexGuard<'static, BTreeSet<String>> {
 }
 
 pub fn register(value: &str) {
-    // Valores muito curtos (ex.: "ollama") não são segredos e poluiriam o texto.
+    // Valores muito curtos (ex.: "x") não são segredos e poluiriam o texto.
     if value.len() < 8 {
         return;
     }

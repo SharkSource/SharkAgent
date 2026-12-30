@@ -32,6 +32,7 @@ Regras para todas as etapas:
 - **Depende de:** etapa 1.
 - **Conferir:** os mesmos testes da etapa 1. `providers.json` e conversas antigas intactos.
 - **Pronto:** nenhuma tela ou menu cita outro provedor.
+- **Situação:** feita em 30/12/2026. As conversas com outros provedores podem ser lidas e copiadas, mas não continuadas. A chave de API do Claude segue no `providers.json` até a etapa 10.
 
 ## Etapa 3 — Configuração real, confiança e sessões
 

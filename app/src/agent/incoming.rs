@@ -2,9 +2,9 @@
 //! espera, são mostrados ao usuário e só com o sim dele entram na biblioteca: o que se
 //! instala é exatamente o que foi mostrado.
 
-use super::adapter::uuid;
 use super::collection::{self, Choices, Origin};
 use super::config::Paths;
+use super::events::uuid;
 use super::library::{self, Package, SkillFile};
 use super::source::{Place, Tree, is_safe};
 use crate::protocol::{Offer, Pick, ReviewFile, ReviewItem, Source};

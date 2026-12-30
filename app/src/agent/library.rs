@@ -1,11 +1,9 @@
 //! Lê as skills e os plugins da biblioteca do SharkAgent (`collection`) e as skills da
-//! pasta de trabalho, e os entrega aos agentes. Ao Claude, como plugins carregados só
-//! naquele processo (`delivery`). Aos demais, "@nome" envia as instruções da skill
-//! (`expand`), e os agentes e servidores dos plugins viram ferramentas (`kit`).
+//! pasta de trabalho, e os entrega ao Claude como plugins carregados só naquele processo
+//! (`delivery`).
 
 use super::collection::Choices;
 use super::config::Paths;
-use super::kit::Helper;
 use super::log::log;
 use super::mcp::Spec;
 use super::servers;
@@ -218,7 +216,7 @@ impl Package {
             version: self.version.clone(),
             on: self.on,
             skills: self.skills().len(),
-            agents: self.helpers().len(),
+            agents: read_texts(&self.folder, "agents").len(),
             servers: self.servers().len(),
             origin: self.origin.clone(),
         }
@@ -244,19 +242,6 @@ impl Package {
         }
         skills.extend(commands);
         skills
-    }
-
-    fn helpers(&self) -> Vec<Helper> {
-        let agents = read_texts(&self.folder, "agents").into_iter();
-        let helpers = agents.map(|(file, mut fields, prompt)| {
-            let name = fields.remove("name").filter(|name| !name.is_empty());
-            Helper {
-                name: format!("{}:{}", self.name(), name.unwrap_or(file)),
-                prompt,
-                tools: fields.remove("tools"),
-            }
-        });
-        helpers.collect()
     }
 
     /// Servidores MCP: no manifesto, em um arquivo citado por ele ou em .mcp.json.
@@ -469,38 +454,6 @@ pub fn list(shelf: &Shelf) -> Listing {
     }
 }
 
-/// Agentes dos plugins ligados e todos os servidores ligados.
-pub fn kit(shelf: &Shelf) -> (Vec<Helper>, Vec<Spec>) {
-    let plugins = shelf.read().plugins;
-    let on = plugins.iter().filter(|plugin| plugin.on);
-    let mut helpers: Vec<_> = on.flat_map(Package::helpers).collect();
-    helpers.sort_by(|a, b| a.name.cmp(&b.name));
-    let servers = all_servers(shelf, &plugins).into_iter();
-    let servers = servers.filter(|(_, server)| server.on);
-    (helpers, servers.map(|(spec, _)| spec).collect())
-}
-
-/// Skills que o agente pode escolher sozinho ou sugerir. As ativadas no projeto já estão
-/// nas instruções dele.
-pub fn offered(shelf: &Shelf) -> Vec<Skill> {
-    let skills = shelf.read().skills.into_iter().map(|found| found.skill);
-    skills.filter(|skill| !skill.always).collect()
-}
-
-/// Skill escolhida pelo agente, com as instruções prontas para ele.
-pub fn load(shelf: &Shelf, name: &str, request: &str) -> Option<(Skill, String)> {
-    let name = name.trim().trim_start_matches('@');
-    let mut skills = shelf.read().skills.into_iter();
-    let found = skills.find(|found| found.skill.name.eq_ignore_ascii_case(name))?;
-    let text = format!(
-        "Instruções da skill \"{}\" (pasta: {}):\n\n{}",
-        found.skill.name,
-        found.folder.display(),
-        found.instructions(request)
-    );
-    Some((found.skill, text))
-}
-
 /// Instruções das skills ativadas no projeto, para toda conversa dele.
 pub fn guide(shelf: &Shelf) -> String {
     let skills = shelf.read().skills.into_iter().filter(|found| found.skill.always);
@@ -644,32 +597,6 @@ pub fn command(text: &str, shelf: &Shelf) -> (String, Vec<String>) {
         command.push_str(&format!("\n\nUse também estas skills: {}", others.join(", ")));
     }
     (command, names)
-}
-
-/// Troca as chamadas pelas instruções das skills; outros textos ficam como estão.
-pub fn expand(text: &str, shelf: &Shelf) -> String {
-    let (skills, request) = called(text, shelf);
-    if skills.is_empty() {
-        return text.to_owned();
-    }
-    let mut parts = Vec::new();
-    for found in &skills {
-        parts.push(format!(
-            "O usuário acionou a skill \"{}\" (pasta: {}). Siga estas instruções:\n\n{}",
-            found.skill.name,
-            found.folder.display(),
-            found.instructions(&request)
-        ));
-    }
-    if skills.iter().any(|found| !found.body.contains("$ARGUMENTS")) {
-        let request = if request.is_empty() {
-            "(sem argumentos)"
-        } else {
-            &request
-        };
-        parts.push(format!("Pedido do usuário: {request}"));
-    }
-    parts.join("\n\n")
 }
 
 #[cfg(test)]

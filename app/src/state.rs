@@ -3,12 +3,11 @@
 
 use crate::action::{self, Action, Icon, Stage};
 use crate::adding::Adding;
-use crate::agent::config::{ProviderEdit, is_valid_url};
 use crate::agent::paths::is_remote;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, ItemChange, LibraryChange, Limit, ModelItem, Plugin,
-    ProjectSkills, Provider, Server, ServerChange, Skill, SkillSource, Status, step_of,
+    Account, Command, ConversationItem, Event, HistoryEntry, ItemChange, LibraryChange, Limit, ModelItem,
+    Plugin, ProjectSkills, Server, ServerChange, Skill, SkillSource, Status, step_of,
 };
 use crate::settings::ProjectMark;
 use crate::voice::script::{self, Part};
@@ -39,14 +38,15 @@ pub enum Page {
     Add,
     /// A seção geral dos ajustes.
     Settings,
-    Providers,
+    /// O Claude Code e a chave de API.
+    Account,
 }
 
 impl Page {
     /// As seções dos ajustes, na ordem em que aparecem.
     pub const SECTIONS: [(Self, &'static str); 5] = [
         (Self::Settings, "Geral"),
-        (Self::Providers, "Provedores"),
+        (Self::Account, "Conta"),
         (Self::Skills, "Skills"),
         (Self::Plugins, "Plugins"),
         (Self::Servers, "MCP"),
@@ -131,7 +131,7 @@ pub struct Permission {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conversation {
     pub item: ConversationItem,
-    /// Modelo informado pelo provedor, ex.: o que está por trás de "opus".
+    /// Modelo informado pelo Claude Code, ex.: o que está por trás de "opus".
     pub active_model: String,
     pub status: Status,
     pub entries: Vec<Entry>,
@@ -182,43 +182,6 @@ pub enum Talk {
     Hearing,
     /// Transcrevendo o que ela disse.
     Understanding,
-}
-
-/// Formulário de um provedor. Sem `Debug`: pode conter uma chave recém-digitada.
-#[derive(Clone, PartialEq)]
-pub struct ProviderForm {
-    /// `None` em um provedor novo.
-    pub id: Option<String>,
-    pub kind: String,
-    pub name: String,
-    pub base_url: String,
-    pub key: String,
-    pub has_key: bool,
-}
-
-impl ProviderForm {
-    /// Só os compatíveis com a OpenAI têm endereço próprio.
-    pub fn has_url(&self) -> bool {
-        self.kind == "openai-compatible"
-    }
-
-    pub fn is_valid(&self) -> bool {
-        !self.name.trim().is_empty() && (!self.has_url() || is_valid_url(&self.base_url))
-    }
-
-    pub fn edit(self) -> ProviderEdit {
-        ProviderEdit {
-            base_url: if self.has_url() {
-                self.base_url
-            } else {
-                String::new()
-            },
-            id: self.id,
-            kind: self.kind,
-            name: self.name,
-            api_key: Some(self.key).filter(|key| !key.trim().is_empty()),
-        }
-    }
 }
 
 /// O que importar do Claude Code: cada item e se está marcado.
@@ -286,11 +249,9 @@ pub enum Dialog {
         name: String,
         conversations: usize,
     },
-    Provider(ProviderForm),
-    RemoveProvider {
-        id: String,
-        name: String,
-    },
+    /// Chave de API recém-digitada. Por causa dela, este tipo não tem `Debug`.
+    Key(String),
+    RemoveKey,
     Import(ImportForm),
     RemoveSkill(String),
     RemovePlugin {
@@ -307,15 +268,13 @@ impl Dialog {
         match self {
             Self::Delete { .. }
             | Self::DeleteProject { .. }
-            | Self::RemoveProvider { .. }
+            | Self::RemoveKey
             | Self::RemoveSkill(_)
             | Self::RemovePlugin { .. }
             | Self::RemoveServer(_) => true,
-            Self::Rename { .. }
-            | Self::Section { .. }
-            | Self::Provider(_)
-            | Self::Import(_)
-            | Self::Server(_) => false,
+            Self::Rename { .. } | Self::Section { .. } | Self::Key(_) | Self::Import(_) | Self::Server(_) => {
+                false
+            }
         }
     }
 }
@@ -381,8 +340,8 @@ pub struct State {
     pub tabs: Vec<Page>,
     /// Abas da última vez, até a lista de conversas dizer quais ainda existem.
     pub restoring: Option<Vec<String>>,
-    pub providers: Vec<Provider>,
-    pub provider: Option<usize>,
+    pub account: Account,
+    /// Modelo da próxima conversa, pela posição em `account`.
     pub model: Option<usize>,
     pub list: Vec<ConversationItem>,
     /// Escolhas do usuário para os projetos, salvas nas preferências.
@@ -408,15 +367,15 @@ pub struct State {
     pub starting: Option<Draft>,
     pub error: Option<String>,
     pub dialog: Option<Dialog>,
-    /// Esperando a lista de provedores.
-    pub loading_providers: bool,
-    /// Provedor e modelo da última vez, escolhidos quando a lista chegar.
-    pub preferred: (String, String),
-    /// Esforço das próximas conversas; nenhum, o padrão do provedor.
+    /// Esperando o Claude Code dizer se está pronto.
+    pub checking: bool,
+    /// Modelo da última vez, escolhido quando a lista chegar.
+    pub preferred: String,
+    /// Esforço das próximas conversas; nenhum, o padrão do modelo.
     pub effort: Option<String>,
-    /// Limites de uso informados por cada provedor.
-    pub limits: HashMap<String, Vec<Limit>>,
-    limits_asked: HashMap<String, Instant>,
+    /// Limites de uso do plano; nada, até o Claude Code os informar.
+    pub limits: Option<Vec<Limit>>,
+    limits_asked: Option<Instant>,
     /// Texto da página de busca.
     pub query: String,
     /// O modelo de voz está neste computador.
@@ -479,8 +438,7 @@ impl State {
             page: Page::New,
             tabs: vec![Page::New],
             restoring: None,
-            providers: Vec::new(),
-            provider: None,
+            account: Account::default(),
             model: None,
             list: Vec::new(),
             marks: Vec::new(),
@@ -498,11 +456,11 @@ impl State {
             starting: None,
             error: None,
             dialog: None,
-            loading_providers: false,
-            preferred: Default::default(),
+            checking: false,
+            preferred: String::new(),
             effort: None,
-            limits: HashMap::new(),
-            limits_asked: HashMap::new(),
+            limits: None,
+            limits_asked: None,
             query: String::new(),
             has_voice: false,
             read_aloud: false,
@@ -529,9 +487,8 @@ impl State {
         }
     }
 
-    pub fn selected_model(&self) -> Option<(&Provider, &ModelItem)> {
-        let provider = self.providers.get(self.provider?)?;
-        Some((provider, provider.models.get(self.model?)?))
+    pub fn selected_model(&self) -> Option<&ModelItem> {
+        self.account.models.get(self.model?)
     }
 
     /// As skills, por origem: as do usuário, as do projeto e as de cada
@@ -619,10 +576,6 @@ impl State {
             None if matches!(self.page, Page::New | Page::Skills) => &self.project.names,
             _ => &[],
         }
-    }
-
-    pub fn provider_name<'a>(&'a self, id: &'a str) -> &'a str {
-        self.providers.iter().find(|p| p.id == id).map_or(id, |p| &p.name)
     }
 
     pub fn signal(&self, session_id: &str) -> Signal {
@@ -741,7 +694,18 @@ impl State {
         }
         match &self.page {
             Page::New => self.starting.is_none() && !self.draft.is_empty() && self.selected_model().is_some(),
-            Page::Conversation(_) => self.current().is_some_and(|c| !c.busy && !c.draft.is_empty()),
+            Page::Conversation(_) => self
+                .current()
+                .is_some_and(|c| !c.item.old && !c.busy && !c.draft.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// Há onde escrever nesta tela.
+    pub fn has_box(&self) -> bool {
+        match &self.page {
+            Page::New => true,
+            Page::Conversation(_) => !self.current().is_some_and(|current| current.item.old),
             _ => false,
         }
     }
@@ -780,37 +744,21 @@ impl State {
             Page::Skills | Page::Plugins | Page::Servers => vec![Command::ListLibrary {
                 work_dir: self.work_dir.clone(),
             }],
-            Page::Providers => self.refresh_providers(),
+            Page::Account => self.check_account(),
             Page::New => self.check_limits(),
             Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
         }
     }
 
-    /// Provedor da conversa na tela ou o escolhido para a próxima.
-    pub fn shown_provider(&self) -> Option<&Provider> {
-        match self.current() {
-            Some(conversation) => self.providers.iter().find(|p| p.id == conversation.item.provider),
-            None => self.selected_model().map(|(provider, _)| provider),
-        }
-    }
-
-    /// O Claude é o único com plano.
-    fn is_claude(&self) -> bool {
-        self.shown_provider()
-            .is_some_and(|provider| provider.kind == "claude-code")
-    }
-
-    /// O modelo de uma conversa, pela lista do provedor. "default" é como o Claude Code
-    /// chama o padrão da conta, que é o primeiro da lista.
+    /// O modelo de uma conversa, pela lista do Claude Code. "default" é como ele chama o padrão
+    /// da conta, que é o primeiro da lista.
     fn model_item(&self, conversation: &Conversation) -> Option<&ModelItem> {
-        let provider = &conversation.item.provider;
-        let models = &self.providers.iter().find(|p| p.id == *provider)?.models;
-        let model = &conversation.active_model;
+        let (models, model) = (&self.account.models, &conversation.active_model);
         let listed = models.iter().find(|item| item.id == *model);
         listed.or_else(|| models.first().filter(|_| model == "default"))
     }
 
-    /// O que o provedor informou ou, enquanto ele não responde, o nome da lista.
+    /// O que o Claude Code informou ou, enquanto ele não responde, o nome da lista.
     pub fn model_name<'a>(&'a self, conversation: &'a Conversation) -> &'a str {
         if !conversation.status.model.is_empty() {
             return &conversation.status.model;
@@ -832,13 +780,13 @@ impl State {
                 }
                 (chosen, self.model_item(conversation)?)
             }
-            None => (self.effort.as_deref(), self.selected_model()?.1),
+            None => (self.effort.as_deref(), self.selected_model()?),
         };
         let usual = item.effort.as_deref()?;
         Some(chosen.unwrap_or(usual))
     }
 
-    /// Atualiza o uso do plano do provedor na tela, se o que há já estiver velho.
+    /// Atualiza o uso do plano, se o que há já estiver velho.
     fn check_limits(&mut self) -> Commands {
         self.ask_limits(LIMITS_AGE)
     }
@@ -850,30 +798,22 @@ impl State {
 
     /// Por que não há limites a mostrar.
     pub fn no_limits(&self) -> &'static str {
-        let Some(provider) = self.shown_provider() else {
-            return "Escolha um modelo para ver os limites do provedor.";
-        };
-        match provider.kind.as_str() {
-            "claude-code" if self.limits.contains_key(&provider.id) => {
-                "Esta conta não tem limites de plano: o uso é cobrado pela chave de API."
-            }
-            "claude-code" => "Consultando o Claude Code.",
-            "google" => "O Google não informa o uso pela API.",
-            _ => "Aparecem depois da próxima resposta, se o provedor os informar.",
+        if self.limits.is_some() {
+            "Esta conta não tem limites de plano: o uso é cobrado pela chave de API."
+        } else if self.account.problem.is_some() {
+            "O Claude Code não está disponível. Veja em Ajustes, Conta."
+        } else {
+            "Consultando o Claude Code."
         }
     }
 
     fn ask_limits(&mut self, age: Duration) -> Commands {
-        let Some(provider) = self.shown_provider().filter(|_| self.is_claude()) else {
-            return Vec::new();
-        };
-        let id = provider.id.clone();
-        let recent = |asked: &Instant| asked.elapsed() < age;
-        if provider.problem.is_some() || self.limits_asked.get(&id).is_some_and(recent) {
+        let recent = self.limits_asked.is_some_and(|asked| asked.elapsed() < age);
+        if self.account.models.is_empty() || recent {
             return Vec::new();
         }
-        self.limits_asked.insert(id.clone(), Instant::now());
-        vec![Command::CheckLimits { provider: id }]
+        self.limits_asked = Some(Instant::now());
+        vec![Command::CheckLimits]
     }
 
     pub fn set_effort(&mut self, effort: String) -> Commands {
@@ -888,10 +828,10 @@ impl State {
         }]
     }
 
-    pub fn refresh_providers(&mut self) -> Commands {
-        self.loading_providers = true;
+    pub fn check_account(&mut self) -> Commands {
+        self.checking = true;
         self.error = None;
-        vec![Command::ListProviders]
+        vec![Command::CheckAccount]
     }
 
     /// Abre a tela de conversa nova. Sem pasta, usa a da conversa aberta.
@@ -1042,8 +982,8 @@ impl State {
         self.composing_mut().files.retain(|other| other != file);
     }
 
-    pub fn select(&mut self, provider: usize, model: usize) -> Commands {
-        (self.provider, self.model) = (Some(provider), Some(model));
+    pub fn select(&mut self, model: usize) -> Commands {
+        self.model = Some(model);
         self.check_limits()
     }
 
@@ -1064,11 +1004,10 @@ impl State {
             }
             return commands;
         }
-        let Some((provider, model)) = self.selected_model() else {
+        let Some(model) = self.selected_model() else {
             return Vec::new();
         };
         let start = Command::StartSession {
-            provider: provider.id.clone(),
             model: model.id.clone(),
             work_dir: self.work_dir.trim().to_owned(),
             effort: self.effort.clone().filter(|_| model.effort.is_some()),
@@ -1361,8 +1300,8 @@ impl State {
     pub fn toggle_talk(&mut self) {
         self.reading = None;
         self.cut = None;
-        let has_box = matches!(self.page, Page::New | Page::Conversation(_));
-        let possible = self.has_voice && self.has_dictation && has_box && self.dictation == Dictation::Off;
+        let possible =
+            self.has_voice && self.has_dictation && self.has_box() && self.dictation == Dictation::Off;
         self.talk = match self.talk {
             None if possible => {
                 self.error = None;
@@ -1429,17 +1368,17 @@ impl State {
         match event {
             Event::Ready => {
                 self.link = Link::Ready;
-                self.loading_providers = true;
+                self.checking = true;
                 return vec![
-                    Command::ListProviders,
+                    Command::CheckAccount,
                     Command::ListConversations,
                     Command::ListLibrary {
                         work_dir: self.work_dir.clone(),
                     },
                 ];
             }
-            Event::Providers { items } => {
-                self.set_providers(items);
+            Event::Account { account } => {
+                self.set_account(account);
                 return self.check_limits();
             }
             Event::Conversations { items } => {
@@ -1498,17 +1437,11 @@ impl State {
                     conversation.status = status;
                 }
             }
-            Event::Limits { provider, limits } => {
-                self.limits_asked.insert(provider.clone(), Instant::now());
-                self.limits.insert(provider, limits);
+            Event::Limits { limits } => {
+                self.limits_asked = Some(Instant::now());
+                self.limits = Some(limits);
             }
-            Event::Session {
-                session_id,
-                provider,
-                model,
-            } => {
-                return self.session(session_id, provider, model);
-            }
+            Event::Session { session_id, model } => return self.session(session_id, model),
             Event::TextDelta { session_id, text } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
                     match conversation.entries.last_mut() {
@@ -1580,7 +1513,7 @@ impl State {
                 session_id: None,
                 message,
             } => {
-                self.loading_providers = false;
+                self.checking = false;
                 self.error = Some(message);
             }
             Event::StartFailed { message } => {
@@ -1611,21 +1544,15 @@ impl State {
         }
     }
 
-    /// Atualizar a lista mantém a escolha atual, se ela ainda existir.
-    fn set_providers(&mut self, items: Vec<Provider>) {
-        self.loading_providers = false;
-        let previous = self.selected_model().map(|(p, m)| (p.id.clone(), m.id.clone()));
+    /// Atualizar a lista mantém a escolha atual ou, se ela saiu da lista, passa ao primeiro.
+    fn set_account(&mut self, account: Account) {
+        self.checking = false;
+        let previous = self.selected_model().map(|model| model.id.clone());
         let previous = previous.unwrap_or_else(|| self.preferred.clone());
-        self.providers = items;
-        let kept = Some(previous).and_then(|(id, model)| {
-            let provider = self.providers.iter().position(|p| p.id == id)?;
-            let models = &self.providers[provider].models;
-            let model = models.iter().position(|m| m.id == model);
-            // Um modelo que saiu da lista dá lugar ao primeiro do mesmo provedor.
-            Some((provider, model.or((!models.is_empty()).then_some(0))?))
-        });
-        let first = || Some((self.providers.iter().position(|p| !p.models.is_empty())?, 0));
-        (self.provider, self.model) = kept.or_else(first).unzip();
+        self.account = account;
+        let models = &self.account.models;
+        let kept = models.iter().position(|model| model.id == previous);
+        self.model = kept.or((!models.is_empty()).then_some(0));
     }
 
     fn set_history(
@@ -1664,7 +1591,7 @@ impl State {
         }
     }
 
-    fn session(&mut self, session_id: String, provider: String, model: String) -> Commands {
+    fn session(&mut self, session_id: String, model: String) -> Commands {
         if let Some(conversation) = self.open.get_mut(&session_id) {
             conversation.active_model = model;
             return Vec::new();
@@ -1676,7 +1603,6 @@ impl State {
             item: ConversationItem {
                 session_id: session_id.clone(),
                 title: title(&message),
-                provider,
                 model: model.clone(),
                 work_dir: self.work_dir.trim().to_owned(),
                 ..ConversationItem::default()
@@ -1737,7 +1663,7 @@ impl Conversation {
         });
         let entry = step_of(free, tool, input);
         let mut action = action::describe(tool, input, work_dir);
-        if matches!(tool, "Skill" | "use_skill") {
+        if tool == "Skill" {
             action.verb = "O agente sugere a skill".to_owned();
         }
         // Na rede não se olha: só a pergunta já identificaria o usuário ao servidor.
@@ -1848,7 +1774,6 @@ mod tests {
         ConversationItem {
             session_id: id.into(),
             title: id.into(),
-            provider: "a".into(),
             model: "m1".into(),
             work_dir: work_dir.into(),
             updated_at: 1,
@@ -1859,18 +1784,11 @@ mod tests {
     fn ready() -> State {
         let mut state = State::new(r"C:\proj".into());
         state.event(Event::Ready);
-        let provider = |id: &str, models: &[&str]| Provider {
-            id: id.into(),
-            name: id.to_uppercase(),
-            models: models.iter().map(|m| ModelItem::plain(m.to_string())).collect(),
-            kind: "openai".into(),
-            base_url: String::new(),
-            has_key: true,
-            problem: None,
+        let account = Account {
+            models: ["m1", "m2"].map(|id| ModelItem::plain(id.into())).into(),
+            ..Account::default()
         };
-        state.event(Event::Providers {
-            items: vec![provider("vazio", &[]), provider("a", &["m1", "m2"])],
-        });
+        state.event(Event::Account { account });
         state
     }
 
@@ -1880,7 +1798,6 @@ mod tests {
         state.send();
         state.event(Event::Session {
             session_id: "s".into(),
-            provider: "a".into(),
             model: "m1".into(),
         });
         state
@@ -1889,11 +1806,9 @@ mod tests {
     #[test]
     fn first_message_starts_a_session_and_is_sent_after_it() {
         let mut state = ready();
-        assert_eq!(state.provider, Some(1), "pula provedores sem modelos");
         assert!(!state.can_send());
         state.set_draft("olá\rmundo ".into());
         let start = Command::StartSession {
-            provider: "a".into(),
             model: "m1".into(),
             work_dir: r"C:\proj".into(),
             effort: None,
@@ -1902,7 +1817,6 @@ mod tests {
         assert!(!state.can_send(), "não inicia duas vezes");
         let sent = state.event(Event::Session {
             session_id: "s".into(),
-            provider: "a".into(),
             model: "m1".into(),
         });
         assert_eq!(
@@ -1918,27 +1832,22 @@ mod tests {
     }
 
     #[test]
-    fn effort_and_limits_follow_the_provider_on_screen() {
+    fn effort_and_limits_follow_the_conversation_on_screen() {
         let mut state = ready();
         state.set_effort("high".into());
         assert_eq!(state.shown_effort(), None, "o modelo não aceita esforço");
-        state.providers[1].kind = "claude-code".into();
-        for model in &mut state.providers[1].models {
+        for model in &mut state.account.models {
             (model.name, model.effort) = ("Opus 5.5".into(), Some("medium".into()));
         }
         state.effort = None;
         assert_eq!(state.shown_effort(), Some("medium"), "o padrão do modelo");
         state.set_effort("high".into());
-        let asks = [Command::CheckLimits { provider: "a".into() }];
-        assert_eq!(state.select(1, 0), asks);
+        assert!(state.select(0).is_empty(), "acabou de perguntar");
+        state.limits_asked = None;
+        assert_eq!(state.select(0), [Command::CheckLimits]);
         assert!(state.no_limits().contains("Consultando"));
-        state.event(Event::Limits {
-            provider: "a".into(),
-            limits: Vec::new(),
-        });
+        state.event(Event::Limits { limits: Vec::new() });
         assert!(state.no_limits().contains("chave de API"));
-        assert!(state.select(1, 1).is_empty(), "acabou de perguntar");
-        state.select(1, 0);
         state.set_draft("olá".into());
         let sent = state.send();
         assert!(
@@ -1946,7 +1855,6 @@ mod tests {
         );
         state.event(Event::Session {
             session_id: "s".into(),
-            provider: "a".into(),
             model: "m1".into(),
         });
         assert_eq!(state.shown_effort(), Some("high"));
@@ -1970,7 +1878,7 @@ mod tests {
         assert_eq!(
             state.current().unwrap().status,
             status,
-            "vale o que o provedor aplicou"
+            "vale o que o Claude Code aplicou"
         );
         assert_eq!(
             state.effort.as_deref(),
@@ -2133,7 +2041,6 @@ mod tests {
         );
         let sent = state.event(Event::Session {
             session_id: "s".into(),
-            provider: "a".into(),
             model: "m1".into(),
         });
         assert_eq!(sent, [message("Olá. Tudo bem?")]);
@@ -2586,7 +2493,6 @@ mod tests {
         assert!(state.draft.is_empty());
         let sent = state.event(Event::Session {
             session_id: "s".into(),
-            provider: "a".into(),
             model: "m1".into(),
         });
         assert!(matches!(&sent[0], Command::UserMessage { files, .. } if files == &[r"C:\b.txt"]));
@@ -2747,31 +2653,40 @@ mod tests {
 
     #[test]
     fn starts_with_the_model_used_last_time() {
-        let items = ready().providers;
-        let mut state = State::new(String::new());
-        state.preferred = ("a".into(), "m2".into());
-        state.event(Event::Providers { items });
-        assert_eq!((state.provider, state.model), (Some(1), Some(1)));
+        let account = ready().account;
+        for (used, expected) in [("m2", 1), ("gpt", 0)] {
+            let mut state = State::new(String::new());
+            state.preferred = used.into();
+            state.event(Event::Account {
+                account: account.clone(),
+            });
+            assert_eq!(state.model, Some(expected));
+        }
     }
 
     #[test]
-    fn provider_form_needs_a_name_and_an_address() {
-        let mut form = ProviderForm {
-            id: None,
-            kind: "openai-compatible".into(),
-            name: "Groq".into(),
-            base_url: "api.groq.com".into(),
-            key: " ".into(),
-            has_key: false,
+    fn conversations_with_other_providers_are_only_read() {
+        let mut state = ready();
+        let old = ConversationItem {
+            old: true,
+            ..item("velha", r"C:\proj")
         };
-        assert!(!form.is_valid());
-        form.base_url = "https://api.groq.com/openai/v1".into();
-        assert!(form.is_valid());
-        assert!(
-            form.clone().edit().api_key.is_none(),
-            "chave em branco mantém a atual"
-        );
-        form.name.clear();
-        assert!(!form.is_valid());
+        let history = |item| Event::History {
+            item,
+            busy: false,
+            entries: Vec::new(),
+            status: Status::default(),
+        };
+        state.show(Page::Conversation("velha".into()));
+        state.event(history(old));
+        (state.has_voice, state.has_dictation) = (true, true);
+        state.set_draft("continue".into());
+        assert!(!state.has_box() && !state.can_send() && state.send().is_empty());
+        state.toggle_talk();
+        assert_eq!(state.talk, None);
+        assert_eq!(state.shown_effort(), None);
+        state.show(Page::Conversation("nova".into()));
+        state.event(history(item("nova", r"C:\proj")));
+        assert!(state.has_box());
     }
 }

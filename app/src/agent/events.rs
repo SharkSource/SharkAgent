@@ -1,30 +1,13 @@
-//! Contrato comum a todos os provedores. Para incluir um que não se encaixe nos
-//! existentes, implemente `AgentAdapter` e registre-o em `providers`.
+//! O que uma conversa com o Claude emite, os pedidos de permissão em aberto e o aviso de parar.
 
-use super::attach::Attachments;
-use super::config::{Paths, ProviderConfig};
 use crate::protocol::{Limit, Status};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{oneshot, watch};
 
-pub struct SessionConfig {
-    pub provider: ProviderConfig,
-    pub model: String,
-    pub work_dir: PathBuf,
-    /// Resultado de um `snapshot` anterior, para continuar uma conversa salva;
-    /// nulo em uma conversa nova.
-    pub resume: Value,
-    /// O último conhecido; o esforço é o que a conversa deve usar.
-    pub status: Status,
-    pub paths: Paths,
-}
-
-/// O que um adaptador emite. O host acrescenta a conversa a que pertence.
+/// O host acrescenta a conversa a que pertence.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     Session { model: String },
@@ -39,34 +22,6 @@ pub enum AgentEvent {
 }
 
 pub type Emit = Arc<dyn Fn(AgentEvent) + Send + Sync>;
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Criar o adaptador inicia a sessão e emite `Session`.
-pub trait AgentAdapter: Send + Sync {
-    /// Inicia um turno e retorna sem esperar o fim dele. Todo turno termina com
-    /// exatamente um `TurnEnd`, inclusive em erro ou interrupção.
-    fn send(self: Arc<Self>, text: String, attachments: Attachments);
-
-    fn respond_permission(&self, id: &str, allow: bool);
-
-    /// Vale a partir da próxima resposta. Só o Claude tem essa opção.
-    fn set_effort(self: Arc<Self>, _effort: &str) {}
-
-    /// Falso se o programa por trás caiu: a próxima mensagem precisa de outro adaptador.
-    fn is_alive(&self) -> bool {
-        true
-    }
-
-    /// Estado em JSON que permite retomar a conversa.
-    fn snapshot(&self) -> Value;
-
-    /// Interrompe o turno atual; a sessão continua utilizável.
-    fn interrupt(&self);
-
-    /// Encerra a sessão e os processos dela.
-    fn dispose(&self) -> BoxFuture<'_, ()>;
-}
-
 /// Aviso de interrupção, compartilhado por tudo que roda em um turno.
 #[derive(Clone)]
 pub struct Cancel(watch::Receiver<bool>);
@@ -132,14 +87,8 @@ impl PermissionGate {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pergunta ao usuário. Sem resposta possível, conta como negado.
-    pub async fn request(&self, id: String, tool: String, input: Value) -> bool {
-        let answer = self.ask(id.clone(), tool, input);
-        self.wait(id, answer).await
-    }
-
-    /// A primeira metade de `request`, que vale já ao voltar: o pedido pode ser retirado antes
-    /// de alguém começar a esperar a resposta. Precisa ser seguida de `wait`.
+    /// Pergunta ao usuário. Vale já ao voltar: o pedido pode ser retirado antes de alguém
+    /// começar a esperar a resposta. Precisa ser seguida de `wait`.
     pub fn ask(&self, id: String, tool: String, input: Value) -> oneshot::Receiver<Answer> {
         let (sender, answer) = oneshot::channel();
         self.waiting().insert(id.clone(), sender);
@@ -147,6 +96,7 @@ impl PermissionGate {
         answer
     }
 
+    /// Sem resposta possível, conta como negado.
     pub async fn wait(&self, id: String, answer: oneshot::Receiver<Answer>) -> bool {
         let mut open = Open {
             gate: self,

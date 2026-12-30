@@ -5,53 +5,57 @@
   </picture>
 </h1>
 
-Cliente desktop de IA para programação, para uso pessoal, com vários provedores:
-Claude, OpenAI, Gemini e modelos locais (Ollama, LM Studio etc.).
+Uma janela do Windows para o [Claude Code](https://code.claude.com/docs), para uso pessoal: conversas em abas,
+projetos, permissões com a alteração na tela, voz e ditado. O trabalho é feito pelo Claude Code
+instalado no seu computador, com a sua conta.
+
+> **Este código é a versão 2.0, em construção.** Ela troca os vários provedores da 1.x só pelo Claude,
+> e ainda não tem instalador. A versão publicada é a 1.1.0, que segue no ramo `main`. O que falta está
+> no [plano](docs/planejamento/6-plano.md).
 
 ## Instalação
+
+Vale para a versão publicada, a 1.1.0; para usar a 2.0, veja [Para desenvolver](#para-desenvolver).
 
 Baixe o `sharkagent-…-instalador.exe` na [página de versões](https://github.com/SharkSource/SharkAgent/releases)
 e abra-o. Serve para Windows 10 (1809) ou 11 de 64 bits, não pede administrador e não precisa de
 nada instalado antes. A opção **Voz e ditado** baixa os modelos do Hugging Face (1,5 GB); para
 incluí-los depois, abra o instalador de novo. O `.zip` é o mesmo app, sem instalação nem voz.
 
-O programa não tem assinatura digital, então o Windows pode exibir um aviso na primeira vez. Para usar
-o Claude, instale também o Claude Code. Desinstalar mantém as conversas e as configurações, a não ser que
-você peça para apagá-las.
+O programa não tem assinatura digital, então o Windows pode exibir um aviso na primeira vez. O Claude Code é
+instalado à parte. Desinstalar mantém as conversas e as configurações, a não ser que você peça para
+apagá-las.
 
 O app se atualiza sozinho: procura a versão nova no GitHub uma vez por dia, confere a soma do que baixou
 e instala quando está fechado. Dá para desligar nos **Ajustes**. A cópia do `.zip` não se atualiza sozinha.
 
 ## Código
 
-Tudo em Rust, em um só executável:
+Em Rust, com uma ponte pequena em TypeScript, na pasta `bridge/`, que o Node executa para falar com o Claude Code:
 
 ```
 app/src/
 ├── main.rs           argumentos e escolha do modo (janela ou console)
 ├── protocol.rs       mensagens entre a interface e o agente
-├── agent/            fala com os provedores; não conhece a interface
+├── agent/            conduz o Claude Code; não conhece a interface
 │   ├── host.rs       conversas abertas, inclusive em segundo plano
-│   ├── adapter.rs    trait AgentAdapter e pedidos de permissão
-│   ├── providers.rs  liga cada "type" do providers.json a um adaptador
-│   ├── claude.rs     Claude, pelo Claude Code instalado
+│   ├── claude.rs     uma conversa com o Claude, os modelos e os limites
 │   ├── bridge.rs     abre a ponte em Node (pasta bridge/) e baixa o Agent SDK
-│   ├── generic.rs    agente próprio, para os demais provedores
-│   ├── models.rs     formatos de API: Chat Completions, Responses e Gemini
-│   ├── tools.rs      ferramentas do agente próprio (com paths.rs, shell.rs e tree.rs)
+│   ├── events.rs     o que uma conversa emite e os pedidos de permissão
 │   ├── store.rs      conversas salvas em disco
-│   ├── library.rs    skills e plugins: leitura e entrega aos agentes
+│   ├── library.rs    skills e plugins: leitura e entrega ao Claude
 │   ├── collection.rs biblioteca em disco: importar, remover e escolhas
 │   ├── source.rs     o que há em uma pasta ou em um repositório do GitHub
 │   ├── incoming.rs   baixar, mostrar e só então instalar ou atualizar
-│   ├── kit.rs        agentes e ferramentas que os plugins acrescentam
-│   ├── mcp.rs        cliente dos servidores MCP
+│   ├── mcp.rs        teste dos servidores MCP
 │   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
-│   ├── config.rs     leitura e alteração do providers.json
-│   ├── protect.rs    cifra das chaves do providers.json
+│   ├── config.rs     pastas do app e a chave de API (providers.json)
+│   ├── protect.rs    cifra da chave de API
+│   ├── http.rs       acesso à rede
+│   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
-│   └── tests.rs      testes com um provedor falso
+│   └── tests.rs      testes com um Claude de mentira
 ├── state.rs          estado da interface, sem nada de WinUI
 ├── ui/               janela: tema, navegação, conversa, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
@@ -79,8 +83,8 @@ app/src/
 
 - Windows com o Windows App Runtime 2.x, que só a versão empacotada leva junto
 - Rust com a toolchain MSVC
-- Para o Claude: Claude Code 2.1.261 ou mais novo, com login feito ou `apiKey` no `providers.json`, e
-  o Node 24 no PATH. O Agent SDK é baixado do npm no primeiro uso, para `%APPDATA%\SharkAgent\bridge`
+- Claude Code 2.1.261 ou mais novo, com login feito (`claude auth login`) ou uma chave de API
+- Node 24 no PATH. O Agent SDK é baixado do npm no primeiro uso, para `%APPDATA%\SharkAgent\bridge`
 
 ## Rodando
 
@@ -88,7 +92,7 @@ app/src/
 cd app
 cargo run -- C:\caminho\do\projeto                 # janela
 cargo run -- --console C:\caminho\do\projeto       # modo texto
-cargo run -- --console --provider ollama --model qwen3 C:\caminho\do\projeto
+cargo run -- --console --model haiku C:\caminho\do\projeto
 ```
 
 Sem a pasta, a janela usa a da última conversa, e o modo console, a atual. No console, `/ajuda` lista os comandos.
@@ -112,38 +116,28 @@ Iniciado à mão, o fluxo **Publicar** faz tudo, menos publicar.
 
 ## Configuração
 
-Os provedores, as chaves, o tema e as letras ficam em **Ajustes**, dentro do app; a seção
-**Provedores** tem os dois primeiros. Os dados são
-gravados em `%APPDATA%\SharkAgent`: `providers.json` (provedores e chaves, cifradas pelo
-Windows para a sua conta), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `settings.json` (tema, letras,
-lateral, abas, voz e últimas escolhas). O formato do primeiro, para quem quiser editar:
+O tema, as letras e a voz ficam em **Ajustes**, dentro do app. Na seção **Conta** está a situação do
+Claude Code e uma chave de API, que é opcional: sem ela, vale a conta com que você entrou no Claude Code;
+com ela, o uso é cobrado pela chave, e não pelo plano.
+
+Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, abas, voz e
+últimas escolhas), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `providers.json` (a chave
+de API). O último tem este formato, para quem quiser editar:
 
 ```json
 {
   "providers": [
-    { "id": "claude", "type": "claude-code", "name": "Claude", "models": [] },
-    { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "sk-...", "models": [] },
-    { "id": "gemini", "type": "google", "name": "Gemini", "apiKey": "...", "models": [] },
-    { "id": "ollama", "type": "openai-compatible", "name": "Ollama", "baseUrl": "http://localhost:11434/v1", "models": [] }
+    { "id": "claude", "type": "claude-code", "apiKey": "", "models": [] }
   ]
 }
 ```
 
-| campo     | uso                                                                  |
-|-----------|----------------------------------------------------------------------|
-| `id`      | identificador único                                                  |
-| `type`    | `claude-code`, `openai`, `google` ou `openai-compatible`             |
-| `name`    | nome na interface (opcional)                                         |
-| `models`  | modelos do seletor; vazio consulta a lista no próprio provedor       |
-| `apiKey`  | chave; no Claude é opcional e substitui o login                      |
-| `baseUrl` | obrigatório em `openai-compatible`, opcional em `openai` e `google`  |
+`models` limita os modelos do seletor (ex.: `["opus", "haiku"]`); vazio, mostra todos os da conta. Uma chave
+colada no arquivo vale na hora, e o app a troca pela forma cifrada (`dpapi:…`) na primeira leitura. Ela
+só abre na mesma conta do mesmo computador: em outro, cole a chave de novo.
 
-Uma chave colada no arquivo vale na hora, e o app a troca pela forma cifrada (`dpapi:…`) na primeira
-leitura. Ela só abre na mesma conta do mesmo computador: em outro, cole a chave de novo.
-
-O Ollama costuma usar uma janela de contexto pequena e corta o início da conversa sem
-avisar. Para usar ferramentas, aumente-a (variável `OLLAMA_CONTEXT_LENGTH`) e escolha um
-modelo com suporte a tools.
+**Quem vem da 1.x:** os outros provedores que estiverem no arquivo ficam como estão e não são usados. As
+conversas feitas com eles podem ser lidas e copiadas, mas não continuadas.
 
 ## Conversas
 
@@ -153,11 +147,9 @@ conversa em andamento segue trabalhando enquanto outra está na tela; o ponto ao
 lado do título, na navegação, fica cheio quando ela espera uma decisão sua.
 
 Embaixo da caixa de mensagem ficam a pasta do projeto, o modelo, o esforço e os limites. O esforço
-só aparece nos modelos do Claude que o aceitam, e pode mudar no meio da conversa. `Enter` envia, e
-`Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do provedor escolhido e quando
-renova: o Claude informa o plano (5 horas e semanal) a qualquer momento; a OpenAI e alguns
-compatíveis informam pedidos e tokens junto com cada resposta; o Google e os modelos locais não
-informam nada.
+só aparece nos modelos que o aceitam, e pode mudar no meio da conversa. `Enter` envia, e
+`Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do plano (5 horas e semanal) e quando
+renova.
 
 Cada conversa aberta ganha uma aba na barra de título, com o mesmo ponto: vazado enquanto o agente
 trabalha, cheio quando espera você. `Ctrl+Tab` e `Ctrl+Shift+Tab` passam de uma a outra, e
@@ -186,20 +178,18 @@ Clicar em um projeto da lateral começa uma conversa na pasta dele. O botão de 
 barra de título, recolhe a lateral aos ícones; em janelas estreitas ela já começa
 recolhida e, quando aberta, fica por cima da página.
 
-Com o Claude, o contexto fica no histórico do próprio Claude Code: se ele for apagado, a
+O contexto fica no histórico do próprio Claude Code: se ele for apagado, a
 conversa ainda pode ser lida, mas não continuada.
 
 ## Anexos
 
 O `+` da caixa de mensagem adiciona arquivos, de qualquer pasta:
 
-- **Imagens** (PNG, JPEG, GIF e WebP, até 3,7 MB) vão como imagens. O modelo escolhido
-  precisa aceitá-las, o que nem todo modelo local faz.
+- **Imagens** (PNG, JPEG, GIF e WebP, até 3,7 MB) vão como imagens.
 - **Textos** vão junto da mensagem, até 200 KB somados.
 - **Os demais** são só citados pelo caminho, e o agente os abre com as ferramentas dele.
 
-O `providers.json` é recusado, porque contém as chaves. Fora do Claude, o conteúdo dos
-anexos fica guardado no arquivo da conversa, para ela poder ser continuada.
+O `providers.json` e o `mcp.json` são recusados, porque contêm chaves.
 
 ## Voz
 
@@ -246,7 +236,7 @@ fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e
 ## Skills e plugins
 
 O SharkAgent tem a sua própria biblioteca, em `%APPDATA%\SharkAgent\library`, e só o que está
-nela vale nas conversas, com qualquer provedor. Há duas formas de trazer itens, nas seções Skills e
+nela vale nas conversas. Há duas formas de trazer itens, nas seções Skills e
 Plugins dos **Ajustes**:
 
 - **Importar do Claude Code** copia o que você marcar; o original não muda, e cada plugin chega
@@ -274,17 +264,10 @@ podem pedir que o agente rode comandos. Instale só de quem você confia.
 As skills que vêm em `.claude/skills` na pasta do projeto só são usadas depois que você permite. O app
 pergunta uma vez por pasta.
 
-**Plugins** são pacotes de skills, agentes e servidores MCP. Um botão liga o plugin em todos os
-provedores. O Claude os usa por inteiro; para os demais, o app adapta o que tem formato aberto:
+**Plugins** são pacotes de skills, agentes e servidores MCP, que o Claude Code usa por inteiro, inclusive as
+automações (hooks) e o suporte a linguagens (LSP). Um botão liga cada um.
 
-| Parte do plugin | Nos demais provedores |
-| --- | --- |
-| Skills e comandos | `@plugin:nome` envia as instruções; a ferramenta `use_skill` deixa o agente escolher |
-| Agentes | ferramenta `use_agent`; o agente só recebe as ferramentas que o arquivo dele permite |
-| Servidores MCP | ferramentas `find_plugin_tools` e `call_plugin_tool`; o servidor só liga quando é usado |
-| Hooks, LSP e mudanças na tela do Claude Code | não funcionam |
-
-Uma skill que dependa de recursos próprios do Claude Code pode funcionar só em parte.
+> A biblioteca própria sai na 2.0: o app passará a usar as skills e os plugins do Claude Code.
 
 ## Servidores MCP
 
@@ -293,17 +276,17 @@ seção **MCP**, **Adicionar** aceita dois tipos:
 
 - **Programa neste computador:** o comando que o inicia, como
   `npx -y @modelcontextprotocol/server-memory`, e as variáveis de ambiente de que ele precisa.
-- **Endereço na internet:** o endereço e os cabeçalhos, como `Authorization: Bearer sua-chave`. Não há
-  login pelo navegador (OAuth) nem suporte ao formato antigo, SSE, fora do Claude.
+- **Endereço na internet:** o endereço e os cabeçalhos, como `Authorization: Bearer sua-chave`. Aqui não há
+  login pelo navegador (OAuth), e o teste não aceita o formato antigo, SSE.
 
 Ao salvar, o app liga o servidor uma vez, conta as ferramentas dele e mostra o motivo se não der certo;
-**Testar**, no menu, repete isso. Cada servidor tem um botão, que vale para todos os provedores. A seção
+**Testar**, no menu, repete isso. Cada servidor tem um botão. A seção
 lista também os servidores dos plugins ligados, que ligam e desligam com o plugin.
 
 O `mcp.json` usa o formato do Claude Code (`mcpServers`), com os desligados em `disabledMcpServers`. Os
 valores aceitam `${VARIAVEL}`, trocada pela variável de ambiente do Windows.
 
-## Claude
+## Configurações do Claude Code
 
 Para valer só a biblioteca, o Claude roda no app sem as suas configurações pessoais do Claude Code:
 plugins, skills, agentes, hooks, permissões já liberadas e o `CLAUDE.md` global. Continuam valendo o
@@ -312,17 +295,13 @@ conta. Dos servidores MCP, ele recebe os do app. Fora dele, nada muda.
 
 ## Permissões e segurança
 
-- **Claude:** valem as regras do Claude Code, incluindo as suas configurações e as do
-  projeto aberto (que podem conter hooks). Abra só pastas em que confia.
-- **Demais provedores:** `write_file`, `edit_file` e `run_command` sempre pedem
-  permissão. `read_file`, `list_dir` e `search_text` são livres na pasta de trabalho e
-  pedem permissão fora dela. `call_plugin_tool` sempre pede, e os agentes de plugins
-  seguem estas mesmas regras.
+- Valem as regras do Claude Code e as configurações do projeto aberto, que podem conter hooks. Abra só pastas
+  em que confia.
+- O que ele pede para fazer aparece na tela, com a alteração, e só acontece se você permitir.
 - **Servidores MCP:** um servidor local é um programa e roda com os seus privilégios. As chaves dos que
   vêm em plugins saem das variáveis de ambiente; as dos seus ficam no `mcp.json`.
 - Um comando autorizado roda com os seus privilégios, sem sandbox.
-- As ferramentas de arquivo recusam o `providers.json` e o `mcp.json`, e as chaves são trocadas por
-  `[REDACTED]` nos eventos, nos logs, nas conversas salvas e nos resultados de ferramentas.
+- As chaves são trocadas por `[REDACTED]` nos eventos, nos logs e nas conversas salvas.
 
 ## Como as partes conversam
 
@@ -337,13 +316,6 @@ conversas: a ponte, na pasta `bridge/`. Ela troca com o app uma mensagem JSON po
 repassa o que o SDK diz; `agent/bridge.rs` a abre e a religa se cair, e `agent/claude.rs`
 interpreta as mensagens. O SDK não vai no pacote, porque a licença dele não permite: a versão e
 a soma ficam fixas em `agent/bridge.rs`.
-
-## Novo provedor
-
-Se ele fala o formato da OpenAI, basta uma entrada `openai-compatible` no
-`providers.json`. Se tem um formato HTTP próprio, acrescente uma variante a `Api`, em
-`agent/models.rs`. Nos outros casos, implemente `AgentAdapter`. Os dois são ligados a um
-`type` em `agent/providers.rs`, e a interface não muda.
 
 ## Testes
 
@@ -361,4 +333,4 @@ node --test                            # a ponte, com um SDK de mentira
 ## Licença
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md): uso, cópia e mudanças livres para fins não comerciais. As bibliotecas usadas
-e os modelos de voz têm as próprias licenças. O SharkAgent não tem vínculo com os provedores de IA citados.
+e os modelos de voz têm as próprias licenças. O SharkAgent não tem vínculo com a Anthropic, dona do Claude e do Claude Code.

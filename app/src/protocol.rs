@@ -7,7 +7,8 @@ use serde_json::Value;
 /// Da interface para o agente.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    ListProviders,
+    /// Pergunta ao Claude Code se dá para usá-lo e com quais modelos.
+    CheckAccount,
     ListConversations,
     /// Skills, plugins e servidores MCP; as skills do projeto dependem da pasta.
     ListLibrary {
@@ -54,10 +55,9 @@ pub enum Command {
         work_dir: String,
     },
     StartSession {
-        provider: String,
         model: String,
         work_dir: String,
-        /// Um de `EFFORTS`; sem ele, o padrão do provedor.
+        /// Um de `EFFORTS`; sem ele, o padrão do modelo.
         effort: Option<String>,
     },
     SetEffort {
@@ -65,9 +65,7 @@ pub enum Command {
         effort: String,
     },
     /// Pergunta quanto do plano já foi usado, sem precisar de uma conversa.
-    CheckLimits {
-        provider: String,
-    },
+    CheckLimits,
     OpenConversation {
         session_id: String,
     },
@@ -126,7 +124,7 @@ pub enum LibraryChange {
         skill: String,
         on: bool,
     },
-    /// Liga ou desliga um plugin, em todos os provedores.
+    /// Liga ou desliga um plugin.
     Plugin {
         id: String,
         on: bool,
@@ -239,17 +237,13 @@ impl ModelItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Provider {
-    pub id: String,
-    /// O campo "type" do providers.json.
-    pub kind: String,
-    pub name: String,
+/// O Claude, como o Claude Code o apresenta.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Account {
     pub models: Vec<ModelItem>,
-    pub base_url: String,
-    /// Se há uma chave salva. A chave em si nunca sai do agente.
+    /// Se há uma chave de API salva. A chave em si nunca sai do agente.
     pub has_key: bool,
-    /// Por que não dá para usar agora, ex.: servidor desligado.
+    /// Por que não dá para usar agora, ex.: Claude Code não instalado.
     pub problem: Option<String>,
 }
 
@@ -257,7 +251,11 @@ pub struct Provider {
 pub struct ConversationItem {
     pub session_id: String,
     pub title: String,
+    /// De quem era o modelo, nas versões 1.x; hoje, sempre o Claude.
     pub provider: String,
+    /// Feita com um provedor que o app não usa mais: só dá para ler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old: bool,
     pub model: String,
     pub work_dir: String,
     pub pinned: bool,
@@ -281,7 +279,7 @@ pub const EFFORTS: [(&str, &str); 5] = [
     ("max", "Máximo"),
 ];
 
-/// Como está uma conversa. O que o provedor não informa fica vazio.
+/// Como está uma conversa. O que o Claude Code não informa fica vazio.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
@@ -323,7 +321,7 @@ pub enum HistoryEntry {
     },
 }
 
-/// A ação a que um pedido de permissão se refere: a última igual ou, se o provedor mudou algo
+/// A ação a que um pedido de permissão se refere: a última igual ou, se algo mudou
 /// nos dados, a última da mesma ferramenta. `steps` traz a posição de cada uma.
 pub fn step_of<'a>(
     steps: impl DoubleEndedIterator<Item = (usize, &'a str, &'a Value)>,
@@ -384,7 +382,7 @@ pub struct Plugin {
     pub name: String,
     pub description: String,
     pub version: String,
-    /// Ligado, em todos os provedores; em `Event::Imports`, se está ligado no Claude Code.
+    /// Em `Event::Imports`, se está ligado no Claude Code.
     pub on: bool,
     /// Inclui os comandos.
     pub skills: usize,
@@ -411,8 +409,8 @@ pub struct Server {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Ready,
-    Providers {
-        items: Vec<Provider>,
+    Account {
+        account: Account,
     },
     Conversations {
         items: Vec<ConversationItem>,
@@ -466,14 +464,12 @@ pub enum Event {
         session_id: String,
         status: Status,
     },
-    /// Limites de uso do provedor, os mesmos em todas as conversas. Vazio: não há nenhum.
+    /// Limites de uso do plano, os mesmos em todas as conversas. Vazio: não há nenhum.
     Limits {
-        provider: String,
         limits: Vec<Limit>,
     },
     Session {
         session_id: String,
-        provider: String,
         model: String,
     },
     TextDelta {

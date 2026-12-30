@@ -2,7 +2,7 @@
 name = "sharkagent"
 version = "1.1.0"
 edition = "2024"
-description = "Cliente desktop de IA para programação, com vários provedores."
+description = "Interface gráfica para o Claude Code."
 publish = false
 
 # O executável se chama SharkAgent.exe; o crate continua em minúsculas.

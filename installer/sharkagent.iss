@@ -214,6 +214,6 @@ begin
   if Etapa = usUninstall then
     FecharPrograma;
   if (Etapa = usPostUninstall) and DirExists(Dados) then
-    if SuppressibleMsgBox('Apagar também as conversas, os provedores com as chaves, as skills e os modelos de voz?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+    if SuppressibleMsgBox('Apagar também as conversas, a chave de API, as skills e os modelos de voz?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       DelTree(Dados, True, True, True);
 end;

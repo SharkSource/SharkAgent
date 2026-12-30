@@ -1,7 +1,8 @@
-//! Cliente do Model Context Protocol: fala com os servidores do usuário e dos plugins, por
-//! um processo local ou por HTTP, e usa as ferramentas deles.
+//! Cliente do Model Context Protocol, só para testar os servidores do usuário e dos plugins:
+//! liga um, por um processo local ou por HTTP, e conta as ferramentas dele. Quem as usa é o
+//! Claude Code.
 
-use super::models::{Events, http_error, network_error};
+use super::http::{Events, http_error, network_error};
 use super::secrets;
 use super::shell::{find_program, hidden};
 use super::tree::Tree;
@@ -21,7 +22,6 @@ use tokio::sync::{mpsc, oneshot};
 const VERSION: &str = "2025-06-18";
 /// O `npx` pode precisar baixar o servidor na primeira vez.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
-const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Como o servidor foi declarado.
 pub struct Spec {
@@ -31,16 +31,11 @@ pub struct Spec {
     pub root: PathBuf,
 }
 
-pub struct Tool {
-    pub name: String,
-    pub description: String,
-    pub schema: Value,
-}
-
 pub struct Server {
     wire: Wire,
     next_id: AtomicU64,
-    pub tools: Vec<Tool>,
+    /// Quantas ferramentas ele oferece.
+    pub tools: usize,
 }
 
 enum Wire {
@@ -54,71 +49,29 @@ impl Server {
             let mut server = Self {
                 wire: open(spec, work_dir, client)?,
                 next_id: AtomicU64::new(1),
-                tools: Vec::new(),
+                tools: 0,
             };
             let client = json!({ "name": "SharkAgent", "version": env!("CARGO_PKG_VERSION") });
             let hello = json!({ "protocolVersion": VERSION, "capabilities": {}, "clientInfo": client });
             server.request("initialize", hello).await?;
             server.notify("notifications/initialized").await?;
-            server.tools = server.list_tools().await?;
+            server.tools = server.count_tools().await?;
             anyhow::Ok(server)
         });
         connected.await.context("o servidor demorou demais para ligar")?
     }
 
-    pub fn is_alive(&self) -> bool {
-        match &self.wire {
-            Wire::Process(process) => lock(&process.waiting).is_some(),
-            Wire::Http(_) => true,
-        }
-    }
-
-    async fn list_tools(&self) -> Result<Vec<Tool>> {
-        let mut tools = Vec::new();
+    async fn count_tools(&self) -> Result<usize> {
+        let mut count = 0;
         let mut params = json!({});
         loop {
-            let mut page = self.request("tools/list", params).await?;
-            for tool in page["tools"].as_array_mut().into_iter().flatten() {
-                let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-                tools.push(Tool {
-                    name: text(&tool["name"]),
-                    description: text(&tool["description"]),
-                    schema: tool["inputSchema"].take(),
-                });
-            }
+            let page = self.request("tools/list", params).await?;
+            count += page["tools"].as_array().map_or(0, Vec::len);
             match page["nextCursor"].as_str() {
                 Some(cursor) if !cursor.is_empty() => params = json!({ "cursor": cursor }),
-                _ => return Ok(tools),
+                _ => return Ok(count),
             }
         }
-    }
-
-    /// Usa uma ferramenta e devolve o resultado em texto.
-    pub async fn call(&self, tool: &str, input: &Value) -> Result<String> {
-        let params = json!({ "name": tool, "arguments": input });
-        let call = tokio::time::timeout(CALL_TIMEOUT, self.request("tools/call", params));
-        let result = call.await.context("a ferramenta demorou demais")??;
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let parts = result["content"].as_array().into_iter().flatten();
-        let parts: Vec<String> = parts
-            .map(|part| match part["type"].as_str().unwrap_or_default() {
-                "text" => text(&part["text"]),
-                "resource" if part["resource"]["text"].is_string() => text(&part["resource"]["text"]),
-                "resource_link" => text(&part["uri"]),
-                other => format!("[conteúdo do tipo {other} omitido]"),
-            })
-            .collect();
-        let text = if !parts.is_empty() {
-            parts.join("\n")
-        } else if result["structuredContent"].is_null() {
-            "(sem conteúdo)".to_owned()
-        } else {
-            result["structuredContent"].to_string()
-        };
-        if result["isError"] == true {
-            bail!(text);
-        }
-        Ok(text)
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {

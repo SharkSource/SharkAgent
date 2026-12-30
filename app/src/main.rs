@@ -46,19 +46,17 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-Uso: SharkAgent [--console] [--provider ID] [--model MODELO] [PASTA]
+Uso: SharkAgent [--console] [--model MODELO] [PASTA]
 
   PASTA        pasta de trabalho do agente; padrão: a última usada na janela
                ou, no modo console, a atual
   --console    modo texto, sem interface gráfica
-  --provider   provedor inicial, só no modo console
   --model      modelo inicial, só no modo console";
 
 #[derive(Default)]
 struct Args {
     console: bool,
     help: bool,
-    provider: Option<String>,
     model: Option<String>,
     work_dir: Option<PathBuf>,
 }
@@ -69,7 +67,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
         match arg.as_str() {
             "--console" => parsed.console = true,
             "--help" | "-h" => parsed.help = true,
-            "--provider" => parsed.provider = Some(args.next().context("falta o valor de --provider")?),
             "--model" => parsed.model = Some(args.next().context("falta o valor de --model")?),
             flag if flag.starts_with('-') => bail!("opção desconhecida: {flag}\n\n{USAGE}"),
             _ if parsed.work_dir.is_some() => bail!("informe só uma pasta de trabalho\n\n{USAGE}"),
@@ -140,7 +137,6 @@ fn main() -> Result<()> {
     if console {
         let options = console::Options {
             work_dir,
-            provider: args.provider,
             model: args.model,
         };
         runtime.block_on(console::run(agent.tx, agent.rx, options));
@@ -164,9 +160,9 @@ mod tests {
 
     #[test]
     fn parses_options_in_any_order() {
-        let args = parse(&[r"C:\x", "--console", "--provider", "ollama"]).unwrap();
+        let args = parse(&[r"C:\x", "--console", "--model", "opus"]).unwrap();
         assert!(args.console);
-        assert_eq!(args.provider.as_deref(), Some("ollama"));
+        assert_eq!(args.model.as_deref(), Some("opus"));
         assert_eq!(args.work_dir, Some(PathBuf::from(r"C:\x")));
     }
 

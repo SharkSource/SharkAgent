@@ -44,9 +44,8 @@ pub struct Settings {
     pub projects: Vec<ProjectMark>,
     /// Escolhas da última conversa iniciada, para a próxima começar igual.
     pub work_dir: String,
-    pub provider: String,
     pub model: String,
-    /// Último esforço escolhido; vazio, o padrão do provedor.
+    /// Último esforço escolhido; vazio, o padrão do modelo.
     pub effort: String,
     /// Ler em voz alta cada resposta que termina.
     pub read_aloud: bool,

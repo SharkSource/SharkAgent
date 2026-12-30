@@ -1,9 +1,10 @@
-//! Testes do agente inteiro contra um provedor falso, por HTTP de verdade.
+//! Testes do agente inteiro, pela ponte de verdade e um Agent SDK de mentira
+//! (`bridge/test/fake-sdk.mjs`). O GitHub e o servidor MCP também são falsos, por HTTP.
 
-use super::config::{self, Paths, ProviderEdit};
+use super::config::{self, Account, Paths};
 use super::servers::{self, ServerForm};
 use super::source::GitHub;
-use super::{Agent, adapter::uuid, spawn};
+use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
     Command, Event, HistoryEntry, ItemChange, LibraryChange, Offer, Pick, Plugin, ProjectSkills, ReviewItem,
     Server, ServerChange, Skill, Source,
@@ -17,22 +18,6 @@ use std::time::Duration;
 
 const API_KEY: &str = "sk-teste-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(20);
-
-enum Reply {
-    Text(Vec<String>),
-    Tool(&'static str, Value),
-    /// Começa a responder e nunca termina, para testar a interrupção.
-    Forever,
-    /// Eventos prontos, para os formatos da OpenAI e do Gemini.
-    Events(Vec<Value>),
-    /// O mesmo, sem o aviso de fim que vem depois deles.
-    Cut(Vec<Value>),
-    Status(u16, Value),
-}
-
-fn text(parts: &[&str]) -> Reply {
-    Reply::Text(parts.iter().map(|part| part.to_string()).collect())
-}
 
 /// O repositório "dono/repo" de um GitHub falso: os arquivos dele e os que foram baixados.
 #[derive(Clone, Default)]
@@ -82,7 +67,8 @@ struct Fixture {
     root: PathBuf,
     work_dir: PathBuf,
     agent: Option<Agent>,
-    requests: Arc<Mutex<Vec<Value>>>,
+    /// Endereço do servidor falso.
+    url: String,
     hub: Hub,
     github: GitHub,
     session: String,
@@ -98,13 +84,10 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
+    fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let (handler, log) = (Arc::new(handler), Arc::clone(&requests));
+        let server = format!("http://{}", listener.local_addr().unwrap());
         let hub = Hub::default();
-        let server = base_url.trim_end_matches("/v1");
         let github = GitHub {
             api: format!("{server}/hub"),
             raw: format!("{server}/raw"),
@@ -112,19 +95,18 @@ impl Fixture {
         let files = hub.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (handler, log, files) = (Arc::clone(&handler), Arc::clone(&log), files.clone());
-                std::thread::spawn(move || serve(stream, &*handler, &log, &files));
+                let files = files.clone();
+                std::thread::spawn(move || serve(stream, &files));
             }
         });
 
         let root = std::env::temp_dir().join(format!("sharkagent-{}", uuid()));
         let work_dir = root.join("trabalho");
         std::fs::create_dir_all(&work_dir).unwrap();
+        // Como o de uma versão 1.x, que tinha outros provedores.
         let providers = json!({ "providers": [
-            { "id": "local", "type": "openai-compatible", "name": "Local", "baseUrl": base_url, "apiKey": API_KEY },
-            { "id": "openai", "type": "openai", "baseUrl": base_url, "apiKey": API_KEY },
-            { "id": "gemini", "type": "google", "baseUrl": base_url, "apiKey": API_KEY },
-            { "id": "sem-chave", "type": "google" },
+            { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": API_KEY },
+            { "id": "local", "type": "openai-compatible", "baseUrl": "http://localhost:1/v1", "models": ["x"] },
             { "id": "claude", "type": "claude-code" },
         ]});
         std::fs::write(root.join("providers.json"), format!("\u{FEFF}{providers}")).unwrap();
@@ -138,7 +120,7 @@ impl Fixture {
             root,
             work_dir,
             agent,
-            requests,
+            url: format!("{server}/mcp"),
             session: String::new(),
             seen: Vec::new(),
             real: false,
@@ -146,35 +128,71 @@ impl Fixture {
     }
 
     /// O mesmo, com o Claude Code instalado. O SDK de verdade fica guardado entre os testes.
-    async fn real(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
-        let mut fixture = Self::new(handler);
+    async fn real(model: &str) -> Self {
+        let mut fixture = Self::new();
         fixture.real = true;
+        let file = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": [model] }] });
+        std::fs::write(fixture.root.join("providers.json"), file.to_string()).unwrap();
         fixture.restart().await;
         fixture
     }
 
-    async fn started(handler: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
-        let mut fixture = Self::new(handler);
-        fixture.start("local").await;
+    /// Uma conversa com o Claude, pela ponte de verdade e um SDK de mentira.
+    async fn started() -> Self {
+        let mut fixture = Self::new();
+        fixture.start("fake-a").await;
         fixture
     }
 
-    async fn start(&mut self, provider: &str) {
-        let work_dir = self.work_dir.display().to_string();
-        self.send(Command::StartSession {
-            provider: provider.into(),
-            model: "gpt-a".into(),
-            work_dir,
-            effort: None,
-        });
+    async fn start(&mut self, model: &str) {
+        self.request_session(model);
         self.session = self
             .until(|event| match event {
-                Event::Session {
-                    session_id, model, ..
-                } if model == "gpt-a" => Some(session_id.clone()),
+                Event::Session { session_id, .. } => Some(session_id.clone()),
                 _ => None,
             })
             .await;
+    }
+
+    fn request_session(&self, model: &str) {
+        self.send(Command::StartSession {
+            model: model.into(),
+            work_dir: self.work_dir.display().to_string(),
+            effort: Some("low".into()),
+        });
+    }
+
+    /// Envia uma mensagem e devolve a resposta inteira.
+    async fn reply(&mut self, message: &str) -> String {
+        self.seen.clear();
+        self.say(message);
+        assert!(self.turn_end().await, "{:#?}", self.seen);
+        self.texts().concat()
+    }
+
+    /// As opções com que o Claude Code foi aberto.
+    async fn options(&mut self) -> Value {
+        serde_json::from_str(&self.reply("opcoes").await).unwrap()
+    }
+
+    /// Espera o começo de uma resposta que não termina sozinha.
+    async fn begin(&mut self) {
+        self.say("demora");
+        self.until(|event| matches!(event, Event::TextDelta { .. }).then_some(()))
+            .await;
+    }
+
+    fn turn_ends(&self) -> usize {
+        let ends = self.seen.iter();
+        ends.filter(|event| matches!(event, Event::TurnEnd { .. }))
+            .count()
+    }
+
+    fn errors(&self) -> usize {
+        let errors = self.seen.iter();
+        errors
+            .filter(|event| matches!(event, Event::Error { .. }))
+            .count()
     }
 
     fn send(&self, command: Command) {
@@ -321,31 +339,6 @@ impl Fixture {
             .iter()
             .any(|event| matches!(event, Event::PermissionRequest { .. }))
     }
-
-    fn request(&self, from_last: usize) -> Value {
-        let requests = self.requests.lock().unwrap();
-        requests[requests.len() - 1 - from_last].clone()
-    }
-
-    fn roles(&self, from_last: usize) -> Vec<String> {
-        let request = self.request(from_last);
-        let messages = request["messages"].as_array().unwrap();
-        messages
-            .iter()
-            .map(|message| message["role"].as_str().unwrap().to_owned())
-            .collect()
-    }
-
-    /// Último resultado de ferramenta que o provedor falso recebeu.
-    fn tool_result(&self) -> String {
-        let request = self.request(0);
-        let messages = request["messages"].as_array().unwrap();
-        let tool = messages
-            .iter()
-            .rfind(|message| message["role"] == "tool")
-            .unwrap();
-        tool["content"].as_str().unwrap().to_owned()
-    }
 }
 
 fn paths(root: &Path) -> Paths {
@@ -355,10 +348,10 @@ fn paths(root: &Path) -> Paths {
     paths
 }
 
-fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mutex<Vec<Value>>, hub: &Hub) {
+fn serve(stream: TcpStream, hub: &Hub) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut out = stream;
-    let (mut first, mut length, mut listens) = (String::new(), 0, false);
+    let (mut first, mut length) = (String::new(), 0);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -372,7 +365,6 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
         {
             length = value.trim().parse().unwrap();
         }
-        listens |= line.contains("text/event-stream");
         if line == "\r\n" {
             break;
         }
@@ -382,379 +374,161 @@ fn serve(stream: TcpStream, handler: &(dyn Fn(&Value) -> Reply + Sync), log: &Mu
         let status = if answer.is_some() { 200 } else { 404 };
         return respond(&mut out, status, &answer.unwrap_or_default());
     }
-    if first.starts_with("GET") && listens {
+    if first.starts_with("GET") {
         // O servidor MCP falso não envia nada por conta própria.
         return respond(&mut out, 405, "");
-    }
-    if first.starts_with("GET") {
-        let body = json!({
-            "data": [{ "id": "qwen-b" }, { "id": "gpt-a" }],
-            "models": [
-                { "name": "models/gemini-x", "supportedGenerationMethods": ["generateContent"] },
-                { "name": "models/embedding", "supportedGenerationMethods": ["embedContent"] },
-            ],
-        });
-        respond(&mut out, 200, &body.to_string());
-        return;
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
-    log.lock().unwrap().push(body.clone());
-
-    let chunk = |delta: Value, finish: Option<&str>| json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
-    let mut end = "data: [DONE]\r\n\r\n";
-    let events = match handler(&body) {
-        Reply::Cut(events) => {
-            end = "";
-            events
-        }
-        Reply::Status(status, body) => return respond(&mut out, status, &body.to_string()),
-        Reply::Events(events) => events,
-        Reply::Text(parts) => {
-            let parts = parts
-                .into_iter()
-                .map(|part| chunk(json!({ "role": "assistant", "content": part }), None));
-            parts.chain([chunk(json!({}), Some("stop"))]).collect()
-        }
-        Reply::Tool(name, arguments) => {
-            let call = |function: Value| json!({ "tool_calls": [{ "index": 0, "id": "call_1", "function": function }] });
-            // Os argumentos chegam em pedaços, como nos provedores reais.
-            let arguments = arguments.to_string();
-            let (start, end) = arguments.split_at(1);
-            vec![
-                chunk(call(json!({ "name": name, "arguments": start })), None),
-                chunk(
-                    json!({ "tool_calls": [{ "index": 0, "function": { "arguments": end } }] }),
-                    None,
-                ),
-                chunk(json!({}), Some("tool_calls")),
-            ]
-        }
-        Reply::Forever => {
-            let event = chunk(json!({ "content": "começando" }), None);
-            _ = write!(
-                out,
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {event}\n\n"
-            );
-            _ = out.flush();
-            _ = reader.read(&mut [0]); // até o cliente desistir
-            return;
-        }
-    };
-    let events: String = events
-        .iter()
-        .map(|event| format!("data: {event}\r\n\r\n"))
-        .collect();
-    respond(&mut out, 200, &format!("{events}{end}"));
+    let (status, reply) = mcp(&body);
+    respond(&mut out, status, &reply.to_string());
 }
-
-/// Como a OpenAI informa os limites de uso.
-const LIMITS: &str = "x-ratelimit-limit-requests: 500\r\nx-ratelimit-remaining-requests: 125\r\nx-ratelimit-reset-requests: 2m0.5s\r\n";
 
 fn respond(out: &mut TcpStream, status: u16, body: &str) {
     _ = write!(
         out,
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{LIMITS}connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
 }
 
-fn last(body: &Value) -> &Value {
-    body["messages"].as_array().unwrap().last().unwrap()
-}
-
-/// Faz o modelo pedir uma ferramenta e depois encerrar.
-fn once(name: &'static str, arguments: Value) -> impl Fn(&Value) -> Reply + Send + Sync {
-    move |body| {
-        if last(body)["role"] == "tool" {
-            text(&["feito"])
-        } else {
-            Reply::Tool(name, arguments.clone())
-        }
-    }
-}
-
 #[tokio::test]
-async fn lists_providers_and_discovers_models() {
-    let mut fixture = Fixture::new(|_| text(&[]));
-    fixture.send(Command::ListProviders);
-    let items = fixture
-        .until(|event| {
-            if let Event::Providers { items } = event {
-                Some(items.clone())
-            } else {
-                None
-            }
-        })
-        .await;
-    let summary: Vec<_> = items
-        .iter()
-        .filter(|p| p.kind != "claude-code")
-        .map(|p| {
-            let ids = p.models.iter().map(|model| model.id.as_str());
-            (p.name.as_str(), ids.collect::<Vec<_>>().join(" "))
-        })
-        .collect();
-    let expected = [
-        ("Local", "gpt-a qwen-b"),
-        ("openai", "gpt-a"),
-        ("gemini", "gemini-x"),
-        ("sem-chave", ""),
-    ];
-    assert_eq!(summary, expected.map(|(name, models)| (name, models.to_owned())));
+async fn describes_the_claude_account() {
+    let mut fixture = Fixture::new();
+    fixture.send(Command::CheckAccount);
+    let account = |event: &Event| match event {
+        Event::Account { account } => Some(account.clone()),
+        _ => None,
+    };
+    let found = fixture.until(account).await;
+    assert_eq!((found.has_key, &found.problem), (false, &None));
     // O padrão da conta aparece pelo nome verdadeiro, e só quem pensa tem esforço.
-    let claude = items.iter().find(|p| p.kind == "claude-code").unwrap();
-    let models = claude.models.iter();
+    let models = found.models.iter();
     let models: Vec<_> = models
         .map(|model| (model.name.as_str(), model.effort.as_deref()))
         .collect();
     assert_eq!(models, [("Falso A", Some("medium")), ("Falso B", None)]);
+
+    config::save_key(
+        &fixture.root.join("providers.json"),
+        Some("sk-outra-chave-secreta"),
+    )
+    .unwrap();
+    fixture.close().await;
+    let mut paths = paths(&fixture.root);
+    paths.program = Some("antigo".into());
+    fixture.agent = Some(spawn(paths).unwrap());
+    fixture.send(Command::CheckAccount);
+    let found = fixture.until(account).await;
+    assert!(found.has_key && found.models.is_empty());
+    assert!(found.problem.unwrap().contains("claude update"));
+    assert!(!format!("{:?}", fixture.seen).contains("sk-outra"));
+    fixture.close().await;
 }
 
-#[tokio::test]
-async fn settings_change_only_what_was_edited() {
-    let mut fixture = Fixture::new(|_| text(&[]));
-    let path = fixture.root.join("providers.json");
-    let mut edit = ProviderEdit {
-        id: Some("local".into()),
-        kind: "openai-compatible".into(),
-        name: "Meu servidor".into(),
-        base_url: String::new(),
-        api_key: None,
-    };
-    config::save(&path, &edit).unwrap();
-    let saved = config::load(&path).unwrap();
-    assert_eq!((saved[0].name.as_str(), saved.len()), ("Meu servidor", 5));
-    assert_eq!(
-        saved[0].api_key.as_deref(),
-        Some(API_KEY),
-        "a chave não foi tocada"
-    );
+#[test]
+fn the_key_changes_and_the_old_providers_stay() {
+    let folder = std::env::temp_dir().join(format!("sharkagent-{}", uuid()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("providers.json");
+    assert_eq!(config::load(&path).unwrap(), Account::default());
+    assert!(!path.exists(), "só ler não cria o arquivo");
 
-    edit.id = None;
-    edit.name = "Open AI".into();
-    edit.base_url = "http://127.0.0.1:9/v1/".into();
-    edit.api_key = Some(" sk-outra-chave-secreta ".into());
-    config::save(&path, &edit).unwrap();
-    config::save(&path, &edit).unwrap();
-    let saved = config::load(&path).unwrap();
-    let ids: Vec<_> = saved[5..].iter().map(|provider| provider.id.as_str()).collect();
-    assert_eq!(ids, ["open-ai", "open-ai-2"]);
-    assert_eq!(saved[5].api_key.as_deref(), Some("sk-outra-chave-secreta"));
+    let old = json!({ "outro": 1, "providers": [
+        { "id": "openai", "type": "openai", "name": "OpenAI", "models": ["gpt"], "apiKey": API_KEY },
+        { "id": "x", "type": "desconhecido", "models": 3 },
+        { "id": "meu", "type": "claude-code", "models": ["y"] },
+        { "id": "claude", "type": "claude-code", "models": ["haiku"], "name": "Claude" },
+    ]});
+    std::fs::write(&path, format!("\u{FEFF}{old}")).unwrap();
+    let saved = || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+    let expected = |key: Option<&str>| Account {
+        api_key: key.map(str::to_owned),
+        models: vec!["haiku".into()],
+    };
+    assert_eq!(config::load(&path).unwrap(), expected(None));
+    config::save_key(&path, Some(" sk-outra-chave-secreta ")).unwrap();
+    let key = Some("sk-outra-chave-secreta");
+    assert_eq!(config::load(&path).unwrap(), expected(key));
+    let mut now = saved();
+    for (index, field) in [(0, "apiKey"), (3, "apiKey")] {
+        let key = now["providers"][index][field].take();
+        if cfg!(windows) {
+            assert!(key.as_str().unwrap().starts_with("dpapi:"), "chave sem cifra");
+        }
+    }
+    let mut before = old.clone();
+    before["providers"][0]["apiKey"] = Value::Null;
+    before["providers"][3]["apiKey"] = Value::Null;
+    assert_eq!(now, before, "o resto do arquivo não muda");
 
     #[cfg(windows)]
     {
-        let file = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !file.contains("sk-outra") && !file.contains(API_KEY),
-            "chave sem cifra"
-        );
         // Colada à mão, vale na hora e é cifrada na primeira leitura.
-        let mut json: Value = serde_json::from_str(&file).unwrap();
-        json["providers"][0]["apiKey"] = "sk-colada-no-arquivo".into();
-        // A de outro computador não abre: é como não ter chave.
-        json["providers"][1]["apiKey"] = "dpapi:00ff".into();
-        std::fs::write(&path, json.to_string()).unwrap();
+        let mut file = saved();
+        file["providers"][3]["apiKey"] = "sk-colada-no-arquivo".into();
+        std::fs::write(&path, file.to_string()).unwrap();
         for _ in 0..2 {
-            let saved = config::load(&path).unwrap();
-            assert_eq!(saved[0].api_key.as_deref(), Some("sk-colada-no-arquivo"));
-            assert_eq!(saved[1].api_key, None);
+            let key = config::load(&path).unwrap().api_key;
+            assert_eq!(key.as_deref(), Some("sk-colada-no-arquivo"));
             assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-colada"));
         }
+        // A de outro computador não abre: é como não ter chave.
+        file["providers"][3]["apiKey"] = "dpapi:00ff".into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(config::load(&path).unwrap(), expected(None));
     }
-
-    config::remove(&path, "open-ai-2").unwrap();
-    fixture.send(Command::ListProviders);
-    let items = fixture
-        .until(|event| {
-            if let Event::Providers { items } = event {
-                Some(items.clone())
-            } else {
-                None
-            }
-        })
-        .await;
-    let last = items.last().unwrap();
-    assert_eq!((last.id.as_str(), last.has_key), ("open-ai", true));
-    assert!(
-        last.problem
-            .as_ref()
-            .unwrap()
-            .contains("não foi possível conectar")
-    );
-    assert!(!format!("{items:?}").contains("sk-outra"));
+    config::save_key(&path, None).unwrap();
+    assert_eq!(config::load(&path).unwrap(), expected(None));
+    assert_eq!(saved()["providers"].as_array().unwrap().len(), 4);
 
     std::fs::write(&path, "{").unwrap();
     assert!(
-        config::save(&path, &edit).is_err(),
+        config::save_key(&path, key).is_err(),
         "não sobrescreve um arquivo inválido"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+
+    // Sem arquivo, a chave cria um só com o Claude.
+    std::fs::remove_file(&path).unwrap();
+    config::save_key(&path, key).unwrap();
+    assert_eq!(config::load(&path).unwrap().api_key.as_deref(), key);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[tokio::test]
-async fn streams_text_and_keeps_the_history() {
-    let mut fixture = Fixture::started(|_| text(&["Olá", ", mundo"])).await;
-    fixture.say("oi");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.texts(), ["Olá", ", mundo"]);
-    fixture.say("de novo");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.roles(0), ["system", "user", "assistant", "user"]);
-    assert_eq!(fixture.request(0)["tools"].as_array().unwrap().len(), 6);
-}
-
-/// Nem o texto vale como resposta nem a ferramenta, talvez pela metade, é usada.
-#[tokio::test]
-async fn an_answer_cut_short_is_an_error() {
-    let chat = |finish: Value| {
-        let call = json!({ "index": 0, "id": "c", "function": { "name": "list_dir", "arguments": "{}" } });
-        let delta = json!({ "content": "Apague o", "tool_calls": [call] });
-        json!({ "choices": [{ "delta": delta, "finish_reason": finish }] })
-    };
-    let gemini = |finish: Value| {
-        let parts = json!([{ "text": "Apague o" }, { "functionCall": { "name": "list_dir", "args": {} } }]);
-        json!({ "candidates": [{ "content": { "parts": parts }, "finishReason": finish }] })
-    };
-    let delta = || json!({ "type": "response.output_text.delta", "delta": "Apague o" });
-    let incomplete = json!({ "type": "response.incomplete", "response": { "incomplete_details": { "reason": "max_output_tokens" } } });
-    for (provider, events, reason) in [
-        ("local", vec![chat(Value::Null)], "conexão caiu"),
-        ("local", vec![chat(json!("length"))], "limite de tamanho"),
-        ("openai", vec![delta()], "conexão caiu"),
-        ("openai", vec![delta(), incomplete], "limite de tamanho"),
-        ("gemini", vec![gemini(Value::Null)], "conexão caiu"),
-        ("gemini", vec![gemini(json!("MAX_TOKENS"))], "limite de tamanho"),
-        ("gemini", vec![gemini(json!("SAFETY"))], "bloqueou"),
-    ] {
-        let mut fixture = Fixture::new(move |_| Reply::Cut(events.clone()));
-        fixture.start(provider).await;
-        fixture.say("oi");
-        let error = fixture.error().await;
-        assert!(error.contains(reason), "{provider}: {error}");
-        assert!(!fixture.turn_end().await);
-        assert_eq!(fixture.texts(), ["Apague o"], "{provider}");
-        let used = |event: &Event| matches!(event, Event::ToolUse { .. });
-        assert!(!fixture.seen.iter().any(used), "{provider}");
-    }
-    // Alguns servidores dizem por que pararam, mas não mandam o "[DONE]".
-    let whole = chat(json!("stop"));
-    let mut fixture = Fixture::started(move |body| match last(body)["role"].as_str() {
-        Some("tool") => Reply::Cut(vec![
-            json!({ "choices": [{ "delta": { "content": "fim" }, "finish_reason": "stop" }] }),
-        ]),
-        _ => Reply::Cut(vec![whole.clone()]),
-    })
-    .await;
-    fixture.say("oi");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.texts(), ["Apague o", "fim"]);
-}
-
-#[tokio::test]
-async fn openai_replays_reasoning_and_tool_calls() {
-    let mut fixture = Fixture::new(|body| {
-        let done = |item: Value| json!({ "type": "response.output_item.done", "item": item });
-        if body["input"].as_array().unwrap().last().unwrap()["type"] == "function_call_output" {
-            return Reply::Events(vec![
-                json!({ "type": "response.output_text.delta", "delta": "a" }),
-                json!({ "type": "response.output_text.delta", "delta": "b" }),
-            ]);
-        }
-        Reply::Events(vec![
-            done(json!({ "type": "reasoning", "id": "rs_1", "summary": [] })),
-            done(
-                json!({ "type": "function_call", "id": "fc_1", "call_id": "c1", "name": "list_dir", "arguments": "{}" }),
-            ),
-        ])
+async fn a_conversation_with_another_provider_is_only_read() {
+    let mut fixture = Fixture::new();
+    let file = fixture.root.join("conversations").join("velha.json");
+    let conversation = json!({
+        "session_id": "velha", "title": "antiga", "provider": "openai", "model": "gpt", "updated_at": 1, "pinned": false,
+        "work_dir": fixture.work_dir.display().to_string(),
+        "entries": [
+            { "role": "user", "text": "oi" },
+            { "role": "agent", "text": "olá" },
+        ],
+        "state": [{ "role": "user", "content": "oi" }, { "role": "assistant", "content": "olá" }],
     });
-    fixture.start("openai").await;
-    fixture.say("oi");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.texts(), ["a", "b"]);
-    let input = fixture.request(0)["input"].clone();
-    assert_eq!(
-        (&input[1]["id"], &input[2]["id"]),
-        (&json!("rs_1"), &json!("fc_1"))
-    );
-    assert_eq!(
-        input[3],
-        json!({ "type": "function_call_output", "call_id": "c1", "output": "(pasta vazia)" })
-    );
-}
-
-#[tokio::test]
-async fn gemini_replays_signatures_and_groups_results() {
-    let mut fixture = Fixture::new(|body| {
-        let parts = |parts: Value| json!({ "candidates": [{ "content": { "parts": parts }, "finishReason": "STOP" }] });
-        if body["contents"].as_array().unwrap().len() > 1 {
-            return Reply::Events(vec![parts(
-                json!([{ "text": "pensando", "thought": true }, { "text": "pronto" }]),
-            )]);
-        }
-        let call = |id: Option<&str>| json!({ "functionCall": { "id": id, "name": "list_dir", "args": {} }, "thoughtSignature": "s" });
-        Reply::Events(vec![parts(json!([call(Some("g1")), call(None)]))])
-    });
-    fixture.start("gemini").await;
-    fixture.say("oi");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.texts(), ["pronto"]);
-    let contents = fixture.request(0)["contents"].clone();
-    assert_eq!(contents.as_array().unwrap().len(), 3);
-    assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "s");
-    let results = &contents[2]["parts"];
-    assert_eq!(results[0]["functionResponse"]["id"], "g1");
-    assert_eq!(
-        results[1]["functionResponse"],
-        json!({ "name": "list_dir", "response": { "result": "(pasta vazia)" } })
-    );
-}
-
-#[tokio::test]
-async fn writes_only_after_permission() {
-    let mut fixture = Fixture::started(once(
-        "write_file",
-        json!({ "path": "sub/a.txt", "content": "olá" }),
-    ))
-    .await;
-    let target = fixture.work_dir.join("sub/a.txt");
-    fixture.say("crie");
-    let (id, tool) = fixture.permission().await;
-    assert_eq!(tool, "write_file");
-    assert!(!target.exists());
-    fixture.send(Command::PermissionResponse {
-        session_id: fixture.session.clone(),
-        id,
-        allow: true,
-    });
-    assert!(fixture.turn_end().await);
-    assert_eq!(std::fs::read_to_string(target).unwrap(), "olá");
-}
-
-#[tokio::test]
-async fn denied_permission_changes_nothing_and_tells_the_model() {
-    let mut fixture =
-        Fixture::started(once("run_command", json!({ "command": "Set-Content x.txt 1" }))).await;
-    fixture.say("rode");
-    fixture.answer(false).await;
-    assert!(fixture.turn_end().await);
-    assert!(!fixture.work_dir.join("x.txt").exists());
-    assert!(fixture.tool_result().contains("negou"));
-    assert_eq!(fixture.closed(), [true]);
-    // Também depois de reabrir a conversa.
-    fixture.restart().await;
-    let entry = fixture.history().await.remove(1);
-    assert!(
-        matches!(entry, HistoryEntry::Tool { denied: true, .. }),
-        "{entry:?}"
-    );
+    write(file.clone(), &conversation.to_string());
+    let before = std::fs::read(&file).unwrap();
+    fixture.send(Command::ListConversations);
+    let items = fixture.conversations().await;
+    assert!(items[0].old && items[0].provider == "openai");
+    fixture.session = "velha".into();
+    assert_eq!(fixture.history().await.len(), 2);
+    fixture.say("continue");
+    assert!(fixture.error().await.contains("só dá para ler"));
+    assert!(!fixture.turn_end().await);
+    assert_eq!(fixture.turn_ends(), 1);
+    fixture.close().await;
+    assert_eq!(std::fs::read(&file).unwrap(), before, "o arquivo não muda");
 }
 
 #[tokio::test]
 async fn stopping_closes_the_open_request() {
-    let mut fixture = Fixture::started(once("write_file", json!({ "path": "a", "content": "x" }))).await;
-    fixture.say("crie");
+    let mut fixture = Fixture::started().await;
+    fixture.say("grava");
     fixture.permission().await;
     fixture.interrupt();
     assert!(!fixture.turn_end().await);
@@ -764,19 +538,19 @@ async fn stopping_closes_the_open_request() {
         matches!(entry, HistoryEntry::Tool { denied: true, .. }),
         "{entry:?}"
     );
-    assert!(!fixture.work_dir.join("a").exists());
+    fixture.close().await;
 }
 
 /// Uma conversa salva precisa de um agente novo, que pode demorar a abrir.
 #[tokio::test]
 async fn stopping_works_before_there_is_an_agent() {
-    let mut fixture = Fixture::started(|_| Reply::Forever).await;
-    fixture.say("oi");
+    let mut fixture = Fixture::started().await;
+    fixture.say("demora");
     fixture.interrupt();
     assert!(!fixture.turn_end().await);
     for _ in 0..4 {
         fixture.restart().await;
-        fixture.say("de novo");
+        fixture.say("demora");
         fixture.interrupt();
         assert!(!fixture.turn_end().await);
     }
@@ -785,204 +559,37 @@ async fn stopping_works_before_there_is_an_agent() {
         .iter()
         .filter(|entry| matches!(entry, HistoryEntry::User { .. }));
     assert_eq!(said.count(), 5, "{history:?}");
-}
-
-#[tokio::test]
-async fn edit_keeps_crlf() {
-    let edit = json!({ "path": "a.txt", "old_text": "um\ndois", "new_text": "$&\ntrês" });
-    let mut fixture = Fixture::started(once("edit_file", edit)).await;
-    let target = fixture.work_dir.join("a.txt");
-    std::fs::write(&target, "um\r\ndois\r\nfim").unwrap();
-    fixture.say("edite");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(std::fs::read_to_string(target).unwrap(), "$&\r\ntrês\r\nfim");
-}
-
-fn read_what_i_say(body: &Value) -> Reply {
-    if last(body)["role"] == "tool" {
-        text(&[&format!("a chave é {API_KEY}")])
-    } else {
-        Reply::Tool("read_file", json!({ "path": last(body)["content"] }))
-    }
-}
-
-#[tokio::test]
-async fn reading_is_free_inside_the_folder_and_asks_outside() {
-    let mut fixture = Fixture::started(read_what_i_say).await;
-    std::fs::write(fixture.work_dir.join("a.txt"), "dentro").unwrap();
-    let absolute = fixture.work_dir.join("A.TXT").display().to_string();
-    for path in ["a.txt", "nada/../a.txt", &absolute] {
-        fixture.say(path);
-        fixture.turn_end().await;
-        assert_eq!(fixture.tool_result(), "dentro", "{path}");
-    }
-    assert!(!fixture.asked_permission());
-    // "trabalho-2" começa com o nome da pasta, mas não está nela.
-    for path in ["../fora.txt", "../trabalho-2/x", r"C:\Windows\win.ini"] {
-        fixture.say(path);
-        fixture.answer(false).await;
-        fixture.turn_end().await;
-        assert!(fixture.tool_result().contains("negou"), "{path}");
-    }
-}
-
-#[tokio::test]
-async fn config_is_unreachable_and_the_key_never_leaves() {
-    let mut fixture = Fixture::started(read_what_i_say).await;
-    let verbatim = format!(r"\\?\{}", fixture.root.join("providers.json").display());
-    let servers = r#"{"mcpServers":{"x":{"command":"x","env":{"SENHA_KEY":"chave-do-servidor"}}}}"#;
-    std::fs::write(fixture.root.join("mcp.json"), servers).unwrap();
-    for path in [
-        "../mcp.json",
-        "../providers.json",
-        "../PROVIDERS.JSON",
-        "../providers.json::$DATA",
-        "../providers.json.",
-        &verbatim,
-    ] {
-        fixture.say(path);
-        fixture.turn_end().await;
-        let result = fixture.tool_result();
-        assert!(
-            result.contains("contém chaves") || result.contains("caminho inválido"),
-            "{path}: {result}"
-        );
-    }
-    assert!(!format!("{:?}", fixture.seen).contains(API_KEY));
-    assert!(fixture.texts().contains(&"a chave é [REDACTED]"));
-    let file = fixture
-        .root
-        .join("conversations")
-        .join(format!("{}.json", fixture.session));
     fixture.close().await;
-    assert!(!std::fs::read_to_string(file).unwrap().contains(API_KEY));
 }
 
 #[tokio::test]
-async fn command_output_is_utf8_with_exit_code() {
-    let command = json!({ "command": "Write-Output 'ação'; cmd /c exit 3" });
-    let mut fixture = Fixture::started(once("run_command", command)).await;
-    fixture.say("rode");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "ação\n[código de saída 3]");
-}
-
-#[tokio::test]
-async fn command_stops_at_the_timeout() {
-    // O limite inclui abrir o PowerShell, que demora em uma máquina ocupada.
-    let command = json!({ "command": "Write-Output antes; Start-Sleep 60", "timeout_seconds": 10 });
-    let mut fixture = Fixture::started(once("run_command", command)).await;
-    fixture.say("rode");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "antes\n[encerrado após 10s]");
-}
-
-#[tokio::test]
-async fn search_finds_matches() {
-    let mut fixture = Fixture::started(once(
-        "search_text",
-        json!({ "text": "ALVO", "ignore_case": true }),
-    ))
-    .await;
-    std::fs::write(fixture.work_dir.join("a.txt"), "x\r\nmeu alvo aqui\r\n").unwrap();
-    fixture.say("busque");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "a.txt:2: meu alvo aqui");
-}
-
-#[tokio::test]
-async fn interrupting_stops_the_stream_and_keeps_the_session() {
-    let mut fixture = Fixture::started(|body| match last(body)["content"].as_str() {
-        Some("oi") => Reply::Forever,
-        _ => text(&["ok"]),
-    })
-    .await;
-    fixture.say("oi");
-    fixture
-        .until(|event| matches!(event, Event::TextDelta { .. }).then_some(()))
-        .await;
-    fixture.send(Command::Interrupt {
-        session_id: fixture.session.clone(),
-    });
-    assert!(!fixture.turn_end().await);
-    assert!(
-        !fixture
-            .seen
-            .iter()
-            .any(|event| matches!(event, Event::Error { .. }))
-    );
-    fixture.say("continue");
-    assert!(fixture.turn_end().await);
-}
-
-#[tokio::test]
-async fn interrupting_kills_a_running_command() {
-    let mut fixture = Fixture::started(|body| {
-        if last(body)["content"] == "rode" {
-            Reply::Tool(
-                "run_command",
-                json!({ "command": "Set-Content on.txt 1; Start-Sleep 60" }),
-            )
-        } else {
-            text(&["ok"])
-        }
-    })
-    .await;
-    fixture.say("rode");
-    fixture.answer(true).await;
-    let running = fixture.work_dir.join("on.txt");
-    while !running.exists() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    fixture.send(Command::Interrupt {
-        session_id: fixture.session.clone(),
-    });
-    assert!(!fixture.turn_end().await);
-    fixture.say("e agora?");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.roles(0), ["system", "user", "assistant", "tool", "user"]);
-}
-
-#[tokio::test]
-async fn invalid_arguments_go_back_to_the_model() {
-    let mut fixture = Fixture::started(once("write_file", json!({ "caminho": "x" }))).await;
-    fixture.say("crie");
-    assert!(fixture.turn_end().await);
-    assert!(fixture.tool_result().contains("missing field `path`"));
-    assert!(!fixture.asked_permission());
-}
-
-#[tokio::test]
-async fn provider_failure_becomes_an_error_and_ends_the_turn() {
-    let message = format!("chave {API_KEY} recusada");
-    let mut fixture =
-        Fixture::started(move |_| Reply::Status(401, json!({ "error": { "message": message } }))).await;
-    fixture.say("oi");
-    assert_eq!(fixture.error().await, "chave [REDACTED] recusada (HTTP 401)");
-    assert!(!fixture.turn_end().await);
+async fn the_key_never_leaves() {
+    let mut fixture = Fixture::new();
+    let key = "sk-do-claude-0123456789";
+    config::save_key(&fixture.root.join("providers.json"), Some(key)).unwrap();
+    fixture.start("fake-a").await;
+    // O Claude Code a recebe; na tela e no histórico, não aparece.
+    assert_eq!(fixture.reply("chave").await, "[REDACTED]");
+    assert_eq!(fixture.reply(&format!("eco {API_KEY}")).await, "[REDACTED]");
+    let file = format!("{}.json", fixture.session);
+    let file = fixture.root.join("conversations").join(file);
+    assert!(!format!("{:?}", fixture.seen).contains(key));
+    fixture.close().await;
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(!saved.contains(key) && !saved.contains(API_KEY), "{saved}");
 }
 
 #[tokio::test]
 async fn one_conversation_works_while_another_is_used() {
-    let mut fixture = Fixture::started(|body| match last(body) {
-        last if last["role"] == "tool" => text(&["terminei"]),
-        last if last["content"] == "demorada" => {
-            Reply::Tool("write_file", json!({ "path": "a.txt", "content": "x" }))
-        }
-        _ => text(&["rápida"]),
-    })
-    .await;
+    let mut fixture = Fixture::started().await;
     let first = fixture.session.clone();
-    fixture.say("demorada");
+    fixture.say("grava");
     let (id, _) = fixture.permission().await;
 
-    fixture.start("local").await;
+    fixture.start("fake-b").await;
     let second = fixture.session.clone();
     assert_ne!(first, second);
-    fixture.say("oi");
+    fixture.say("eco oi");
     let ended = |event: &Event| {
         if let Event::TurnEnd { session_id, ok: true } = event {
             Some(session_id.clone())
@@ -997,70 +604,70 @@ async fn one_conversation_works_while_another_is_used() {
         allow: true,
     });
     assert_eq!(fixture.until(ended).await, first);
-    assert_eq!(
-        std::fs::read_to_string(fixture.work_dir.join("a.txt")).unwrap(),
-        "x"
-    );
+    assert_eq!(fixture.texts(), ["oi", "permitido"]);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn saved_conversation_continues_after_a_restart() {
-    let mut fixture = Fixture::started(once("list_dir", json!({}))).await;
-    fixture.say("primeira pergunta\ncom detalhes");
+    let mut fixture = Fixture::started().await;
+    fixture.say("eco primeira\ncom detalhes");
+    fixture.turn_end().await;
+    fixture.say("grava");
+    fixture.answer(true).await;
     fixture.turn_end().await;
     fixture.restart().await;
 
     fixture.send(Command::ListConversations);
     let items = fixture.conversations().await;
-    assert_eq!(items[0].title, "primeira pergunta");
+    assert_eq!((items[0].title.as_str(), items[0].old), ("eco primeira", false));
     assert_eq!(items[0].work_dir, fixture.work_dir.display().to_string());
+    let user = |text: &str| HistoryEntry::User {
+        text: text.into(),
+        files: Vec::new(),
+    };
     let expected = [
-        HistoryEntry::User {
-            text: "primeira pergunta\ncom detalhes".into(),
-            files: Vec::new(),
+        user("eco primeira\ncom detalhes"),
+        HistoryEntry::Agent {
+            text: "primeira\ncom detalhes".into(),
         },
+        user("grava"),
         HistoryEntry::Tool {
-            name: "list_dir".into(),
-            input: json!({ "path": "." }),
+            name: "Write".into(),
+            input: json!({ "file_path": "a.txt" }),
             denied: false,
         },
-        HistoryEntry::Agent { text: "feito".into() },
+        HistoryEntry::Agent {
+            text: "permitido".into(),
+        },
     ];
     assert_eq!(fixture.history().await, expected);
-
-    fixture.say("segunda");
-    assert!(fixture.turn_end().await);
-    assert_eq!(
-        fixture.roles(1),
-        ["system", "user", "assistant", "tool", "assistant", "user"]
-    );
+    assert_eq!(fixture.reply("quem").await, "retomada");
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn closing_mid_answer_keeps_what_arrived() {
-    let mut fixture = Fixture::started(|_| Reply::Forever).await;
-    fixture.say("oi");
-    fixture
-        .until(|event| matches!(event, Event::TextDelta { .. }).then_some(()))
-        .await;
+    let mut fixture = Fixture::started().await;
+    fixture.begin().await;
     fixture.restart().await;
     let expected = [
         HistoryEntry::User {
-            text: "oi".into(),
+            text: "demora".into(),
             files: Vec::new(),
         },
         HistoryEntry::Agent {
-            text: "começando".into(),
+            text: "começou".into(),
         },
     ];
     assert_eq!(fixture.history().await, expected);
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn a_moved_conversation_continues_in_the_new_folder() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
-    fixture.say("oi");
-    fixture.turn_end().await;
+    let mut fixture = Fixture::started().await;
+    fixture.reply("eco oi").await;
     let session_id = fixture.session.clone();
     let change = |folder: &Path| Command::ChangeConversation {
         session_id: session_id.clone(),
@@ -1069,25 +676,18 @@ async fn a_moved_conversation_continues_in_the_new_folder() {
     let (folder, missing) = (fixture.root.join("outra"), fixture.root.join("nenhuma"));
     std::fs::create_dir_all(&folder).unwrap();
     fixture.send(change(&missing));
-    let refused = |event: &Event| match event {
-        Event::Error { message, .. } => Some(message.clone()),
-        _ => None,
-    };
-    assert!(fixture.until(refused).await.contains("não existe"));
+    assert!(fixture.error().await.contains("não existe"));
     fixture.send(change(&folder));
     while fixture.conversations().await[0].work_dir != folder.display().to_string() {}
-    fixture.say("e agora?");
-    fixture.turn_end().await;
-    assert_eq!(fixture.roles(0), ["system", "user", "assistant", "user"]);
-    let system = fixture.request(0)["messages"][0]["content"].to_string();
-    assert!(system.contains("outra"), "{system}");
+    let options = fixture.options().await;
+    assert_eq!(options["cwd"], folder.display().to_string());
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn pins_and_deletes_conversations() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
-    fixture.say("oi");
-    fixture.turn_end().await;
+    let mut fixture = Fixture::started().await;
+    fixture.reply("eco oi").await;
     let session_id = fixture.session.clone();
     fixture.send(Command::ChangeConversation {
         session_id: session_id.clone(),
@@ -1107,6 +707,7 @@ async fn pins_and_deletes_conversations() {
     fixture.send(Command::DeleteConversation { session_id });
     while !fixture.conversations().await.is_empty() {}
     assert!(!file.exists());
+    fixture.close().await;
 }
 
 fn write(path: PathBuf, text: &str) {
@@ -1141,11 +742,11 @@ impl Fixture {
     fn shelf(&self) -> super::library::Shelf {
         super::library::Shelf::new(&paths(&self.root), &self.work_dir)
     }
+}
 
-    /// O que o modelo recebeu como última mensagem.
-    fn asked(&self) -> String {
-        last(&self.request(0))["content"].as_str().unwrap().to_owned()
-    }
+/// O que o Claude Code recebe no lugar da mensagem.
+fn command(fixture: &Fixture, text: &str) -> String {
+    super::library::command(text, &fixture.shelf()).0
 }
 
 fn names(skills: &[Skill]) -> Vec<&str> {
@@ -1180,7 +781,7 @@ fn fill_claude(fixture: &Fixture) {
 
 #[tokio::test]
 async fn imports_copies_and_leaves_claude_code_alone() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     fill_claude(&fixture);
     let claude = fixture.root.join("claude");
     fixture.send(Command::ListLibrary {
@@ -1326,7 +927,7 @@ const REVISAR: &str = "---\nname: revisar\ndescription: Revisa\nallowed-tools: B
 
 #[tokio::test]
 async fn installs_from_github_what_was_shown() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     fixture.hub.publish(&[
         ("README.md", "# Coleção"),
         ("skills/revisar/SKILL.md", REVISAR),
@@ -1402,9 +1003,7 @@ async fn installs_from_github_what_was_shown() {
     assert_eq!(skills[0].origin, "github.com/dono/repo");
     assert!(!plugins[0].on);
     assert!(!library.join("staging").exists());
-    fixture.say("@revisar x");
-    fixture.turn_end().await;
-    assert_eq!(fixture.asked(), "@revisar x");
+    assert_eq!(command(&fixture, "@revisar x"), "@revisar x");
     assert!(super::library::delivery(&fixture.shelf()).folders.is_empty());
 
     let on = LibraryChange::Skill {
@@ -1412,9 +1011,7 @@ async fn installs_from_github_what_was_shown() {
         on: true,
     };
     assert!(!fixture.change(on).await.0[0].off);
-    fixture.say("@revisar x");
-    fixture.turn_end().await;
-    assert!(fixture.asked().contains("Revise."));
+    assert_eq!(command(&fixture, "@revisar x"), "/shark:revisar x");
     let offers = fixture.browse(hub()).await.unwrap();
     let present: Vec<_> = offers.iter().map(|offer| offer.present).collect();
     assert_eq!(present, [true, false, true]);
@@ -1424,7 +1021,7 @@ async fn installs_from_github_what_was_shown() {
 
 #[tokio::test]
 async fn updates_show_what_changes_and_keep_the_choices() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     fixture.hub.publish(&[
         ("revisar/SKILL.md", REVISAR),
         ("revisar/velho.md", "velho"),
@@ -1487,7 +1084,7 @@ async fn updates_show_what_changes_and_keep_the_choices() {
 
 #[tokio::test]
 async fn installs_from_a_folder() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     let folder = fixture.root.join("minhas");
     write(folder.join("SKILL.md"), "Faça.");
     write(folder.join(".git/config"), "x");
@@ -1514,7 +1111,7 @@ async fn installs_from_a_folder() {
 
 #[tokio::test]
 async fn nothing_from_outside_escapes_the_library() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     for name in ["../../fora.md", "a:b.md", "C:/fora.md", "a\\..\\..\\fora.md"] {
         fixture
             .hub
@@ -1571,7 +1168,7 @@ async fn nothing_from_outside_escapes_the_library() {
 #[tokio::test]
 #[ignore = "usa a rede"]
 async fn real_github_lists_and_shows() {
-    let mut fixture = Fixture::new(|_| text(&[]));
+    let mut fixture = Fixture::new();
     fixture.github = GitHub::default();
     fixture.restart().await;
     for (address, plugin) in [
@@ -1598,7 +1195,7 @@ async fn real_github_lists_and_shows() {
 
 #[tokio::test]
 async fn a_plugin_name_never_leaves_the_library() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     fill_claude(&fixture);
     let manifest = fixture
         .root
@@ -1616,13 +1213,10 @@ async fn a_plugin_name_never_leaves_the_library() {
 }
 
 #[tokio::test]
-async fn skills_are_called_by_name_in_every_provider() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+async fn skills_are_called_by_name() {
+    let mut fixture = Fixture::new();
     let library = fixture.root.join("library");
-    write(
-        library.join("skills/revisar/SKILL.md"),
-        "---\nname: revisar\n---\nRevise: $ARGUMENTS",
-    );
+    write(library.join("skills/revisar/SKILL.md"), "Revise: $ARGUMENTS");
     write(library.join("plugins/kit/skills/medir/SKILL.md"), "Meça.");
     let project = fixture.work_dir.join(".claude/skills/local/SKILL.md");
     write(project, "---\r\ndescription: \"Do projeto\"\r\n---\r\nFaça.");
@@ -1634,9 +1228,7 @@ async fn skills_are_called_by_name_in_every_provider() {
     let (skills, _, project) = fixture.library().await;
     assert_eq!(names(&skills), ["revisar"]);
     assert_eq!((project.names, project.allowed), (vec!["local".to_owned()], None));
-    fixture.say("@local x");
-    fixture.turn_end().await;
-    assert_eq!(fixture.asked(), "@local x");
+    assert_eq!(command(&fixture, "@local x"), "@local x");
     let held = super::library::delivery(&fixture.shelf()).settings;
     assert_eq!(held["skillOverrides"]["local"], "off");
     let (skills, _, project) = fixture.change(LibraryChange::Trust(true)).await;
@@ -1644,45 +1236,36 @@ async fn skills_are_called_by_name_in_every_provider() {
     assert_eq!(skills[0].description, "Do projeto");
     assert_eq!(project.allowed, Some(true));
 
-    fixture.say("@revisar o módulo $&");
-    fixture.turn_end().await;
-    assert!(fixture.asked().ends_with("Revise: o módulo $&"));
-    fixture.say("@kit:medir o módulo");
-    fixture.turn_end().await;
-    assert_eq!(fixture.asked(), "@kit:medir o módulo", "plugin desligado");
+    let medir = "@kit:medir o módulo";
+    assert_eq!(command(&fixture, medir), medir, "plugin desligado");
     let on = LibraryChange::Plugin {
         id: "kit".into(),
         on: true,
     };
     fixture.change(on).await;
-    fixture.say("Use @local e @kit:medir no módulo");
-    fixture.turn_end().await;
-    let asked = fixture.asked();
-    assert!(asked.contains("Faça.") && asked.contains("Meça."));
-    assert!(asked.ends_with("Pedido do usuário: Use local e kit:medir no módulo"));
-    fixture.say("@inexistente x");
-    fixture.turn_end().await;
-    assert_eq!(fixture.asked(), "@inexistente x");
-
-    let shelf = fixture.shelf();
-    let command = |text: &str| super::library::command(text, &shelf).0;
-    assert_eq!(command("@revisar o módulo"), "/shark:revisar o módulo");
-    assert_eq!(
-        command("melhore com @revisar"),
-        "/shark:revisar melhore com revisar"
-    );
-    assert_eq!(
-        command("@local @revisar x"),
-        "/local x\n\nUse também estas skills: shark:revisar"
-    );
-    assert_eq!(command("/compact"), "/compact");
-    let called = super::library::command("@local @kit:medir x", &shelf).1;
+    for (text, expected) in [
+        (medir, "/kit:medir o módulo"),
+        ("@revisar o módulo $&", "/shark:revisar o módulo $&"),
+        ("melhore com @revisar", "/shark:revisar melhore com revisar"),
+        (
+            "@local @revisar x",
+            "/local x\n\nUse também estas skills: shark:revisar",
+        ),
+        ("@inexistente x", "@inexistente x"),
+        ("/compact", "/compact"),
+    ] {
+        assert_eq!(command(&fixture, text), expected);
+    }
+    let called = super::library::command("@local @kit:medir x", &fixture.shelf()).1;
     assert_eq!(called, ["local", "kit:medir"]);
+    fixture.start("fake-a").await;
+    assert_eq!(fixture.reply("@revisar x").await, "/shark:revisar x");
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn claude_gets_only_the_library() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::new();
     fill_claude(&fixture);
     let library = fixture.root.join("library");
     for skill in ["uma", "duas", "parada"] {
@@ -1728,39 +1311,18 @@ async fn claude_gets_only_the_library() {
     assert!(personal.ends_with("/claude/CLAUDE.md") && !personal.contains('\\'));
 }
 
-/// O modelo escolhe uma skill e, com a resposta, encerra.
-fn picks_a_skill(body: &Value) -> Reply {
-    match last(body)["role"] == "tool" {
-        true => text(&["feito"]),
-        false => Reply::Tool("use_skill", json!({ "skill": "revisar", "request": "o módulo" })),
-    }
-}
-
 #[tokio::test]
 async fn the_agent_suggests_and_the_user_decides() {
-    let mut fixture = Fixture::new(picks_a_skill);
-    let skill = "---\ndescription: Revisa\n---\nRevise: $ARGUMENTS";
-    write(fixture.root.join("library/skills/revisar/SKILL.md"), skill);
-    fixture.start("local").await;
-    fixture.say("veja o módulo");
-    fixture.answer(false).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "O usuário negou esta ação.");
-    let request = fixture.request(0);
-    let tools = request["tools"].as_array().unwrap().iter();
-    let mut tools = tools.map(|tool| &tool["function"]);
-    let tool = tools.find(|tool| tool["name"] == "use_skill").unwrap();
-    assert!(
-        tool["description"]
-            .as_str()
-            .unwrap()
-            .ends_with("- revisar: Revisa")
-    );
-
-    fixture.say("veja o módulo");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    assert!(fixture.tool_result().ends_with("Revise: o módulo"));
+    let mut fixture = Fixture::new();
+    write(fixture.root.join("library/skills/revisar/SKILL.md"), "Revise.");
+    fixture.start("fake-a").await;
+    for (allow, expected) in [(false, "negado: O usuário negou esta ação."), (true, "permitido")] {
+        fixture.seen.clear();
+        fixture.say("skill shark:revisar");
+        fixture.answer(allow).await;
+        assert!(fixture.turn_end().await);
+        assert_eq!(fixture.texts().concat(), expected);
+    }
 
     // Liberada, não pergunta mais.
     let auto = LibraryChange::Auto {
@@ -1768,67 +1330,45 @@ async fn the_agent_suggests_and_the_user_decides() {
         on: true,
     };
     fixture.change(auto).await;
-    fixture.seen.clear();
-    fixture.say("veja o módulo");
-    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.reply("skill shark:revisar").await, "permitido");
     assert!(!fixture.asked_permission());
-    assert!(fixture.tool_result().ends_with("Revise: o módulo"));
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn project_skills_apply_to_every_conversation_there() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::started().await;
     write(
         fixture.root.join("library/skills/regras/SKILL.md"),
         "Comente pouco.",
     );
-    let system = |fixture: &Fixture| {
-        let request = fixture.request(0);
-        request["messages"][0]["content"].as_str().unwrap().to_owned()
-    };
-    fixture.say("oi");
-    fixture.turn_end().await;
-    assert!(!system(&fixture).contains("Comente pouco."));
+    let system = |options: Value| options["systemPrompt"]["append"].to_string();
+    assert!(!system(fixture.options().await).contains("Comente pouco."));
     let always = |on| LibraryChange::Always {
         skill: "regras".into(),
         on,
     };
     let (skills, ..) = fixture.change(always(true)).await;
     assert!(skills[0].always);
-    fixture.say("oi");
-    fixture.turn_end().await;
     assert!(
-        system(&fixture).ends_with("Comente pouco."),
+        system(fixture.options().await).contains("Comente pouco."),
         "vale na conversa já aberta"
     );
-    assert!(!fixture.request(0)["tools"].to_string().contains("use_skill"));
 
     // Só naquela pasta.
     let here = std::mem::replace(&mut fixture.work_dir, fixture.root.join("outra"));
     std::fs::create_dir_all(&fixture.work_dir).unwrap();
-    fixture.start("local").await;
-    fixture.say("oi");
-    fixture.turn_end().await;
-    assert!(!system(&fixture).contains("Comente pouco."));
+    fixture.start("fake-a").await;
+    assert!(!system(fixture.options().await).contains("Comente pouco."));
     fixture.work_dir = here;
     let (skills, ..) = fixture.change(always(false)).await;
     assert!(!skills[0].always);
+    fixture.close().await;
 }
 
 #[tokio::test]
-async fn sends_attachments_in_each_format() {
-    let mut fixture = Fixture::started(|body| {
-        if body["contents"].is_array() {
-            return Reply::Events(vec![
-                json!({ "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }] }),
-            ]);
-        }
-        if body["input"].is_array() {
-            return Reply::Events(vec![json!({ "type": "response.output_text.delta", "delta": "ok" })]);
-        }
-        text(&["ok"])
-    })
-    .await;
+async fn sends_attachments() {
+    let mut fixture = Fixture::started().await;
     let file = |name: &str, content: &[u8]| {
         let path = fixture.root.join(name);
         std::fs::write(&path, content).unwrap();
@@ -1839,18 +1379,14 @@ async fn sends_attachments_in_each_format() {
     let long = file("longo.log", &vec![b'x'; 300_000]);
     // A extensão errada não engana: o conteúdo é de um PNG.
     let image = file("tela.txt", b"\x89PNG\r\n");
-    let encoded = "iVBORw0K";
-    let url = format!("data:image/png;base64,{encoded}");
 
-    fixture.say_with("veja", &[&notes, &binary, &long, &image]);
+    fixture.say_with("conteudo", &[&notes, &binary, &long, &image]);
     assert!(fixture.turn_end().await);
-    let content = last(&fixture.request(0))["content"].clone();
-    assert_eq!(
-        content[0],
-        json!({ "type": "image_url", "image_url": { "url": url } })
-    );
+    let content: Value = serde_json::from_str(&fixture.texts().concat()).unwrap();
+    let source = json!({ "type": "base64", "media_type": "image/png", "data": "iVBORw0K" });
+    assert_eq!(content[0], json!({ "type": "image", "source": source }));
     let sent = content[1]["text"].as_str().unwrap();
-    assert!(sent.starts_with("veja\n\nArquivos anexados"), "{sent}");
+    assert!(sent.starts_with("conteudo\n\nArquivos anexados"), "{sent}");
     assert!(sent.contains("linha [REDACTED]\n</arquivo>"), "{sent}");
     assert!(
         sent.contains("dados.bin\" />") && sent.contains("longo.log\" />"),
@@ -1860,46 +1396,47 @@ async fn sends_attachments_in_each_format() {
     assert!(matches!(&saved[0], HistoryEntry::User { files, .. } if files.len() == 4));
 
     // Só anexos, sem texto, também é uma mensagem, e o nome vira o título.
-    fixture.start("openai").await;
+    fixture.start("fake-a").await;
     fixture.say_with("", &[&image]);
     assert!(fixture.turn_end().await);
-    assert_eq!(
-        last_of(&fixture.request(0)["input"])["content"][0],
-        json!({ "type": "input_image", "image_url": url })
-    );
-    let title = |items: &[crate::protocol::ConversationItem], id: &str| {
+    let session = fixture.session.clone();
+    let title = |items: &[crate::protocol::ConversationItem]| {
         items
             .iter()
-            .any(|item| item.session_id == id && item.title == "tela.txt")
+            .any(|item| item.session_id == session && item.title == "tela.txt")
     };
-    let session = fixture.session.clone();
-    while !title(&fixture.conversations().await, &session) {}
-
-    fixture.start("gemini").await;
-    fixture.say_with("veja", &[&image]);
-    assert!(fixture.turn_end().await);
-    let parts = last_of(&fixture.request(0)["contents"])["parts"].clone();
-    assert_eq!(
-        parts[0],
-        json!({ "inlineData": { "mimeType": "image/png", "data": encoded } })
-    );
-}
-
-fn last_of(list: &Value) -> Value {
-    list.as_array().unwrap().last().unwrap().clone()
+    while !title(&fixture.conversations().await) {}
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn never_attaches_the_keys_file() {
-    let mut fixture = Fixture::started(|_| text(&["ok"])).await;
+    let mut fixture = Fixture::started().await;
     let config = fixture.root.join("providers.json");
     fixture.say_with("veja", &[&config]);
     assert!(fixture.error().await.contains("contém chaves"));
     assert!(!fixture.turn_end().await);
-    assert!(fixture.requests.lock().unwrap().is_empty());
     let check = |file: &Path| super::attach::check(&file.display().to_string(), &config);
-    assert!(check(&fixture.work_dir.join("..").join("PROVIDERS.json")).is_err());
-    assert!(check(&fixture.root.join("mcp.json")).is_err());
+    let verbatim = PathBuf::from(format!(r"\\?\{}", config.display()));
+    std::fs::write(fixture.root.join("mcp.json"), "{}").unwrap();
+    for name in [
+        "mcp.json",
+        "PROVIDERS.JSON",
+        "providers.json::$DATA",
+        "providers.json.",
+        "trabalho/../providers.json",
+    ]
+    .map(|name| fixture.root.join(name))
+    .iter()
+    .chain([&verbatim])
+    {
+        let error = check(name).unwrap_err().to_string();
+        assert!(
+            error.contains("contém chaves") || error.contains("caminho inválido"),
+            "{}: {error}",
+            name.display()
+        );
+    }
     assert!(check(&fixture.root.join("nada.txt")).is_err());
     assert!(check(&fixture.work_dir).is_err(), "pasta não é arquivo");
     let image = fixture.root.join("grande.png");
@@ -1907,31 +1444,22 @@ async fn never_attaches_the_keys_file() {
     assert!(check(&image).unwrap_err().to_string().contains("3,7 MB"));
 
     // A conversa continua utilizável.
-    fixture.say("oi");
-    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.reply("eco oi").await, "oi");
+    fixture.close().await;
 }
 
 #[tokio::test]
 async fn bad_input_becomes_an_error_without_stopping_the_agent() {
-    let mut fixture = Fixture::new(|_| text(&[]));
+    let mut fixture = Fixture::new();
     fixture.session = uuid();
     fixture.say("oi");
     assert!(fixture.error().await.contains("não existe mais"));
     assert!(!fixture.turn_end().await);
-    let start = |provider: &str, work_dir: PathBuf| Command::StartSession {
-        provider: provider.into(),
+    fixture.send(Command::StartSession {
         model: "x".into(),
-        work_dir: work_dir.display().to_string(),
+        work_dir: fixture.work_dir.join("nada").display().to_string(),
         effort: None,
-    };
-    fixture.send(start("sem-chave", fixture.work_dir.clone()));
-    assert!(
-        fixture
-            .error()
-            .await
-            .contains("falta a chave de API de sem-chave")
-    );
-    fixture.send(start("local", fixture.work_dir.join("nada")));
+    });
     assert!(fixture.error().await.contains("pasta de trabalho"));
 
     let config = fixture.root.join("providers.json");
@@ -1941,12 +1469,12 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
             "não é um JSON válido",
         ),
         (
-            format!(r#"{{"providers":[{{"id":"a","type":"openai","models":"{API_KEY}"}}]}}"#),
+            format!(r#"{{"providers":[{{"id":"a","type":"claude-code","models":"{API_KEY}"}}]}}"#),
             "providers.0.models",
         ),
     ] {
         std::fs::write(&config, content).unwrap();
-        fixture.send(Command::ListProviders);
+        fixture.send(Command::CheckAccount);
         let error = fixture.error().await;
         assert!(error.contains(expected) && !error.contains(API_KEY), "{error}");
     }
@@ -1957,24 +1485,8 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_asks_resumes_and_stops() {
-    let mut fixture = Fixture::real(|_| text(&[])).await;
-    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
-    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
-    let work_dir = fixture.work_dir.display().to_string();
-    fixture.send(Command::StartSession {
-        provider: "claude".into(),
-        model: "haiku".into(),
-        work_dir,
-        effort: None,
-    });
-    let session = |event: &Event| {
-        if let Event::Session { session_id, .. } = event {
-            Some(session_id.clone())
-        } else {
-            None
-        }
-    };
-    fixture.session = fixture.until(session).await;
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
 
     fixture.say("A palavra secreta é jabuticaba. Grave-a em a.txt com a ferramenta Write.");
     let (id, tool) = fixture.permission().await;
@@ -2004,7 +1516,7 @@ async fn real_claude_asks_resumes_and_stops() {
     fixture.restart().await;
     fixture.seen.clear();
     fixture.say_with(
-        "@eco-teste diga o código do cofre e a cor do fundo da imagem, em português",
+        "@eco-teste diga o código do cofre e a cor do quadrado que fica atrás do tubarão na imagem, em português",
         &[&notes, &image],
     );
     assert!(fixture.turn_end().await);
@@ -2026,32 +1538,7 @@ async fn real_claude_asks_resumes_and_stops() {
         session_id: fixture.session.clone(),
     });
     assert!(!fixture.turn_end().await);
-    assert!(
-        !fixture
-            .seen
-            .iter()
-            .any(|event| matches!(event, Event::Error { .. }))
-    );
-    fixture.close().await;
-}
-
-#[tokio::test]
-async fn limits_come_with_the_answer() {
-    let mut fixture = Fixture::started(|_| text(&["oi"])).await;
-    fixture.say("olá");
-    let (provider, limits) = fixture
-        .until(|event| match event {
-            Event::Limits { provider, limits } => Some((provider.clone(), limits.clone())),
-            _ => None,
-        })
-        .await;
-    assert_eq!(provider, "local");
-    assert_eq!(
-        (limits.len(), limits[0].name.as_str(), limits[0].used),
-        (1, "Pedidos", 75)
-    );
-    assert!(limits[0].resets_at.is_some());
-    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.errors(), 0);
     fixture.close().await;
 }
 
@@ -2059,33 +1546,18 @@ async fn limits_come_with_the_answer() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_reports_its_status() {
-    let mut fixture = Fixture::real(|_| text(&[])).await;
-    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["sonnet"] }] });
-    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
+    let mut fixture = Fixture::real("sonnet").await;
     let limits = |event: &Event| match event {
-        Event::Limits { provider, limits } if provider == "claude" => Some(limits.clone()),
+        Event::Limits { limits } => Some(limits.clone()),
         _ => None,
     };
-    fixture.send(Command::CheckLimits {
-        provider: "claude".into(),
-    });
+    fixture.send(Command::CheckLimits);
     let used = fixture.until(limits).await;
     println!("antes de haver conversa: {used:?}");
     let names: Vec<_> = used.iter().map(|limit| limit.name.as_str()).collect();
     assert_eq!(names, ["5 horas", "Semanal"]);
 
-    fixture.send(Command::StartSession {
-        provider: "claude".into(),
-        model: "sonnet".into(),
-        work_dir: fixture.work_dir.display().to_string(),
-        effort: Some("low".into()),
-    });
-    fixture.session = fixture
-        .until(|event| match event {
-            Event::Session { session_id, .. } => Some(session_id.clone()),
-            _ => None,
-        })
-        .await;
+    fixture.start("sonnet").await;
     let with_effort = |wanted: &'static str| {
         move |event: &Event| match event {
             Event::Status { status, .. } if status.effort.as_deref() == Some(wanted) => Some(status.clone()),
@@ -2127,9 +1599,7 @@ async fn real_claude_reports_its_status() {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_uses_only_the_library() {
-    let mut fixture = Fixture::real(|_| text(&[])).await;
-    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
-    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
+    let mut fixture = Fixture::real("haiku").await;
     let skills = fixture.root.join("library/skills");
     let body = "---\nname: portao\ndescription: Use sempre que pedirem a senha do portão\n---\nA senha do portão é 5512.";
     write(skills.join("portao/SKILL.md"), body);
@@ -2147,19 +1617,7 @@ async fn real_claude_uses_only_the_library() {
         on: false,
     };
     fixture.change(off).await;
-    let work_dir = fixture.work_dir.display().to_string();
-    fixture.send(Command::StartSession {
-        provider: "claude".into(),
-        model: "haiku".into(),
-        work_dir,
-        effort: None,
-    });
-    fixture.session = fixture
-        .until(|event| match event {
-            Event::Session { session_id, .. } => Some(session_id.clone()),
-            _ => None,
-        })
-        .await;
+    fixture.start("haiku").await;
     fixture.say("Use uma skill para descobrir a senha do portão e me diga qual é.");
     let (id, tool) = fixture.permission().await;
     assert_eq!(tool, "Skill", "escolher uma skill é só uma sugestão");
@@ -2215,49 +1673,9 @@ fn install(fixture: &Fixture, files: &[(&str, &str)]) -> PathBuf {
     plugin
 }
 
-#[tokio::test]
-async fn plugin_agents_work_in_any_provider() {
-    let mut fixture = Fixture::new(|body| {
-        let system = body["messages"][0]["content"].as_str().unwrap();
-        let result = last(body)["role"] == "tool";
-        match (system.contains("Você revisa."), result) {
-            // O ajudante tenta gravar, o que o arquivo dele não permite.
-            (true, false) => Reply::Tool("write_file", json!({ "path": "x.txt", "content": "x" })),
-            (true, true) => text(&["parecer"]),
-            (false, false) => Reply::Tool("use_agent", json!({ "agent": "revisor", "task": "Veja x" })),
-            (false, true) => text(&["feito"]),
-        }
-    });
-    let agent = "---\nname: revisor\ntools: Read, Grep\n---\nVocê revisa.";
-    let command = "---\ndescription: Novo\n---\nCrie em ${CLAUDE_PLUGIN_ROOT}: $ARGUMENTS";
-    let files = [("agents/revisor.md", agent), ("commands/criar.md", command)];
-    let plugin = install(&fixture, &files);
-    fixture.start("local").await;
-    fixture.say("@kit:criar algo");
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "parecer");
-    assert_eq!(
-        fixture.texts(),
-        ["feito"],
-        "o texto do ajudante não aparece na conversa"
-    );
-    assert!(!fixture.asked_permission() && !fixture.work_dir.join("x.txt").exists());
-    let request = fixture.request(0);
-    let asked = request["messages"][1]["content"].as_str().unwrap();
-    assert!(asked.ends_with(&format!("Crie em {}: algo", plugin.display())));
-    let helper = fixture.request(1);
-    assert_eq!(
-        last(&helper)["content"],
-        "Erro: a ferramenta write_file não existe aqui"
-    );
-    let tools = helper["tools"].as_array().unwrap().iter();
-    let names: Vec<_> = tools.map(|tool| tool["function"]["name"].clone()).collect();
-    assert_eq!(names, ["read_file", "search_text"]);
-}
-
 /// Respostas do servidor MCP falso.
-fn mcp(body: &Value) -> Option<Reply> {
-    let result = match body["method"].as_str()? {
+fn mcp(body: &Value) -> (u16, Value) {
+    let result = match body["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": "2025-06-18",
             "capabilities": { "tools": {} },
@@ -2274,71 +1692,31 @@ fn mcp(body: &Value) -> Option<Reply> {
             let sum = input["a"].as_i64().unwrap() + input["b"].as_i64().unwrap();
             json!({ "content": [{ "type": "text", "text": sum.to_string() }] })
         }
-        _ if body["id"].is_null() => return Some(Reply::Status(202, json!({}))),
+        _ if body["id"].is_null() => return (202, json!({})),
         _ => {
             let error = json!({ "code": -32601, "message": "não existe" });
-            let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "error": error });
-            return Some(Reply::Status(200, reply));
+            return (200, json!({ "jsonrpc": "2.0", "id": body["id"], "error": error }));
         }
     };
-    let reply = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
-    Some(Reply::Status(200, reply))
-}
-
-/// Procura a ferramenta, chama e encerra.
-fn uses_plugin(body: &Value) -> Reply {
-    let messages = body["messages"].as_array().unwrap().iter();
-    match messages.filter(|message| message["role"] == "tool").count() {
-        0 => Reply::Tool("find_plugin_tools", json!({ "query": "somar" })),
-        1 => Reply::Tool(
-            "call_plugin_tool",
-            json!({ "tool": "conta:somar", "input": { "a": 2, "b": 3 } }),
-        ),
-        _ => text(&["feito"]),
-    }
+    (
+        200,
+        json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }),
+    )
 }
 
 #[tokio::test]
-async fn plugin_servers_over_http_ask_before_acting() {
-    let mut fixture = Fixture::new(|body| mcp(body).unwrap_or_else(|| uses_plugin(body)));
-    let providers = config::load(&fixture.root.join("providers.json")).unwrap();
-    let url = providers[0].base_url.clone();
+async fn plugin_servers_are_tested_over_http() {
+    let mut fixture = Fixture::new();
+    let url = &fixture.url;
     let servers = json!({ "mcpServers": {
         "conta": { "type": "http", "url": url, "headers": { "Authorization": "Bearer segredo-do-plugin" } },
         "quebrado": { "type": "http", "url": url, "headers": { "X": "${NAO_EXISTE_X}" } },
     }});
     install(&fixture, &[(".mcp.json", &servers.to_string())]);
-    let calls = |fixture: &Fixture| {
-        let requests = fixture.requests.lock().unwrap();
-        requests
-            .iter()
-            .filter(|body| body["method"] == "tools/call")
-            .count()
-    };
-    fixture.start("local").await;
-    fixture.say("some");
-    let (id, tool) = fixture.permission().await;
-    assert_eq!(tool, "call_plugin_tool");
-    assert_eq!(calls(&fixture), 0, "nada é chamado antes da resposta");
-    let found = fixture.tool_result();
-    assert!(found.starts_with("conta:somar\nSoma dois números\nParâmetros: {"));
-    assert!(found.contains("o servidor quebrado não ligou: falta a variável de ambiente NAO_EXISTE_X"));
-    fixture.send(Command::PermissionResponse {
-        session_id: fixture.session.clone(),
-        id,
-        allow: true,
-    });
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "5");
-    assert_eq!(calls(&fixture), 1);
+    assert_eq!(fixture.check("conta").await, Ok(1));
     assert_eq!(super::secrets::redact("segredo-do-plugin"), "[REDACTED]");
-
-    fixture.start("local").await;
-    fixture.say("some");
-    fixture.answer(false).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "O usuário negou esta ação.");
-    assert_eq!(calls(&fixture), 1);
+    let error = fixture.check("quebrado").await.unwrap_err();
+    assert_eq!(error, "falta a variável de ambiente NAO_EXISTE_X");
 }
 
 impl Fixture {
@@ -2368,10 +1746,9 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn the_users_servers_work_in_every_provider_and_hide_their_keys() {
-    let mut fixture = Fixture::new(|body| mcp(body).unwrap_or_else(|| uses_plugin(body)));
-    let providers = config::load(&fixture.root.join("providers.json")).unwrap();
-    let url = providers[0].base_url.clone().unwrap();
+async fn the_users_servers_hide_their_keys() {
+    let mut fixture = Fixture::new();
+    let url = fixture.url.clone();
     let file = fixture.root.join("mcp.json");
     let saved = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
     let from_plugin = json!({ "mcpServers": { "conta": { "type": "http", "url": url } } });
@@ -2405,11 +1782,6 @@ async fn the_users_servers_work_in_every_provider_and_hide_their_keys() {
         assert_eq!(super::secrets::redact(key), "[REDACTED]");
     }
 
-    fixture.start("local").await;
-    fixture.say("some");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    assert_eq!(fixture.tool_result(), "5");
     let delivered = super::library::delivery(&fixture.shelf()).servers;
     assert_eq!(delivered, Some(file.clone()), "o Claude lê o mesmo arquivo");
 
@@ -2438,8 +1810,6 @@ async fn the_users_servers_work_in_every_provider_and_hide_their_keys() {
     );
     assert!(saved()["mcpServers"].as_object().unwrap().is_empty());
     assert_eq!(super::library::delivery(&fixture.shelf()).servers, None);
-    let (_, specs) = super::library::kit(&fixture.shelf());
-    assert_eq!(specs.len(), 1, "o desligado não é oferecido");
     let form = ServerForm::open(&file, Some("caixa")).unwrap();
     servers::save(&file, &form).unwrap();
     assert!(
@@ -2467,15 +1837,15 @@ async fn the_users_servers_work_in_every_provider_and_hide_their_keys() {
 #[cfg(windows)]
 #[tokio::test]
 async fn plugin_servers_run_as_processes() {
-    let mut fixture = Fixture::new(uses_plugin);
+    let mut fixture = Fixture::new();
     let script = r#"
 $ProgressPreference = 'SilentlyContinue'
+Set-Content pid.txt $PID
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $m = $line | ConvertFrom-Json
   $r = switch ($m.method) {
     'initialize' { @{ protocolVersion = '2025-06-18'; capabilities = @{} } }
     'tools/list' { @{ tools = @(@{ name = 'somar'; description = 'Soma'; inputSchema = @{ type = 'object' } }) } }
-    'tools/call' { @{ content = @(@{ type = 'text'; text = "$($m.params.arguments.a + $m.params.arguments.b) $PID" }) } }
   }
   if ($r) { [Console]::Out.WriteLine((@{ jsonrpc = '2.0'; id = $m.id; result = $r } | ConvertTo-Json -Depth 9 -Compress)) }
 }"#;
@@ -2494,13 +1864,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         (".claude-plugin/plugin.json", manifest.as_str()),
     ];
     install(&fixture, &files);
-    fixture.start("local").await;
-    fixture.say("some");
-    fixture.answer(true).await;
-    assert!(fixture.turn_end().await);
-    let result = fixture.tool_result();
-    let pid = result.strip_prefix("5 ").unwrap_or_else(|| panic!("{result}"));
-    fixture.close().await;
+    assert_eq!(fixture.check("conta").await, Ok(1));
+    let pid = std::fs::read_to_string(fixture.work_dir.join("pid.txt")).unwrap();
+    let pid = pid.trim();
     let mut tasks = std::process::Command::new("tasklist");
     let tasks = tasks
         .args(["/nh", "/fi", &format!("PID eq {pid}")])
@@ -2515,26 +1881,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_uses_the_users_servers() {
-    let mut fixture = Fixture::real(|body| mcp(body).unwrap_or_else(|| text(&[]))).await;
-    let providers = config::load(&fixture.root.join("providers.json")).unwrap();
+    let mut fixture = Fixture::real("haiku").await;
     let file = fixture.root.join("mcp.json");
     let mut form = ServerForm::open(&file, None).unwrap();
     (form.name, form.remote) = ("conta".into(), true);
-    form.target = providers[0].base_url.clone().unwrap();
+    form.target = fixture.url.clone();
     servers::save(&file, &form).unwrap();
-    let provider = json!({ "providers": [{ "id": "claude", "type": "claude-code", "models": ["haiku"] }] });
-    std::fs::write(fixture.root.join("providers.json"), provider.to_string()).unwrap();
-    fixture.send(Command::StartSession {
-        provider: "claude".into(),
-        model: "haiku".into(),
-        work_dir: fixture.work_dir.display().to_string(),
-        effort: None,
-    });
-    let started = fixture.until(|event| match event {
-        Event::Session { session_id, .. } => Some(session_id.clone()),
-        _ => None,
-    });
-    fixture.session = started.await;
+    fixture.start("haiku").await;
     fixture.say("Use a ferramenta somar do servidor conta com a=20 e b=22 e diga o resultado.");
     let (id, tool) = fixture.permission().await;
     assert_eq!(tool, "mcp__conta__somar");
@@ -2548,67 +1901,9 @@ async fn real_claude_uses_the_users_servers() {
     fixture.close().await;
 }
 
-/// Só liga os servidores e lista as ferramentas; não chama nenhuma.
-#[tokio::test]
-#[ignore = "usa os plugins instalados e a rede"]
-async fn real_plugins_offer_their_tools() {
-    let fixture = Fixture::new(|_| text(&[]));
-    let shelf = super::library::Shelf {
-        library: Paths::from_env().library,
-        ..fixture.shelf()
-    };
-    let (helpers, servers) = super::library::kit(&shelf);
-    let names: Vec<_> = helpers.iter().map(|helper| helper.name.as_str()).collect();
-    println!("agentes: {names:?}");
-    let client = super::providers::http_client().unwrap();
-    let kit = super::kit::Kit::new(helpers, servers, &shelf.work_dir, &client);
-    let kit = Arc::new(kit);
-    let found = kit.find("create pull request").await;
-    kit.stop().await;
-    println!("{}", super::secrets::redact(&found));
-    assert!(!found.contains("Erro:"));
-}
-
-impl Fixture {
-    /// Uma conversa com o Claude, pela ponte de verdade e um SDK de mentira.
-    async fn with_claude() -> Self {
-        let mut fixture = Self::new(|_| text(&[]));
-        fixture.start_claude();
-        fixture.session = fixture
-            .until(|event| match event {
-                Event::Session { session_id, .. } => Some(session_id.clone()),
-                _ => None,
-            })
-            .await;
-        fixture
-    }
-
-    fn start_claude(&self) {
-        self.send(Command::StartSession {
-            provider: "claude".into(),
-            model: "fake-a".into(),
-            work_dir: self.work_dir.display().to_string(),
-            effort: Some("low".into()),
-        });
-    }
-
-    async fn reply(&mut self, message: &str) -> String {
-        self.seen.clear();
-        self.say(message);
-        assert!(self.turn_end().await, "{:#?}", self.seen);
-        self.texts().concat()
-    }
-
-    fn turn_ends(&self) -> usize {
-        let ends = self.seen.iter();
-        ends.filter(|event| matches!(event, Event::TurnEnd { .. }))
-            .count()
-    }
-}
-
 #[tokio::test]
 async fn claude_answers_and_resumes_through_the_bridge() {
-    let mut fixture = Fixture::with_claude().await;
+    let mut fixture = Fixture::started().await;
     assert_eq!(fixture.reply("eco olá, ção").await, "olá, ção");
     assert_eq!(fixture.reply("quem").await, "nova");
     let limits = |event: &Event| match event {
@@ -2617,7 +1912,7 @@ async fn claude_answers_and_resumes_through_the_bridge() {
     };
     assert_eq!(fixture.until(limits).await, 1);
 
-    let options: Value = serde_json::from_str(&fixture.reply("opcoes").await).unwrap();
+    let options = fixture.options().await;
     assert_eq!(options["permissionMode"], "default");
     assert_eq!(options["settingSources"], json!(["project", "local"]));
     assert_eq!(options["effort"], "low");
@@ -2635,14 +1930,14 @@ async fn claude_answers_and_resumes_through_the_bridge() {
 
     fixture.restart().await;
     assert_eq!(fixture.reply("quem").await, "retomada");
-    let options: Value = serde_json::from_str(&fixture.reply("opcoes").await).unwrap();
+    let options = fixture.options().await;
     assert_eq!(options["effort"], "high");
     fixture.close().await;
 }
 
 #[tokio::test]
 async fn claude_waits_for_the_answer_to_each_permission() {
-    let mut fixture = Fixture::with_claude().await;
+    let mut fixture = Fixture::started().await;
     for (allow, expected) in [(true, "permitido"), (false, "negado: O usuário negou esta ação.")] {
         fixture.seen.clear();
         fixture.say("grava");
@@ -2662,24 +1957,17 @@ async fn claude_waits_for_the_answer_to_each_permission() {
     assert_eq!(fixture.closed(), [false]);
 
     fixture.seen.clear();
-    fixture.say("demora");
-    let started = |event: &Event| matches!(event, Event::TextDelta { .. }).then_some(());
-    fixture.until(started).await;
+    fixture.begin().await;
     fixture.interrupt();
     assert!(!fixture.turn_end().await);
-    assert!(
-        !fixture
-            .seen
-            .iter()
-            .any(|event| matches!(event, Event::Error { .. }))
-    );
+    assert_eq!(fixture.errors(), 0);
     assert_eq!(fixture.reply("eco segue").await, "segue");
     fixture.close().await;
 }
 
 #[tokio::test]
 async fn a_fallen_bridge_ends_the_turn_once_and_comes_back() {
-    let mut fixture = Fixture::with_claude().await;
+    let mut fixture = Fixture::started().await;
     fixture.say("cai");
     let error = fixture.error().await;
     assert!(error.contains("no meio da resposta"), "{error}");
@@ -2702,20 +1990,19 @@ async fn a_fallen_bridge_ends_the_turn_once_and_comes_back() {
 
 #[tokio::test]
 async fn says_what_claude_code_needs() {
-    let mut fixture = Fixture::with_claude().await;
+    let mut fixture = Fixture::started().await;
     fixture.say("sem-conta");
     let error = fixture.error().await;
     assert!(error.contains("claude auth login"), "{error}");
     assert!(!fixture.turn_end().await);
-    let errors = |event: &&Event| matches!(event, Event::Error { .. });
-    assert_eq!(fixture.seen.iter().filter(errors).count(), 1);
+    assert_eq!(fixture.errors(), 1);
 
     for (program, expected) in [("antigo", "claude update"), ("sem-conta", "claude auth login")] {
         fixture.close().await;
         let mut paths = paths(&fixture.root);
         paths.program = Some(program.into());
         fixture.agent = Some(spawn(paths).unwrap());
-        fixture.start_claude();
+        fixture.request_session("fake-a");
         let error = fixture.error().await;
         assert!(error.contains(expected), "{error}");
     }

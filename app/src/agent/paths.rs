@@ -1,4 +1,4 @@
-//! Resolve os caminhos pedidos pelo modelo e diz se estão na pasta de trabalho.
+//! Resolve caminhos de arquivos e protege os que têm chaves.
 
 use super::config::servers_file;
 use super::disk::temporary;
@@ -6,12 +6,6 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
-
-pub struct Resolved {
-    pub path: PathBuf,
-    /// Fora da pasta de trabalho: até a leitura exige permissão.
-    pub outside: bool,
-}
 
 /// Os arquivos com chaves: o providers.json e o mcp.json, ao lado dele, e a cópia que existe
 /// enquanto cada um é gravado.
@@ -53,21 +47,6 @@ pub fn is_remote(path: &Path) -> bool {
     }
 }
 
-fn is_inside(root: &Path, path: &Path) -> bool {
-    let (root, path) = (key(root), key(path));
-    path.strip_prefix(&root)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
-}
-
-/// O acesso exige permissão? Não toca na rede para descobrir.
-pub fn needs_permission(work_dir: &Path, input: &str, providers: &Path) -> Result<bool> {
-    let absolute = absolute(work_dir, input)?;
-    if is_remote(&absolute) && !is_inside(&std::path::absolute(work_dir)?, &absolute) {
-        return Ok(true);
-    }
-    Ok(resolve(work_dir, input, providers)?.outside)
-}
-
 fn absolute(work_dir: &Path, input: &str) -> Result<PathBuf> {
     let absolute = std::path::absolute(work_dir.join(input))?;
     let suspicious = absolute.components().any(|part| match part {
@@ -82,14 +61,13 @@ fn absolute(work_dir: &Path, input: &str) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-/// Só depois da permissão, quando `needs_permission` pedir uma.
-pub fn resolve(work_dir: &Path, input: &str, providers: &Path) -> Result<Resolved> {
+/// O caminho real de um arquivo que o app vai abrir; nunca o de um com chaves.
+pub fn resolve(work_dir: &Path, input: &str, providers: &Path) -> Result<PathBuf> {
     let path = canonical(&absolute(work_dir, input)?)?;
     if Protected::new(providers)?.has(&path) {
         bail!("o arquivo de configuração do SharkAgent contém chaves e não pode ser acessado");
     }
-    let outside = !is_inside(&canonical(work_dir)?, &path);
-    Ok(Resolved { path, outside })
+    Ok(path)
 }
 
 /// Caminho real, resolvendo links mesmo quando o final ainda não existe.
@@ -141,25 +119,18 @@ pub fn key(path: &Path) -> String {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     #[test]
-    fn a_network_address_asks_before_it_is_touched() {
-        let work_dir = std::env::temp_dir();
-        let providers = work_dir.join("SharkAgent").join("providers.json");
-        let started = Instant::now();
-        // Endereço reservado a exemplos: ninguém responde, e procurá-lo levaria segundos.
-        for input in [
+    fn only_the_text_tells_a_network_address() {
+        for path in [
             r"\\192.0.2.1\pasta\a.txt",
             "//192.0.2.1/pasta/a.txt",
             r"\\?\UNC\192.0.2.1\pasta\a.txt",
             r"\\.\UNC\192.0.2.1\pasta\a.txt",
         ] {
-            assert!(needs_permission(&work_dir, input, &providers).unwrap(), "{input}");
+            assert!(is_remote(Path::new(path)), "{path}");
         }
-        assert!(started.elapsed() < Duration::from_secs(1), "tocou na rede");
-        assert!(!needs_permission(&work_dir, "a.txt", &providers).unwrap());
-        assert!(needs_permission(&work_dir, r"C:\Windows\win.ini", &providers).unwrap());
+        assert!(!is_remote(Path::new("a.txt")) && !is_remote(Path::new(r"C:\a.txt")));
     }
 
     #[test]

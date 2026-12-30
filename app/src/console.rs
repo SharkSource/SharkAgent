@@ -2,7 +2,7 @@
 
 use crate::action::{self, Action};
 use crate::diff::Kind;
-use crate::protocol::{Command, Event, Provider};
+use crate::protocol::{Command, Event};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -10,15 +10,14 @@ use tokio::sync::mpsc;
 
 const HELP: &str = "\
 Comandos:
-  /provedores            lista provedores e modelos
-  /usar <id> [modelo]    inicia uma sessão com outro provedor ou modelo
-  /parar                 interrompe a resposta atual
-  /sair                  encerra
+  /modelos          lista os modelos
+  /usar <modelo>    inicia uma sessão com outro modelo
+  /parar            interrompe a resposta atual
+  /sair             encerra
 Qualquer outro texto é enviado ao agente.";
 
 pub struct Options {
     pub work_dir: String,
-    pub provider: Option<String>,
     pub model: Option<String>,
 }
 
@@ -34,7 +33,7 @@ enum State {
 struct Console {
     tx: mpsc::UnboundedSender<Command>,
     options: Options,
-    providers: Vec<Provider>,
+    models: Vec<String>,
     state: State,
     in_turn: bool,
     /// Conversa em uso; vazia até a primeira sessão.
@@ -54,7 +53,7 @@ pub async fn run(
     let mut console = Console {
         tx,
         options,
-        providers: Vec::new(),
+        models: Vec::new(),
         state: State::Waiting,
         in_turn: false,
         session_id: String::new(),
@@ -130,9 +129,8 @@ impl Console {
         };
     }
 
-    fn start(&mut self, provider: String, model: String) {
+    fn start(&mut self, model: String) {
         self.send(Command::StartSession {
-            provider,
             model,
             work_dir: self.options.work_dir.clone(),
             effort: None,
@@ -164,14 +162,14 @@ impl Console {
                 println!("{HELP}");
                 self.idle();
             }
-            Some("/provedores") => {
-                self.send(Command::ListProviders);
+            Some("/modelos") => {
+                self.send(Command::CheckAccount);
                 self.state = State::Waiting;
             }
             Some("/usar") => match words.next() {
-                Some(id) => self.choose(Some(id.to_owned()), words.next().map(str::to_owned)),
+                Some(model) => self.start(model.to_owned()),
                 None => {
-                    println!("Uso: /usar <id> [modelo]");
+                    println!("Uso: /usar <modelo>");
                     self.idle();
                 }
             },
@@ -181,7 +179,7 @@ impl Console {
             }
             Some(_) => {
                 if self.session_id.is_empty() {
-                    println!("Nenhuma sessão ativa. Use /usar <id> [modelo].");
+                    println!("Nenhuma sessão ativa. Use /usar <modelo>.");
                     self.idle();
                     return true;
                 }
@@ -198,54 +196,25 @@ impl Console {
         true
     }
 
-    /// Sem id, usa o primeiro provedor com modelos; sem modelo, o primeiro dele.
-    fn choose(&mut self, id: Option<String>, model: Option<String>) {
-        let provider = match &id {
-            Some(id) => self.providers.iter().find(|p| p.id == *id),
-            None => self.providers.iter().find(|p| !p.models.is_empty()),
-        };
-        let model = model.or_else(|| Some(provider?.models.first()?.id.clone()));
-        match (provider, model) {
-            (Some(provider), Some(model)) => self.start(provider.id.clone(), model),
-            (None, _) if id.is_some() => {
-                println!("Provedor não encontrado. Veja /provedores.");
-                self.idle();
-            }
-            _ => {
-                println!("Nenhum modelo disponível; confira providers.json.");
-                self.idle();
-            }
-        }
-    }
-
     fn event(&mut self, event: Event) {
         match event {
-            Event::Ready => self.send(Command::ListProviders),
-            Event::Providers { items } => {
-                for provider in &items {
-                    let models = if provider.models.is_empty() {
-                        "(nenhum modelo disponível)".to_owned()
-                    } else {
-                        let ids = provider.models.iter().map(|model| model.id.as_str());
-                        ids.collect::<Vec<_>>().join(", ")
-                    };
-                    println!("  {} [{}]: {models}", provider.name, provider.id);
+            Event::Ready => self.send(Command::CheckAccount),
+            Event::Account { account } => {
+                let ids = account.models.into_iter().map(|model| model.id);
+                let first = self.models.is_empty();
+                self.models = ids.collect();
+                match &account.problem {
+                    Some(problem) => println!("Claude indisponível: {problem}"),
+                    None => println!("Modelos: {}", self.models.join(", ")),
                 }
-                let first = self.providers.is_empty();
-                self.providers = items;
-                if first {
-                    let (provider, model) = (self.options.provider.take(), self.options.model.take());
-                    self.choose(provider, model);
-                } else {
-                    self.idle();
+                let model = self.options.model.take().or(self.models.first().cloned());
+                match model.filter(|_| first && account.problem.is_none()) {
+                    Some(model) => self.start(model),
+                    None => self.idle(),
                 }
             }
-            Event::Session {
-                session_id,
-                provider,
-                model,
-            } => {
-                println!("[sessão {session_id}: {provider} / {model}]");
+            Event::Session { session_id, model } => {
+                println!("[sessão {session_id}: {model}]");
                 self.session_id = session_id;
                 // O Claude reenvia `session` no primeiro turno, já ocupado: nesse
                 // caso quem devolve o prompt é o turn_end.

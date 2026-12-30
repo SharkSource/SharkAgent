@@ -326,7 +326,7 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
                 .tooltip(&plugin.description),
         )
     });
-    let intro = "Pacotes de skills, agentes e servidores MCP. Ligado aqui, um plugin vale em todos os provedores. Automações (hooks) e suporte a linguagens (LSP) só funcionam no Claude";
+    let intro = "Pacotes de skills, agentes e servidores MCP.";
     page(palette, intro, EMPTY, rows.collect())
 }
 
@@ -348,7 +348,7 @@ pub fn servers(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
             )
         }));
     }
-    let intro = "Programas e serviços que dão ferramentas ao agente, como acesso a um banco de dados. Ligado aqui, um servidor vale em todos os provedores, e cada uso pede a sua permissão";
+    let intro = "Programas e serviços que dão ferramentas ao agente, como acesso a um banco de dados. Cada uso pede a sua permissão";
     let empty = "Nenhum servidor. Adicione um pelo comando que o inicia ou pelo endereço dele";
     page(palette, intro, empty, rows)
 }
@@ -491,7 +491,7 @@ pub fn import_form(form: &ImportForm, palette: &Palette, context: &ViewContext<C
     ))
 }
 
-/// O que o plugin oferece a qualquer provedor.
+/// O que o plugin oferece.
 fn parts(plugin: &Plugin) -> String {
     let count = |count: usize, one: &str, many: &str| match count {
         0 => None,

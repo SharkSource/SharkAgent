@@ -1,24 +1,21 @@
-//! O agente: fala com os provedores, roda as ferramentas e guarda as conversas.
+//! O agente: conduz o Claude Code e guarda as conversas.
 //! A interface conversa com ele só pelos canais, com as mensagens de `protocol`.
 
-mod adapter;
 pub mod attach;
 mod bridge;
 mod claude;
 mod collection;
 pub mod config;
 pub mod disk;
-mod generic;
+mod events;
 mod host;
+mod http;
 mod incoming;
-mod kit;
 mod library;
 pub mod log;
 mod mcp;
-mod models;
 pub mod paths;
 mod protect;
-mod providers;
 mod secrets;
 pub mod servers;
 mod shell;
@@ -26,7 +23,6 @@ mod source;
 mod store;
 #[cfg(test)]
 mod tests;
-mod tools;
 mod tree;
 
 use crate::protocol::{Command, Event};
@@ -62,7 +58,7 @@ impl Handle {
 
 /// Precisa rodar dentro de um runtime tokio.
 pub fn spawn(paths: Paths) -> Result<Agent> {
-    let client = providers::http_client()?;
+    let client = http::client()?;
     let (tx, commands) = mpsc::unbounded_channel();
     let (events, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());

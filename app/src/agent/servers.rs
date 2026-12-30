@@ -1,6 +1,6 @@
 //! Servidores MCP que o usuário adicionou, no `mcp.json`, ao lado do providers.json. O
 //! formato é o do Claude Code, que lê este mesmo arquivo; os desligados ficam em um campo
-//! que ele ignora. Como nos provedores, a janela grava por aqui, sem passar as chaves pelos
+//! que ele ignora. Como a chave de API, a janela grava por aqui, sem passar as chaves pelos
 //! canais de mensagens, e os erros nunca citam o conteúdo.
 
 use super::config::is_valid_url;

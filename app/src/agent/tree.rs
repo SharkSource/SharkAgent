@@ -167,5 +167,31 @@ mod windows {
             assert!(!ended(&mut child).await);
             child.kill().await.unwrap();
         }
+
+        /// O neto continua vivo se só o filho for encerrado.
+        #[tokio::test]
+        async fn ending_the_group_reaches_the_grandchildren() {
+            let folder = std::env::temp_dir().join(format!("sharkagent-arvore-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let script = "Start-Process -WindowStyle Hidden powershell.exe -ArgumentList '-NoProfile','-Command','while (1) { Add-Content vivo.txt 1; Start-Sleep -Milliseconds 50 }'; Start-Sleep 60";
+            let mut command = crate::agent::shell::hidden("powershell.exe");
+            command
+                .args(["-NoProfile", "-Command", script])
+                .current_dir(&folder);
+            let mut child = command.spawn().unwrap();
+            let tree = Tree::of(&child);
+            let alive = folder.join("vivo.txt");
+            let size = || std::fs::metadata(&alive).map_or(0, |data| data.len());
+            while size() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            drop(tree);
+            child.wait().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let before = size();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(size(), before, "o neto continuou trabalhando");
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
     }
 }

@@ -11,12 +11,15 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+/// Vai em `ConversationItem::provider`.
+pub const CLAUDE: &str = "claude";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     #[serde(flatten)]
     pub item: ConversationItem,
     pub entries: Vec<HistoryEntry>,
-    /// O que o adaptador precisa para retomar; veja `AgentAdapter::snapshot`.
+    /// O que é preciso para retomar; veja `Claude::snapshot`.
     #[serde(default)]
     pub state: Value,
     #[serde(default)]
@@ -51,6 +54,12 @@ impl Store {
             .context("esta conversa não existe mais ou está corrompida")?;
         // O nome do arquivo é quem manda: é com ele que a conversa será gravada.
         conversation.item.session_id = id.to_owned();
+        // Os outros provedores da versão 1.x guardavam aqui a lista de mensagens.
+        conversation.item.old = match &conversation.state {
+            Value::Array(_) => true,
+            Value::Null => conversation.item.provider != CLAUDE,
+            _ => false,
+        };
         Ok(conversation)
     }
 

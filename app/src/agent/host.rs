@@ -1,14 +1,15 @@
 //! Cuida das conversas: quais existem em disco, quais têm uma sessão viva e para
 //! qual delas vai cada mensagem.
 
-use super::adapter::{AgentAdapter, AgentEvent, Cancel, SessionConfig, uuid};
 use super::attach::Attachments;
 use super::bridge::Link;
+use super::claude::{self, Claude, SessionConfig};
 use super::config::{self, Paths};
+use super::events::{AgentEvent, Cancel, uuid};
 use super::log::log;
 use super::secrets::redact_event;
-use super::store::{Conversation, Store};
-use super::{attach, collection, incoming, library, mcp, providers, servers};
+use super::store::{CLAUDE, Conversation, Store};
+use super::{attach, collection, incoming, library, mcp, servers};
 use crate::protocol::{
     Command, ConversationItem, Event, HistoryEntry, ItemChange, ReviewItem, Status, step_of,
 };
@@ -27,7 +28,7 @@ const MAX_TITLE: usize = 60;
 /// Conversa com um agente pronto para responder.
 struct Session {
     conversation: Mutex<Conversation>,
-    adapter: OnceLock<Arc<dyn AgentAdapter>>,
+    agent: OnceLock<Arc<Claude>>,
     busy: AtomicBool,
     /// A biblioteca mudou no meio de uma resposta; o agente é refeito ao fim dela.
     stale: AtomicBool,
@@ -42,8 +43,8 @@ impl Session {
         self.conversation.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn adapter(&self) -> &Arc<dyn AgentAdapter> {
-        self.adapter
+    fn agent(&self) -> &Arc<Claude> {
+        self.agent
             .get()
             .expect("definido antes de a sessão ficar visível")
     }
@@ -196,7 +197,6 @@ pub async fn serve(
     let host = Host {
         outlet: outlet.clone(),
         paths: paths.clone(),
-        client: client.clone(),
         link: Arc::clone(&link),
         store: Store::new(paths.conversations.clone()),
         live: Arc::clone(&live),
@@ -214,13 +214,8 @@ pub async fn serve(
         };
         match command {
             None => break,
-            Some(Command::ListProviders) => {
-                tokio::spawn(list_providers(
-                    paths.clone(),
-                    client.clone(),
-                    Arc::clone(&link),
-                    outlet.clone(),
-                ));
+            Some(Command::CheckAccount) => {
+                tokio::spawn(check_account(paths.clone(), Arc::clone(&link), outlet.clone()));
             }
             Some(Command::ListLibrary { work_dir }) => {
                 let (outlet, paths) = (outlet.clone(), paths.clone());
@@ -256,13 +251,8 @@ pub async fn serve(
                     check.abort();
                 }
             }
-            Some(Command::CheckLimits { provider }) => {
-                tokio::spawn(check_limits(
-                    paths.clone(),
-                    provider,
-                    Arc::clone(&link),
-                    outlet.clone(),
-                ));
+            Some(Command::CheckLimits) => {
+                tokio::spawn(check_limits(paths.clone(), Arc::clone(&link), outlet.clone()));
             }
             Some(Command::PermissionResponse {
                 session_id,
@@ -270,7 +260,7 @@ pub async fn serve(
                 allow,
             }) => {
                 if let Some(session) = find(&live, &session_id) {
-                    session.adapter().respond_permission(&id, allow);
+                    session.agent().respond_permission(&id, allow);
                 }
             }
             Some(Command::UserMessage {
@@ -294,7 +284,7 @@ pub async fn serve(
                     stop.send_replace(true);
                 }
                 if let Some(session) = find(&live, &session_id) {
-                    session.adapter().interrupt();
+                    session.agent().interrupt();
                 }
             }
             Some(command) => _ = jobs.send(Job::Command(command)),
@@ -327,48 +317,33 @@ async fn check_server(mut shelf: library::Shelf, name: String, client: Client, o
         let spec = library::server(&shelf, &name).context("este servidor não existe mais")?;
         let server = mcp::Server::connect(&spec, &shelf.work_dir, &client).await?;
         server.stop().await;
-        anyhow::Ok(server.tools.len())
+        anyhow::Ok(server.tools)
     };
     let result = check.await.map_err(|error| format!("{error:#}"));
     outlet.send(Event::ServerChecked { name, result });
 }
 
 /// Sem resposta, a tela só não mostra o uso; não é um erro para interromper o usuário.
-async fn check_limits(paths: Paths, id: String, link: Arc<Link>, outlet: Outlet) {
-    let check = async {
-        let providers = config::load(&paths.providers)?;
-        let provider = providers.iter().find(|provider| provider.id == id);
-        providers::limits(provider.context("provedor removido")?, &paths, &link).await
-    };
+async fn check_limits(paths: Paths, link: Arc<Link>, outlet: Outlet) {
+    let check = async { claude::limits(&config::load(&paths.providers)?, &paths, &link).await };
     match check.await {
-        Ok(limits) => outlet.send(Event::Limits { provider: id, limits }),
-        Err(error) => log(format!("uso do plano indisponível: {error:#}")),
+        Ok(limits) => outlet.send(Event::Limits { limits }),
+        Err(error) => log(format!("limites do plano não informados: {error:#}")),
     }
 }
 
-async fn list_providers(paths: Paths, client: Client, link: Arc<Link>, outlet: Outlet) {
-    let list = match config::load(&paths.providers) {
-        Ok(list) => list,
-        Err(error) => return outlet.error(&error),
-    };
-    let tasks: Vec<_> = list
-        .into_iter()
-        .map(|provider| {
-            let (paths, client, link) = (paths.clone(), client.clone(), Arc::clone(&link));
-            tokio::spawn(providers::describe(provider, paths, client, link))
-        })
-        .collect();
-    let mut items = Vec::new();
-    for task in tasks {
-        items.extend(task.await);
+async fn check_account(paths: Paths, link: Arc<Link>, outlet: Outlet) {
+    match config::load(&paths.providers) {
+        Ok(account) => outlet.send(Event::Account {
+            account: claude::describe(&account, &paths, &link).await,
+        }),
+        Err(error) => outlet.error(&error),
     }
-    outlet.send(Event::Providers { items });
 }
 
 struct Host {
     outlet: Outlet,
     paths: Paths,
-    client: Client,
     link: Arc<Link>,
     store: Store,
     live: Live,
@@ -396,9 +371,9 @@ impl Host {
         let closing: Vec<_> = sessions
             .iter()
             .map(|session| {
-                let adapter = Arc::clone(session.adapter());
+                let agent = Arc::clone(session.agent());
                 let interrupted = session.busy();
-                (interrupted, tokio::spawn(async move { adapter.dispose().await }))
+                (interrupted, tokio::spawn(async move { agent.dispose().await }))
             })
             .collect();
         for (session, (interrupted, closed)) in sessions.iter().zip(closing) {
@@ -440,15 +415,13 @@ impl Host {
                 Ok(())
             }
             Command::StartSession {
-                provider,
                 model,
                 work_dir,
                 effort,
             } => {
                 let item = ConversationItem {
                     session_id: uuid(),
-                    title: String::new(),
-                    provider,
+                    provider: CLAUDE.into(),
                     model,
                     work_dir,
                     updated_at: now(),
@@ -487,12 +460,12 @@ impl Host {
                 let session = self.live().remove(&session_id);
                 if let Some(session) = session {
                     session.muted.store(true, SeqCst);
-                    session.adapter().dispose().await;
+                    session.agent().dispose().await;
                 }
                 self.store.remove(&session_id)?;
                 self.list()
             }
-            Command::ListProviders
+            Command::CheckAccount
             | Command::ListLibrary { .. }
             | Command::ListImports
             | Command::Browse { .. }
@@ -500,7 +473,7 @@ impl Host {
             | Command::PrepareUpdate { .. }
             | Command::CancelAdding
             | Command::CheckServer { .. }
-            | Command::CheckLimits { .. }
+            | Command::CheckLimits
             | Command::PermissionResponse { .. }
             | Command::UserMessage { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
@@ -564,7 +537,7 @@ impl Host {
     fn set_effort(&mut self, id: &str, effort: String) -> Result<()> {
         let conversation = match find(&self.live, id) {
             Some(session) => {
-                Arc::clone(session.adapter()).set_effort(&effort);
+                Arc::clone(session.agent()).set_effort(&effort);
                 let mut conversation = session.conversation();
                 conversation.status.effort = Some(effort);
                 conversation.clone()
@@ -639,9 +612,9 @@ impl Host {
         };
         ask(&mut session.conversation(), text.clone(), files);
         session.busy.store(true, SeqCst);
-        Arc::clone(session.adapter()).send(text, attachments);
+        Arc::clone(session.agent()).send(text, attachments);
         if cancel.is_cancelled() {
-            session.adapter().interrupt();
+            session.agent().interrupt();
         }
         self.save(&session)
     }
@@ -649,13 +622,13 @@ impl Host {
     /// O agente e os anexos de uma mensagem; nada, se o usuário mandou parar antes.
     async fn prepare(&mut self, message: &Message) -> Result<Option<(Arc<Session>, Attachments)>> {
         let session = match find(&self.live, &message.session_id) {
-            Some(session) if session.adapter().is_alive() => session,
+            Some(session) if session.agent().is_alive() => session,
             // Uma conversa salva só volta a ter um agente quando recebe uma mensagem. O mesmo
             // vale para uma aberta em que ele caiu.
             open => {
                 let conversation = match open {
                     Some(session) => {
-                        let state = session.adapter().snapshot();
+                        let state = session.agent().snapshot();
                         let mut conversation = session.conversation().clone();
                         conversation.state = state;
                         conversation
@@ -691,10 +664,11 @@ impl Host {
     /// Cria o agente da conversa, retomando o estado salvo se houver.
     async fn connect(&mut self, conversation: Conversation) -> Result<Arc<Session>> {
         let item = conversation.item.clone();
-        let provider = config::load(&self.paths.providers)?
-            .into_iter()
-            .find(|provider| provider.id == item.provider)
-            .with_context(|| format!("provedor \"{}\" não existe em providers.json", item.provider))?;
+        ensure!(
+            !item.old,
+            "esta conversa foi feita com um provedor que o SharkAgent não usa mais; só dá para ler"
+        );
+        let account = config::load(&self.paths.providers)?;
         let work_dir = PathBuf::from(&item.work_dir);
         ensure!(
             work_dir.is_absolute() && work_dir.is_dir(),
@@ -702,7 +676,7 @@ impl Host {
             item.work_dir
         );
         let config = SessionConfig {
-            provider,
+            account,
             model: item.model,
             work_dir,
             resume: conversation.state.clone(),
@@ -711,13 +685,13 @@ impl Host {
         };
         let session = Arc::new(Session {
             conversation: Mutex::new(conversation),
-            adapter: OnceLock::new(),
+            agent: OnceLock::new(),
             busy: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             asking: Mutex::default(),
         });
-        // Fraca: o adaptador guarda `emit`, e a sessão guarda o adaptador.
+        // Fraca: o agente guarda `emit`, e a sessão guarda o agente.
         let target = Arc::downgrade(&session);
         let (outlet, jobs) = (self.outlet.clone(), self.jobs.clone());
         let emit = Arc::new(move |event| {
@@ -725,8 +699,8 @@ impl Host {
                 forward(&session, event, &outlet, &jobs);
             }
         });
-        let adapter = providers::start(config, &self.client, &self.link, emit).await?;
-        _ = session.adapter.set(adapter);
+        let agent = Claude::start(config, &self.link, emit).await?;
+        _ = session.agent.set(agent);
         self.live().insert(item.session_id, Arc::clone(&session));
         Ok(session)
     }
@@ -746,7 +720,7 @@ impl Host {
     }
 
     fn save(&mut self, session: &Session) -> Result<()> {
-        let state = session.adapter().snapshot();
+        let state = session.agent().snapshot();
         let conversation = {
             let mut conversation = session.conversation();
             conversation.state = state;
@@ -777,7 +751,7 @@ impl Host {
     async fn close(&mut self, id: &str) {
         let session = self.live().remove(id);
         if let Some(session) = session {
-            session.adapter().dispose().await;
+            session.agent().dispose().await;
         }
     }
 
@@ -786,7 +760,7 @@ impl Host {
         if !interrupted {
             return;
         }
-        let state = session.adapter().snapshot();
+        let state = session.agent().snapshot();
         let mut conversation = session.conversation();
         conversation.state = state;
         if let Err(error) = self.store.save(&conversation) {
@@ -820,11 +794,7 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
     let session_id = conversation.item.session_id.clone();
     let entries = &mut conversation.entries;
     outlet.send(match event {
-        AgentEvent::Session { model } => Event::Session {
-            session_id,
-            provider: conversation.item.provider.clone(),
-            model,
-        },
+        AgentEvent::Session { model } => Event::Session { session_id, model },
         AgentEvent::TextDelta(text) => {
             match entries.last_mut() {
                 Some(HistoryEntry::Agent { text: last }) => last.push_str(&text),
@@ -890,10 +860,7 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
             conversation.status = status.clone();
             Event::Status { session_id, status }
         }
-        AgentEvent::Limits(limits) => Event::Limits {
-            provider: conversation.item.provider.clone(),
-            limits,
-        },
+        AgentEvent::Limits(limits) => Event::Limits { limits },
         AgentEvent::TurnEnd { ok } => {
             // Pedidos sem resposta não viraram ação.
             for (_, step) in session.asking().drain() {

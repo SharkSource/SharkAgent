@@ -29,12 +29,15 @@ export function query({ prompt, options }) {
 
   async function* turn(content) {
     const message = typeof content === 'string' ? content : content.at(-1).text;
-    const [word, ...rest] = message.split(' ');
-    const said = rest.join(' ');
+    const [, word, said] = message.match(/^(\S*)\s?([^]*)$/);
     let result = { subtype: 'success', is_error: false, result: '' };
     yield { type: 'system', subtype: 'init', model: state.model, session_id };
-    const interrupted = new Promise((done) => (interrupt = done));
-    if (word === 'eco') yield* text(said);
+    let stopped = false;
+    const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
+    if (/^[/@]/.test(word)) yield* text(message); // Uma skill: mostra o que chegou.
+    else if (word === 'eco') yield* text(said);
+    else if (word === 'conteudo') yield* text(JSON.stringify(content));
+    else if (word === 'skill') yield* tool('Skill', { skill: said });
     else if (word === 'quem') yield* text(options.resume ? 'retomada' : 'nova');
     else if (word === 'opcoes') yield* text(JSON.stringify(options, (k, v) => (k === 'env' ? undefined : v)));
     else if (word === 'chave') yield* text(options.env.ANTHROPIC_API_KEY ?? 'nenhuma');
@@ -53,8 +56,9 @@ export function query({ prompt, options }) {
     } else if (word === 'demora') {
       yield* text('começou');
       await Promise.race([interrupted, closing]);
-      result = { subtype: 'error_during_execution', is_error: true, errors: [] };
+      stopped = true;
     }
+    if (stopped) result = { subtype: 'error_during_execution', is_error: true, errors: [] };
     yield { type: 'result', ...result, session_id };
   }
 

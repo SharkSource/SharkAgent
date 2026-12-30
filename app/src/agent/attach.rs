@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// Soma dos textos de uma mensagem; o que passar disso é só citado.
 const MAX_TEXT: u64 = 200_000;
-/// Em base64 chega a 5 MB, o menor limite entre os provedores.
+/// Em base64 chega a 5 MB, o limite do Claude.
 const MAX_IMAGE: u64 = 3_750_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,12 +20,6 @@ pub struct Image {
     pub media_type: String,
     /// Conteúdo em base64.
     pub data: String,
-}
-
-impl Image {
-    pub fn url(&self) -> String {
-        format!("data:{};base64,{}", self.media_type, self.data)
-    }
 }
 
 #[derive(Debug, Default)]
@@ -38,7 +32,7 @@ pub struct Attachments {
 struct Found {
     path: PathBuf,
     size: u64,
-    /// `None` se não for uma imagem que os provedores aceitem.
+    /// `None` se não for uma imagem que o Claude aceite.
     image: Option<&'static str>,
 }
 
@@ -49,7 +43,7 @@ pub fn check(file: &str, protected: &Path) -> Result<()> {
 }
 
 fn find(file: &str, protected: &Path) -> Result<Found> {
-    let path = resolve(Path::new("."), file, protected)?.path;
+    let path = resolve(Path::new("."), file, protected)?;
     let open = || -> std::io::Result<(u64, Vec<u8>)> {
         let mut start = Vec::new();
         let opened = File::open(&path)?;

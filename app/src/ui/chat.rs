@@ -119,6 +119,19 @@ pub fn conversation(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> Grid {
+    if conversation.item.old {
+        let notice = InfoBar::new()
+            .severity(InfoBarSeverity::Informational)
+            .is_open(true)
+            .is_closable(false)
+            .message("Conversa da versão anterior, com um provedor que o SharkAgent não usa mais. Dá para ler e copiar, mas não para continuar")
+            .max_width(READING)
+            .margin(Thickness::new(MARGIN, 8.0, MARGIN, 16.0))
+            .grid_row(1);
+        return Grid::new()
+            .rows([GridLength::STAR, GridLength::Auto])
+            .children((history(state, conversation, palette, refs, context), notice));
+    }
     let mut rows = vec![
         keyed("history", history(state, conversation, palette, refs, context)),
         keyed(
@@ -701,14 +714,13 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
         ))
 }
 
-/// Abre o painel com os limites do provedor; fora dele, nada do uso aparece.
+/// Abre o painel com os limites do plano; fora dele, nada do uso aparece.
 fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |time| time.as_secs());
-    let provider = state.shown_provider();
-    let limits = provider.and_then(|provider| state.limits.get(&provider.id));
-    let limits: Vec<_> = limits
-        .into_iter()
+    let limits: Vec<_> = state
+        .limits
+        .iter()
         .flatten()
         .map(|limit| {
             let left = limit.resets_at.and_then(|until| remaining(until, now));
@@ -717,8 +729,7 @@ fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) 
             (limit, if renewed { 0 } else { limit.used }, left)
         })
         .collect();
-    let name = provider.map_or("", |provider| provider.name.as_str());
-    let title = line(format!("Limites de {name}"), BODY, palette.primary)
+    let title = line("Limites do plano", BODY, palette.primary)
         .font_weight(FontWeight::SEMI_BOLD)
         .max_width(PANEL);
     let rows = limits.iter().enumerate().map(|(index, (limit, used, left))| {
@@ -819,22 +830,16 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         .tooltip(&state.work_dir)
 }
 
-/// Um submenu por provedor, com os modelos dele, e o do esforço.
+/// Os modelos e, em um submenu, o esforço.
 fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
-    let (name, hint) = match state.selected_model() {
-        Some((provider, model)) => (model.name.as_str(), provider.name.as_str()),
-        None if state.loading_providers => ("Procurando modelos", "Procurando modelos"),
-        None => ("Escolher modelo", "Escolher modelo"),
+    const CHECK: &str = "account";
+    let name = match state.selected_model() {
+        Some(model) => model.name.as_str(),
+        None if state.checking => "Procurando modelos",
+        None => "Escolher modelo",
     };
-    let providers = state.providers.iter().enumerate().map(|(index, provider)| {
-        if provider.models.is_empty() {
-            return MenuItem::disabled(index, format!("{} (indisponível)", provider.name));
-        }
-        let models = provider.models.iter().enumerate();
-        let models =
-            models.map(|(model, item)| MenuItem::item(format!("{index}/{model}"), item.name.as_str()));
-        MenuItem::submenu(index, provider.name.as_str(), models)
-    });
+    let models = state.account.models.iter().enumerate();
+    let models = models.map(|(index, model)| MenuItem::item(index.to_string(), model.name.as_str()));
     let effort = effort_name(state.shown_effort());
     let efforts = effort.map(|_| {
         [
@@ -842,28 +847,23 @@ fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             MenuItem::submenu("efforts", "Esforço", effort_items()),
         ]
     });
-    let extra = [
-        MenuItem::separator("separator"),
-        MenuItem::item("settings", "Configurar provedores"),
-    ];
-    let choose = context.callback(
-        |key: Key| match key.as_str().and_then(|key| key.split_once('/')) {
-            Some((EFFORT_KEY, effort)) => Message::Effort(effort.to_owned()),
-            Some((provider, model)) => match (provider.parse(), model.parse()) {
-                (Ok(provider), Ok(model)) => Message::Select(provider, model),
-                _ => Message::Nothing,
-            },
-            None => Message::Open(Page::Providers),
-        },
-    );
+    let none = state.account.models.is_empty();
+    let none = none.then(|| MenuItem::item(CHECK, "Verificar a conta"));
+    let choose = context.callback(|key: Key| {
+        let key = key.as_str().unwrap_or(CHECK);
+        match key.split_once('/') {
+            Some((_, effort)) => Message::Effort(effort.to_owned()),
+            None => key.parse().map_or(Message::Open(Page::Account), Message::Select),
+        }
+    });
     quiet_button()
         .automation_name("Modelo")
         .content(with_effort(name, effort, palette))
         .menu(Menu::new(
-            providers.chain(efforts.into_iter().flatten()).chain(extra),
+            models.chain(none).chain(efforts.into_iter().flatten()),
             choose,
         ))
-        .tooltip(hint)
+        .tooltip("Modelo e esforço")
 }
 
 /// O modelo de uma conversa já iniciada, que não muda mais, e o esforço, que pode mudar.
@@ -873,14 +873,13 @@ fn chosen_model(
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> View {
-    let provider = state.provider_name(&conversation.item.provider);
     let name = state.model_name(conversation);
     let effort = effort_name(state.shown_effort());
     if effort.is_none() {
         return line(name, BODY, palette.primary)
             .max_width(200.0)
             .margin(Thickness::xy(8.0, 0.0))
-            .tooltip(provider);
+            .tooltip("Modelo da conversa");
     }
     let choose = context.callback(|key: Key| {
         let effort = key.as_str().and_then(|key| key.split_once('/'));
@@ -894,7 +893,7 @@ fn chosen_model(
         .automation_name("Esforço")
         .content(with_effort(name, effort, palette))
         .menu(Menu::new(title.into_iter().chain(effort_items()), choose))
-        .tooltip(provider)
+        .tooltip("Modelo e esforço")
 }
 
 fn effort_name(effort: Option<&str>) -> Option<&'static str> {

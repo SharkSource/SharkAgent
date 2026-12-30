@@ -1,4 +1,4 @@
-//! Ajustes: a barra de seções, as seções geral e de provedores e os diálogos da janela.
+//! Ajustes: a barra de seções, as seções geral e da conta e os diálogos da janela.
 
 use super::theme::{
     BODY, CAPTION, CODE_FONTS, CORNER, FONTS, MARGIN, PAGE, Palette, card, code_family, face, family, glyph,
@@ -6,84 +6,30 @@ use super::theme::{
 };
 use super::{Chat, Message};
 use crate::agent::servers::ServerForm;
-use crate::protocol::Provider;
 use crate::settings::{Settings, Theme};
-use crate::state::{Dialog, Page, ProviderForm, State};
+use crate::state::{Dialog, Page, State};
 use crate::update;
 use crate::voice::Speaker;
 use std::rc::Rc;
 use windows_reactor::*;
 
-/// Nome, "type" e endereço dos provedores oferecidos em "Adicionar".
-const TEMPLATES: [(&str, &str, &str); 10] = [
-    ("Claude", "claude-code", ""),
-    ("OpenAI", "openai", ""),
-    ("Gemini", "google", ""),
-    ("OpenRouter", "openai-compatible", "https://openrouter.ai/api/v1"),
-    ("Groq", "openai-compatible", "https://api.groq.com/openai/v1"),
-    ("DeepSeek", "openai-compatible", "https://api.deepseek.com/v1"),
-    ("Mistral", "openai-compatible", "https://api.mistral.ai/v1"),
-    ("Ollama", "openai-compatible", "http://localhost:11434/v1"),
-    ("LM Studio", "openai-compatible", "http://localhost:1234/v1"),
-    ("Outro compatível com a OpenAI", "openai-compatible", ""),
-];
-
-pub fn new_provider(template: usize) -> Option<ProviderForm> {
-    let (name, kind, base_url) = TEMPLATES.get(template)?;
-    let other = template + 1 == TEMPLATES.len();
-    Some(ProviderForm {
-        id: None,
-        kind: (*kind).to_owned(),
-        name: if other { String::new() } else { (*name).to_owned() },
-        base_url: (*base_url).to_owned(),
-        key: String::new(),
-        has_key: false,
-    })
-}
-
-pub fn edit_provider(provider: &Provider) -> ProviderForm {
-    ProviderForm {
-        id: Some(provider.id.clone()),
-        kind: provider.kind.clone(),
-        name: provider.name.clone(),
-        base_url: provider.base_url.clone(),
-        key: String::new(),
-        has_key: provider.has_key,
-    }
-}
-
-/// Ações da seção: verificar os provedores e adicionar um.
-pub fn provider_actions(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Vec<KeyedView> {
-    let templates = TEMPLATES
-        .iter()
-        .enumerate()
-        .map(|(index, (name, ..))| MenuItem::item(index.to_string(), *name));
-    let add = Button::new()
-        .style(ButtonStyle::Accent)
-        .automation_name("Adicionar provedor")
-        .content("Adicionar")
-        .menu(Menu::new(
-            templates,
-            context.callback(|key: Key| {
-                Message::AddProvider(key.as_str().and_then(|key| key.parse().ok()).unwrap_or_default())
-            }),
-        ));
+/// Ação da seção: perguntar de novo ao Claude Code.
+pub fn account_actions(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Vec<KeyedView> {
     vec![
         keyed(
             "ring",
             ProgressRing::new()
                 .width(16.0)
                 .height(16.0)
-                .is_active(state.loading_providers),
+                .is_active(state.checking),
         ),
         keyed(
             "refresh",
             icon_button(glyph::REFRESH, "Verificar de novo", palette.primary)
-                .is_enabled(!state.loading_providers)
+                .is_enabled(!state.checking)
                 .on_click(context.message(Message::Refresh))
                 .tooltip("Verificar de novo"),
         ),
-        keyed("add-provider", add),
     ]
 }
 
@@ -278,24 +224,48 @@ pub fn view(
     cards(rows)
 }
 
-/// A seção dos provedores.
-pub fn providers(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
-    let intro = "Serviços e programas que respondem às conversas. As chaves ficam só neste computador e nunca aparecem em conversas ou logs";
-    let intro = text(intro, BODY, palette.secondary)
-        .text_wrapping(TextWrapping::Wrap)
-        .margin(Thickness::new(0.0, 0.0, 0.0, 12.0));
-    let mut rows = vec![keyed("intro", intro)];
-    rows.extend(state.providers.iter().map(|provider| {
-        keyed(
-            format!("provider:{}", provider.id),
-            provider_card(provider, palette, context),
+/// A seção da conta: se o Claude Code está pronto e a chave de API, que é opcional.
+pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+    let account = &state.account;
+    let (status, color) = match (&account.problem, account.models.len()) {
+        (Some(_), _) => ("Indisponível".to_owned(), palette.removed),
+        (None, 0) => ("Verificando".to_owned(), palette.secondary),
+        (None, 1) => ("1 modelo".to_owned(), palette.secondary),
+        (None, count) => (format!("{count} modelos"), palette.secondary),
+    };
+    // O motivo toma o lugar da descrição: é o que o usuário precisa resolver.
+    let about = match &account.problem {
+        Some(reason) => capitalize(reason),
+        None => "O instalado neste computador, com a conta em que você entrou nele".to_owned(),
+    };
+    let claude = setting(palette, "Claude Code", &about, text(status, CAPTION, color));
+    let (about, change) = if account.has_key {
+        (
+            "Salva só neste computador. O uso é cobrado por ela, e não pelo plano",
+            "Trocar",
         )
-    }));
-    if state.providers.is_empty() && !state.loading_providers {
-        let empty = "Nenhum provedor. Adicione um para começar a conversar";
-        rows.push(keyed("empty", text(empty, BODY, palette.secondary)));
-    }
-    cards(rows)
+    } else {
+        ("Opcional. Sem ela, vale a conta do Claude Code", "Adicionar")
+    };
+    let change = Button::new()
+        .content(change)
+        .automation_name(format!("{change} chave de API"))
+        .on_click(context.message(Message::EditKey));
+    let remove = account.has_key.then(|| {
+        let remove = Button::new()
+            .content("Remover")
+            .automation_name("Remover chave de API")
+            .on_click(context.message(Message::AskRemoveKey));
+        keyed("remove", remove)
+    });
+    let controls = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children([keyed("change", change)].into_iter().chain(remove));
+    cards(vec![
+        keyed("claude", claude),
+        keyed("key", setting(palette, "Chave de API", about, controls)),
+    ])
 }
 
 fn cards(rows: Vec<KeyedView>) -> Grid {
@@ -407,48 +377,7 @@ fn described(palette: &Palette, title: &str, description: &str, control: impl In
         ))
 }
 
-fn provider_card(provider: &Provider, palette: &Palette, context: &ViewContext<Chat>) -> Border {
-    let (status, color) = match (&provider.problem, provider.models.len()) {
-        (Some(_), _) => ("Indisponível".to_owned(), palette.removed),
-        (None, 1) => ("1 modelo".to_owned(), palette.secondary),
-        (None, count) => (format!("{count} modelos"), palette.secondary),
-    };
-    let source = match provider.kind.as_str() {
-        "claude-code" => "Pelo Claude Code instalado neste computador",
-        "openai" => "API da OpenAI",
-        "google" => "API do Google",
-        _ => &provider.base_url,
-    };
-    // O motivo toma o lugar da descrição: é o que o usuário precisa resolver.
-    let description = match &provider.problem {
-        Some(reason) => capitalize(reason),
-        None => source.to_owned(),
-    };
-    let (edit, id, name) = (provider.id.clone(), provider.id.clone(), provider.name.clone());
-    let menu = Menu::new(
-        [MenuItem::item("remove", "Remover")],
-        context.callback(move |_: Key| Message::AskRemoveProvider(id.clone(), name.clone())),
-    );
-    let controls = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
-        .children((
-            text(status, CAPTION, color).margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
-            Button::new()
-                .content("Configurar")
-                .automation_name(format!("Configurar {}", provider.name))
-                .on_click(context.message(Message::EditProvider(edit))),
-            icon_button(
-                glyph::MORE,
-                &format!("Opções de {}", provider.name),
-                palette.primary,
-            )
-            .menu(menu),
-        ));
-    setting(palette, &provider.name, &description, controls)
-}
-
-fn capitalize(text: &str) -> String {
+pub fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()
@@ -496,13 +425,13 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
                     "As {count} conversas de \"{name}\" serão apagadas deste computador. Não dá para desfazer. Os arquivos da pasta não mudam."
                 ),
             })),
-        Some(Dialog::RemoveProvider { name, .. }) => base
-            .title("Remover provedor?")
+        Some(Dialog::RemoveKey) => base
+            .title("Remover chave de API?")
             .primary_button_text("Remover")
             .is_primary_button_enabled(true)
-            .content(explain(format!(
-                "{name} e a chave salva serão removidos. As conversas feitas com ele continuam legíveis, mas não poderão ser continuadas."
-            ))),
+            .content(explain(
+                "A chave salva será apagada deste computador. Passa a valer a conta do Claude Code.".to_owned(),
+            )),
         Some(Dialog::Import(form)) => base
             .title("Importar do Claude Code")
             .primary_button_text("Importar")
@@ -561,16 +490,11 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
                     .width(400.0)
                     .on_text_changed(context.callback(|text: Rc<str>| Message::FormName(text.to_string()))),
             ),
-        Some(Dialog::Provider(form)) => {
-            let title = match &form.id {
-                Some(_) => format!("Configurar {}", form.name),
-                None => "Adicionar provedor".to_owned(),
-            };
-            base.title(title)
-                .primary_button_text("Salvar")
-                .is_primary_button_enabled(form.is_valid())
-                .content(provider_form(form, palette, context))
-        }
+        Some(Dialog::Key(key)) => base
+            .title("Chave de API")
+            .primary_button_text("Salvar")
+            .is_primary_button_enabled(!key.trim().is_empty())
+            .content(key_form(key, palette, context)),
     }
 }
 
@@ -656,54 +580,16 @@ fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>
     StackPanel::new().spacing(16.0).width(440.0).keyed_children(rows)
 }
 
-fn provider_form(form: &ProviderForm, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {
-    let mut fields = vec![keyed(
-        "name",
-        TextBox::new()
-            .automation_name("Nome do provedor")
-            .header("Nome")
-            .text(&form.name)
-            .on_text_changed(context.callback(|text: Rc<str>| Message::FormName(text.to_string()))),
-    )];
-    if form.has_url() {
-        fields.push(keyed(
-            "url",
-            TextBox::new()
-                .automation_name("Endereço da API")
-                .header("Endereço da API")
-                .placeholder_text("https://servidor/v1")
-                .text(&form.base_url)
-                .on_text_changed(context.callback(|text: Rc<str>| Message::FormUrl(text.to_string()))),
-        ));
-    }
-    let placeholder = if form.has_key {
-        "Chave salva; digite outra para trocar"
-    } else {
-        "Cole a chave aqui"
-    };
-    fields.push(keyed(
-        "key",
+fn key_form(key: &str, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {
+    let hint = "Crie uma em platform.claude.com, em API keys. O uso das conversas passa a ser cobrado nela.";
+    StackPanel::new().spacing(16.0).width(440.0).children((
         PasswordBox::new()
             .automation_name("Chave de API")
-            .header("Chave de API")
-            .placeholder_text(placeholder)
-            .password(&form.key)
+            .placeholder_text("Cole a chave aqui")
+            .password(key)
             .on_password_changed(context.callback(|text: Rc<str>| Message::FormKey(text.to_string()))),
-    ));
-    let hint = match form.kind.as_str() {
-        "claude-code" => "Opcional: sem chave, vale o login já feito no Claude Code.",
-        "openai" => "Crie uma em platform.openai.com, em API keys.",
-        "google" => "Crie uma em aistudio.google.com, em Get API key.",
-        _ => "Servidores locais, como Ollama e LM Studio, não precisam de chave.",
-    };
-    fields.push(keyed(
-        "hint",
         text(hint, CAPTION, palette.secondary).text_wrapping(TextWrapping::Wrap),
-    ));
-    StackPanel::new()
-        .spacing(16.0)
-        .width(440.0)
-        .keyed_children(fields)
+    ))
 }
 
 #[cfg(test)]

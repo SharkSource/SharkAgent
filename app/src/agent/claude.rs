@@ -5,12 +5,13 @@
 //! Quem fala com ele é o Agent SDK, do outro lado da ponte; veja `bridge`. Aqui as
 //! mensagens do SDK viram eventos.
 
-use super::adapter::{AgentAdapter, AgentEvent, BoxFuture, Emit, PermissionGate, SessionConfig, uuid};
 use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
-use super::config::ProviderConfig;
+use super::config::{Account, Paths};
+use super::events::{AgentEvent, Emit, PermissionGate, uuid};
 use super::library::{self, Shelf};
-use crate::protocol::{Limit, ModelItem, Status};
+use super::log::log;
+use crate::protocol::{self, Limit, ModelItem, Status};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,6 +31,19 @@ const OLDEST: [u32; 3] = [2, 1, 261];
 const SIGNED_OUT: &str =
     "o Claude Code está sem uma conta; abra um terminal, rode \"claude auth login\" e tente de novo";
 
+pub struct SessionConfig {
+    pub account: Account,
+    pub model: String,
+    pub work_dir: PathBuf,
+    /// Resultado de um `snapshot` anterior, para continuar uma conversa salva;
+    /// nulo em uma conversa nova.
+    pub resume: Value,
+    /// O último conhecido; o esforço é o que a conversa deve usar.
+    pub status: Status,
+    pub paths: Paths,
+}
+
+/// Uma conversa com o Claude.
 pub struct Claude {
     emit: Emit,
     permissions: PermissionGate,
@@ -115,7 +129,8 @@ fn check(started: &Value, has_key: bool) -> Result<()> {
 }
 
 impl Claude {
-    pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<dyn AgentAdapter>> {
+    /// Abre a conversa e emite `Session`.
+    pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<Self>> {
         let saved = config.resume["sessionId"].as_str().map(str::to_owned);
         let shelf = Shelf::new(&config.paths, &config.work_dir);
         // Tudo isto vale só para este processo; as configurações do Claude Code não mudam.
@@ -153,12 +168,12 @@ impl Claude {
             options["extraArgs"] = json!({ "mcp-config": servers });
         }
 
-        let opening = link.open(options, config.provider.api_key.as_deref());
+        let opening = link.open(options, config.account.api_key.as_deref());
         let (chat, incoming, started) = tokio::time::timeout(START_TIMEOUT, opening)
             .await
             .context("o Claude Code não respondeu ao iniciar")?
             .context("o Claude Code não abriu")?;
-        check(&started, config.provider.api_key.is_some())?;
+        check(&started, config.account.api_key.is_some())?;
         let (end, ended) = watch::channel(false);
         let this = Arc::new(Self {
             permissions: PermissionGate::new(Arc::clone(&emit)),
@@ -413,14 +428,14 @@ fn seconds(date: &str) -> Option<u64> {
 /// Um Claude Code aberto só para perguntar algo, sem conversa e sem gastar a cota. Fecha ao
 /// fim da consulta, mesmo abandonada.
 async fn consult<T>(
-    provider: &ProviderConfig,
-    program: Option<&PathBuf>,
+    account: &Account,
+    paths: &Paths,
     link: &Link,
     questions: impl AsyncFnOnce(&Chat, Value) -> Result<T>,
 ) -> Result<T> {
-    let mut options = options(program, &std::env::temp_dir())?;
+    let mut options = options(paths.program.as_ref(), &std::env::temp_dir())?;
     options["persistSession"] = false.into();
-    let key = provider.api_key.as_deref();
+    let key = account.api_key.as_deref();
     let consulting = async {
         // Fica até o fim: sem quem as receba, as mensagens se perderiam com um aviso.
         let (chat, _incoming, started) = link.open(options, key).await?;
@@ -432,17 +447,33 @@ async fn consult<T>(
 }
 
 /// Quanto do plano foi usado.
-pub async fn limits(provider: &ProviderConfig, program: Option<&PathBuf>, link: &Link) -> Result<Vec<Limit>> {
+pub async fn limits(account: &Account, paths: &Paths, link: &Link) -> Result<Vec<Limit>> {
     let questions = async |chat: &Chat, _| Ok(read_limits(&chat.call("usage", usage()).await?));
-    consult(provider, program, link, questions).await
+    consult(account, paths, link, questions).await
+}
+
+/// Nunca falha: sem o Claude Code, traz o motivo e nenhum modelo.
+pub async fn describe(account: &Account, paths: &Paths, link: &Link) -> protocol::Account {
+    let found = models(account, paths, link).await.and_then(|known| {
+        ensure!(!known.is_empty(), "o Claude Code não informou nenhum modelo");
+        Ok(choose(known, &account.models))
+    });
+    let (models, problem) = match found {
+        Ok(models) => (models, None),
+        Err(error) => {
+            log(format!("Claude indisponível: {error:#}"));
+            (Vec::new(), Some(format!("{error:#}")))
+        }
+    };
+    protocol::Account {
+        models,
+        has_key: account.api_key.is_some(),
+        problem,
+    }
 }
 
 /// Os modelos da conta, com o padrão dela em primeiro, e o esforço que cada um usa.
-pub async fn models(
-    provider: &ProviderConfig,
-    program: Option<&PathBuf>,
-    link: &Link,
-) -> Result<Vec<ModelItem>> {
+async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<Vec<ModelItem>> {
     let questions = async |chat: &Chat, started: Value| {
         let mut models = Vec::new();
         for (mut model, thinks) in offered(&started) {
@@ -455,7 +486,7 @@ pub async fn models(
         }
         Ok(models)
     };
-    consult(provider, program, link, questions).await
+    consult(account, paths, link, questions).await
 }
 
 /// Os que o providers.json pede, ou todos. O "default" dele vira o modelo que está por trás,
@@ -531,8 +562,10 @@ fn result_error(message: &Value) -> String {
     }
 }
 
-impl AgentAdapter for Claude {
-    fn send(self: Arc<Self>, text: String, attachments: Attachments) {
+impl Claude {
+    /// Inicia um turno e retorna sem esperar o fim dele. Todo turno termina com
+    /// exatamente um `TurnEnd`, inclusive em erro ou interrupção.
+    pub fn send(self: Arc<Self>, text: String, attachments: Attachments) {
         let (text, called) = library::command(&text, &self.shelf);
         let text = [text, attachments.text].join("\n\n");
         let text = text.trim();
@@ -555,15 +588,17 @@ impl AgentAdapter for Claude {
         }
     }
 
-    fn is_alive(&self) -> bool {
+    /// Falso se o Claude Code caiu: a próxima mensagem precisa abrir outro.
+    pub fn is_alive(&self) -> bool {
         !*self.ended.borrow()
     }
 
-    fn respond_permission(&self, id: &str, allow: bool) {
+    pub fn respond_permission(&self, id: &str, allow: bool) {
         self.permissions.respond(id, allow);
     }
 
-    fn set_effort(self: Arc<Self>, effort: &str) {
+    /// Vale a partir da próxima resposta.
+    pub fn set_effort(self: Arc<Self>, effort: &str) {
         // Soma-se às configurações dadas ao abrir, e some com o processo.
         let settings = json!([{ "effortLevel": effort }]);
         tokio::spawn(async move {
@@ -572,12 +607,14 @@ impl AgentAdapter for Claude {
         });
     }
 
-    fn snapshot(&self) -> Value {
+    /// O que permite retomar a conversa.
+    pub fn snapshot(&self) -> Value {
         let state = self.state();
         json!({ "sessionId": state.begun.then_some(&state.session_id) })
     }
 
-    fn interrupt(&self) {
+    /// Interrompe o turno atual; a conversa continua utilizável.
+    pub fn interrupt(&self) {
         {
             let mut state = self.state();
             if !state.busy {
@@ -589,16 +626,15 @@ impl AgentAdapter for Claude {
         self.chat.tell("interrupt", json!([]));
     }
 
-    fn dispose(&self) -> BoxFuture<'_, ()> {
+    /// Encerra a conversa e o processo dela.
+    pub async fn dispose(&self) {
         self.interrupt();
         self.permissions.deny_all();
         self.state().leaving = true;
         self.chat.close();
-        Box::pin(async {
-            let mut ended = self.ended.clone();
-            let end = ended.wait_for(|ended| *ended);
-            _ = tokio::time::timeout(EXIT_TIMEOUT, end).await;
-        })
+        let mut ended = self.ended.clone();
+        let end = ended.wait_for(|ended| *ended);
+        _ = tokio::time::timeout(EXIT_TIMEOUT, end).await;
     }
 }
 

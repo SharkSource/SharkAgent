@@ -39,7 +39,7 @@ pub fn tag(page: &Page) -> String {
         Page::Servers => "servers".into(),
         Page::Add => "add".into(),
         Page::Settings => "settings".into(),
-        Page::Providers => "providers".into(),
+        Page::Account => "account".into(),
     }
 }
 

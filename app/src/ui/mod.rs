@@ -145,8 +145,8 @@ enum Message {
     /// Arquivos escolhidos e o motivo de algum ter sido recusado.
     Attach(Vec<String>, Option<String>),
     Detach(String),
-    /// Provedor e modelo, pela posição na lista.
-    Select(usize, usize),
+    /// Modelo, pela posição na lista.
+    Select(usize),
     Query(String),
     /// Abre a página de busca, com o foco no campo.
     Search,
@@ -174,11 +174,9 @@ enum Message {
     PickMoveOver(isize, String),
     AskRename(Target),
     AskDelete(String),
-    /// Posição na lista de modelos de provedor.
-    AddProvider(usize),
-    EditProvider(String),
-    /// Id e nome.
-    AskRemoveProvider(String, String),
+    /// Abre o campo da chave de API.
+    EditKey,
+    AskRemoveKey,
     FormName(String),
     FormUrl(String),
     FormKey(String),
@@ -287,12 +285,12 @@ impl Chat {
             .state
             .selected_model()
             .filter(|_| self.state.page == Page::New)
-            .map(|(provider, model)| (provider.id.clone(), model.id.clone()));
+            .map(|model| model.id.clone());
         let commands = act(&mut self.state);
-        if let Some((provider, model)) = choice.filter(|_| !commands.is_empty()) {
+        if let Some(model) = choice.filter(|_| !commands.is_empty()) {
             let work_dir = self.state.work_dir.clone();
             self.change_settings(|settings| {
-                (settings.provider, settings.model, settings.work_dir) = (provider, model, work_dir);
+                (settings.model, settings.work_dir) = (model, work_dir);
             });
         }
         commands
@@ -411,8 +409,8 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::DeleteProject { folder, .. } => return state.delete_project(&folder),
         Dialog::Rename { target, title } => return state.rename(target, &title),
         Dialog::Section { target, name } => return state.add_section(target, &name),
-        Dialog::Provider(form) => config::save(&path, &form.edit()),
-        Dialog::RemoveProvider { id, .. } => config::remove(&path, &id),
+        Dialog::Key(key) => config::save_key(&path, Some(&key)),
+        Dialog::RemoveKey => config::save_key(&path, None),
         Dialog::Import(form) => return state.change_library(form.change()),
         Dialog::RemoveSkill(name) => return state.change_library(LibraryChange::RemoveSkill(name)),
         Dialog::RemovePlugin { id, .. } => return state.change_library(LibraryChange::RemovePlugin(id)),
@@ -427,7 +425,7 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
             };
         }
     };
-    let commands = state.refresh_providers();
+    let commands = state.check_account();
     state.error = saved.err().map(|error| format!("{error:#}"));
     commands
 }
@@ -440,7 +438,7 @@ impl Component for Chat {
         theme::use_fonts(&bridge.settings.font, &bridge.settings.code_font);
         let settings = bridge.settings.clone();
         let mut state = State::new(bridge.work_dir.clone());
-        state.preferred = (settings.provider.clone(), settings.model.clone());
+        state.preferred = settings.model.clone();
         let narrator = Narrator::new(Paths::from_env().providers.with_file_name("voice"));
         narrator.use_speaker(settings.speaker.clone().map(|speaker| speaker.id));
         state.has_voice = narrator.is_installed();
@@ -617,7 +615,7 @@ impl Component for Chat {
             Message::ChangeProject(folder, change) => state.change_project(folder, change),
             Message::SetPlugin(plugin, on) => state.set_plugin(plugin, on),
             Message::SetServer(name, on) => state.set_server(name, on),
-            Message::Select(provider, model) => state.select(provider, model),
+            Message::Select(model) => state.select(model),
             Message::ViewLimits => state.view_limits(),
             Message::Tick => {
                 self.clock = Some(context.set_timeout(MINUTE, Message::Tick));
@@ -632,7 +630,7 @@ impl Component for Chat {
             Message::Library(change) => state.change_library(change),
             Message::FindImports => vec![Command::ListImports],
             Message::Add(step) => state.add(step),
-            Message::Refresh => state.refresh_providers(),
+            Message::Refresh => state.check_account(),
             Message::DialogClosed(result) => match state.dialog.take() {
                 Some(dialog) if result == ContentDialogResult::Primary => accept(state, dialog),
                 _ => Vec::new(),
@@ -766,7 +764,7 @@ impl Component for Chat {
                 palette,
                 context,
             ),
-            Page::Providers => settings::providers(state, palette, context),
+            Page::Account => settings::account(state, palette, context),
         };
         let sections = state.page.is_section();
         let sections = sections.then(|| keyed("sections", settings::sections(&state.page, context)));
@@ -918,8 +916,8 @@ impl Chat {
         let (title, detail, actions) = match &state.page {
             Page::New => {
                 let settings = Button::new()
-                    .content("Configurar provedores")
-                    .on_click(context.message(Message::Open(Page::Providers)));
+                    .content("Abrir Conta")
+                    .on_click(context.message(Message::Open(Page::Account)));
                 let actions = self.lacks_model().then(|| keyed("settings", settings));
                 ("", String::new(), actions.into_iter().collect())
             }
@@ -942,10 +940,10 @@ impl Chat {
                 None => ("", String::new(), Vec::new()),
             },
             Page::Settings => ("Ajustes", String::new(), Vec::new()),
-            Page::Providers => (
+            Page::Account => (
                 "Ajustes",
                 String::new(),
-                settings::provider_actions(state, palette, context),
+                settings::account_actions(state, palette, context),
             ),
         };
         if title.is_empty() && actions.is_empty() {
@@ -1007,7 +1005,8 @@ impl Chat {
             return Some(keyed("trust", question));
         }
         self.lacks_model().then(|| {
-            let message = "Nenhum modelo disponível. Adicione a chave de um provedor para começar";
+            let problem = state.account.problem.as_deref();
+            let message = settings::capitalize(problem.unwrap_or("o Claude Code não informou nenhum modelo"));
             keyed("no-model", bar.is_closable(false).message(message))
         })
     }
@@ -1015,7 +1014,7 @@ impl Chat {
     /// Não há com quem conversar, e não é porque a lista ainda está chegando.
     fn lacks_model(&self) -> bool {
         let state = &self.state;
-        let waiting = state.link != Link::Ready || state.loading_providers;
+        let waiting = state.link != Link::Ready || state.checking;
         state.page == Page::New && !waiting && state.selected_model().is_none()
     }
 
@@ -1200,39 +1199,29 @@ impl Chat {
                     }
                 });
             }
-            Message::AddProvider(template) => {
-                state.dialog = settings::new_provider(template).map(Dialog::Provider);
-            }
-            Message::EditProvider(id) => {
-                let provider = state.providers.iter().find(|provider| provider.id == id);
-                state.dialog = provider.map(|provider| Dialog::Provider(settings::edit_provider(provider)));
-            }
-            Message::AskRemoveProvider(id, name) => {
-                state.dialog = Some(Dialog::RemoveProvider { id, name });
-            }
+            Message::EditKey => state.dialog = Some(Dialog::Key(String::new())),
+            Message::AskRemoveKey => state.dialog = Some(Dialog::RemoveKey),
             Message::FormName(text) => match &mut state.dialog {
                 Some(Dialog::Rename { title, .. }) => *title = text,
                 Some(Dialog::Section { name, .. }) => *name = text,
-                Some(Dialog::Provider(form)) => form.name = text,
                 Some(Dialog::Server(form)) => form.name = text,
                 _ => {}
             },
-            Message::FormUrl(text) => match &mut state.dialog {
-                Some(Dialog::Provider(form)) => form.base_url = text,
-                Some(Dialog::Server(form)) => form.target = text,
-                _ => {}
-            },
+            Message::FormUrl(text) => {
+                if let Some(Dialog::Server(form)) = &mut state.dialog {
+                    form.target = text;
+                }
+            }
             Message::FormKey(text) => match &mut state.dialog {
-                Some(Dialog::Provider(form)) => form.key = text,
+                Some(Dialog::Key(key)) => *key = text,
                 Some(Dialog::Server(form)) => form.fields = text,
                 _ => {}
             },
             Message::Listen(entry) => state.toggle_reading(entry),
             Message::Quiet => state.reading = None,
             Message::Dictate => {
-                let has_box = matches!(state.page, Page::New | Page::Conversation(_));
                 let free = state.talk.is_none() && state.dictation != Dictation::Transcribing;
-                if state.has_dictation && has_box && free {
+                if state.has_dictation && state.has_box() && free {
                     state.toggle_dictation();
                     _ = self.refs.input.request_focus();
                 }

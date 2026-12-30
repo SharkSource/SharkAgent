@@ -86,7 +86,7 @@ impl Link {
     ) -> Result<(Chat, mpsc::UnboundedReceiver<Incoming>, Value)> {
         let bridge = self.bridge().await?;
         let (route, incoming) = mpsc::unbounded_channel();
-        let id = super::adapter::uuid();
+        let id = super::events::uuid();
         bridge.routes().insert(id.clone(), route);
         // Se quem pediu desistir no meio, o descarte de `chat` encerra a conversa.
         let chat = Chat { bridge, id };
@@ -381,7 +381,7 @@ async fn install(folder: &Path, client: &Client) -> Result<PathBuf> {
         matches(&package, SDK_SUM),
         "o componente baixado para falar com o Claude Code não confere com o publicado"
     );
-    let staging = folder.join(format!("baixando-{}", super::adapter::uuid()));
+    let staging = folder.join(format!("baixando-{}", super::events::uuid()));
     let unpacked = unpack(&package, &staging).await.and_then(|()| {
         // Se outro SharkAgent chegou antes, vale o dele.
         match std::fs::rename(staging.join("package"), &home) {

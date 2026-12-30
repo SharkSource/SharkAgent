@@ -1,5 +1,6 @@
-//! Lê %APPDATA%\SharkAgent\providers.json. O arquivo é relido a cada uso, então
-//! mudar uma chave ou um modelo não exige reiniciar o app. A tela de configurações
+//! As pastas do app e a conta do Claude. A chave de API e a lista de modelos, as duas opcionais,
+//! ficam em %APPDATA%\SharkAgent\providers.json, relido a cada uso. O arquivo vem das versões 1.x,
+//! que tinham outros provedores: o que há neles é preservado e não é usado. A tela de ajustes
 //! grava por aqui, sem passar a chave pelos canais de mensagens.
 
 use super::source::GitHub;
@@ -10,16 +11,15 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProviderConfig {
-    pub id: String,
-    /// Veja `providers::Kind`.
-    pub kind: String,
-    pub name: String,
-    /// Vazio: a lista é consultada no próprio provedor.
-    pub models: Vec<String>,
+/// O "type" do Claude no providers.json.
+const CLAUDE: &str = "claude-code";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Account {
+    /// Sem ela, vale a conta com que o usuário entrou no Claude Code.
     pub api_key: Option<String>,
-    pub base_url: Option<String>,
+    /// Vazia: todos os que o Claude Code oferece.
+    pub models: Vec<String>,
 }
 
 /// Onde ficam os arquivos que o agente usa.
@@ -71,196 +71,118 @@ pub fn servers_file(providers: &Path) -> PathBuf {
     providers.with_file_name("mcp.json")
 }
 
-fn template() -> Value {
-    json!({ "providers": [
-        { "id": "claude", "type": "claude-code", "name": "Claude", "models": [] },
-        { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "", "models": [] },
-        { "id": "gemini", "type": "google", "name": "Gemini", "apiKey": "", "models": [] },
-        { "id": "ollama", "type": "openai-compatible", "name": "Ollama", "baseUrl": "http://localhost:11434/v1", "models": [] },
-    ]})
-}
-
 /// Uma alteração por vez: a janela e o agente gravam o mesmo arquivo.
 static WRITING: Mutex<()> = Mutex::new(());
 
 /// Uma chave escrita à mão, ou por uma versão antiga, sai daqui já cifrada no arquivo.
-pub fn load(path: &Path) -> Result<Vec<ProviderConfig>> {
-    let (providers, plain) = read(path)?;
+pub fn load(path: &Path) -> Result<Account> {
+    let Some(file) = read(path)? else {
+        return Ok(Account::default());
+    };
+    let items = file["providers"].as_array().into_iter().flatten();
+    let mut plain = false;
+    for key in items.filter_map(|item| item["apiKey"].as_str()) {
+        plain |= is_plain(key);
+        secrets::register(&protect::reveal(key).unwrap_or_default());
+    }
     if plain {
         // Num arquivo só de leitura a chave continua valendo, como está.
-        _ = change(path, |_| Ok(()));
+        _ = change(path, |_| ());
     }
-    Ok(providers)
+    let items = file["providers"].as_array().into_iter().flatten().enumerate();
+    let Some((index, item)) = claude(items) else {
+        return Ok(Account::default());
+    };
+    // O erro cita só o caminho e o nome do campo: o conteúdo pode ter chaves.
+    let invalid = |field: &str| {
+        format!(
+            "providers.json tem um campo inválido: providers.{index}.{field} ({})",
+            path.display()
+        )
+    };
+    let api_key = match &item["apiKey"] {
+        Value::Null => None,
+        Value::String(key) => protect::reveal(key).filter(|key| !key.is_empty()),
+        _ => bail!(invalid("apiKey")),
+    };
+    let models = match &item["models"] {
+        Value::Null => Vec::new(),
+        Value::Array(models) => {
+            let names = models.iter().map(|name| name.as_str().map(str::to_owned));
+            let names: Option<Vec<_>> = names.collect();
+            names.with_context(|| invalid("models"))?
+        }
+        _ => bail!(invalid("models")),
+    };
+    Ok(Account { api_key, models })
 }
 
-/// A lista e se há nela alguma chave sem cifra. Os erros citam só o caminho e o nome do campo: o
-/// conteúdo pode ter chaves.
-fn read(path: &Path) -> Result<(Vec<ProviderConfig>, bool)> {
+/// As versões 1.x aceitavam mais de um; vale o que elas criavam ou, sem ele, o primeiro.
+fn claude<'a>(items: impl Iterator<Item = (usize, &'a Value)>) -> Option<(usize, &'a Value)> {
+    let mut found = None;
+    for (index, item) in items.filter(|(_, item)| item["type"] == CLAUDE) {
+        if item["id"] == "claude" {
+            return Some((index, item));
+        }
+        found = found.or(Some((index, item)));
+    }
+    found
+}
+
+/// Nada, se o arquivo não existe.
+fn read(path: &Path) -> Result<Option<Value>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let text = format!("{:#}\n", template());
-            disk::replace(path, &text).context("não foi possível criar providers.json")?;
-            text
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("não foi possível ler providers.json"),
     };
     let Ok(file) = serde_json::from_str::<Value>(text.trim_start_matches('\u{FEFF}')) else {
         bail!("providers.json não é um JSON válido ({})", path.display());
     };
-    let Some(items) = file["providers"].as_array() else {
+    if !file["providers"].is_array() {
         bail!(
             "providers.json não tem a lista \"providers\" ({})",
             path.display()
         );
-    };
-    let mut plain = false;
-    let mut providers: Vec<ProviderConfig> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let mut item = item.clone();
-        // A chave é registrada antes de qualquer validação poder falhar.
-        if let Some(stored) = item["apiKey"].as_str() {
-            plain |= is_plain(stored);
-            let key = protect::reveal(stored).unwrap_or_default();
-            secrets::register(&key);
-            item["apiKey"] = key.into();
-        }
-        let provider = read_provider(&item).map_err(|field| {
-            anyhow::anyhow!(
-                "providers.json tem um campo inválido: providers.{index}.{field} ({})",
-                path.display()
-            )
-        })?;
-        if providers.iter().any(|other| other.id == provider.id) {
-            bail!("providers.json repete o id \"{}\"", provider.id);
-        }
-        providers.push(provider);
     }
-    Ok((providers, plain))
+    Ok(Some(file))
 }
 
 fn is_plain(key: &str) -> bool {
     !key.is_empty() && !protect::is_protected(key)
 }
 
-/// Alteração feita na tela de configurações.
-pub struct ProviderEdit {
-    /// `None` acrescenta um provedor.
-    pub id: Option<String>,
-    pub kind: String,
-    pub name: String,
-    pub base_url: String,
-    /// `None` mantém a chave atual.
-    pub api_key: Option<String>,
-}
-
 pub fn is_valid_url(text: &str) -> bool {
     reqwest::Url::parse(text.trim()).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-pub fn save(path: &Path, edit: &ProviderEdit) -> Result<()> {
-    if let Some(key) = &edit.api_key {
-        secrets::register(key.trim());
+/// Guarda a chave de API do Claude ou, sem uma, apaga a que houver.
+pub fn save_key(path: &Path, key: Option<&str>) -> Result<()> {
+    let key = key.map(str::trim).filter(|key| !key.is_empty());
+    if let Some(key) = key {
+        secrets::register(key);
     }
     change(path, |items| {
-        let position = match &edit.id {
-            Some(id) => items
-                .iter()
-                .position(|item| item["id"] == id.as_str())
-                .context("este provedor não existe mais em providers.json")?,
-            None => {
-                let id = new_id(&edit.name, items);
-                items.push(json!({ "id": id, "type": edit.kind }));
-                items.len() - 1
-            }
-        };
-        let item = &mut items[position];
-        item["name"] = edit.name.trim().into();
-        if !edit.base_url.trim().is_empty() {
-            item["baseUrl"] = edit.base_url.trim().into();
-        }
-        if let Some(key) = &edit.api_key {
-            item["apiKey"] = key.trim().into();
-        }
-        Ok(())
+        let at = claude(items.iter().enumerate()).map(|(index, _)| index);
+        let at = at.unwrap_or_else(|| {
+            items.push(json!({ "id": "claude", "type": CLAUDE, "name": "Claude", "models": [] }));
+            items.len() - 1
+        });
+        items[at]["apiKey"] = key.unwrap_or_default().into();
     })
 }
 
-pub fn remove(path: &Path, id: &str) -> Result<()> {
-    change(path, |items| {
-        items.retain(|item| item["id"] != id);
-        Ok(())
-    })
-}
-
-/// Altera a lista, preservando os campos que o app não conhece, e cifra as chaves.
-fn change(path: &Path, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+/// Altera a lista, preservando o que o app não conhece, e cifra as chaves.
+fn change(path: &Path, edit: impl FnOnce(&mut Vec<Value>)) -> Result<()> {
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    read(path)?; // cria o arquivo, se preciso, e recusa um que esteja inválido
-    let text = std::fs::read_to_string(path)?;
-    let mut file: Value = serde_json::from_str(text.trim_start_matches('\u{FEFF}'))?;
-    let items = file["providers"]
-        .as_array_mut()
-        .context("lista de provedores ausente")?;
-    edit(items)?;
+    let mut file = read(path)?.unwrap_or_else(|| json!({ "providers": [] }));
+    let items = file["providers"].as_array_mut().expect("conferida em read");
+    edit(items);
     for item in items {
         let plain = item["apiKey"].as_str().filter(|key| is_plain(key));
         if let Some(key) = plain.and_then(protect::protect) {
             item["apiKey"] = key.into();
         }
     }
-    disk::replace(path, format!("{file:#}\n")).context("não foi possível salvar providers.json")
-}
-
-fn new_id(name: &str, items: &[Value]) -> String {
-    let words = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty());
-    let base = words.collect::<Vec<_>>().join("-").to_lowercase();
-    let base = if base.is_empty() {
-        "provedor".to_owned()
-    } else {
-        base
-    };
-    let used = |id: &str| items.iter().any(|item| item["id"] == id);
-    (2..)
-        .map(|number| format!("{base}-{number}"))
-        .find(|id| !used(id))
-        .filter(|_| used(&base))
-        .unwrap_or(base)
-}
-
-/// Em erro, devolve o nome do campo.
-fn read_provider(item: &Value) -> Result<ProviderConfig, &'static str> {
-    let optional = |field: &'static str| match &item[field] {
-        Value::Null => Ok(None),
-        Value::String(text) => Ok(Some(text.clone()).filter(|text| !text.is_empty())),
-        _ => Err(field),
-    };
-    let id = optional("id")?.ok_or("id")?;
-    let base_url = optional("baseUrl")?;
-    if base_url
-        .as_ref()
-        .is_some_and(|url| reqwest::Url::parse(url).is_err())
-    {
-        return Err("baseUrl");
-    }
-    let models = match &item["models"] {
-        Value::Null => Vec::new(),
-        Value::Array(models) => {
-            let names = models
-                .iter()
-                .map(|name| name.as_str().filter(|name| !name.is_empty()).map(str::to_owned));
-            names.collect::<Option<_>>().ok_or("models")?
-        }
-        _ => return Err("models"),
-    };
-    Ok(ProviderConfig {
-        kind: optional("type")?.ok_or("type")?,
-        name: optional("name")?.unwrap_or_else(|| id.clone()),
-        models,
-        api_key: optional("apiKey")?,
-        base_url: base_url.map(|url| url.trim_end_matches('/').to_owned()),
-        id,
-    })
+    disk::replace(path, format!("{file:#}\n")).context("não foi possível salvar a chave")
 }
