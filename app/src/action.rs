@@ -85,7 +85,7 @@ fn is_disguised(text: &str) -> bool {
 }
 
 /// Troca cada caractere escondido pelo código dele, ex.: `[U+202E]`.
-fn reveal(text: &str) -> String {
+pub fn reveal(text: &str) -> String {
     let (mut shown, mut before) = (String::with_capacity(text.len()), None);
     for c in text.chars() {
         if is_disguise(c, before.replace(c)) {
@@ -148,6 +148,9 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
         "use_agent" => (Icon::Other, "Delegar", "agent"),
         "find_plugin_tools" => (Icon::Search, "Procurar nos plugins", "query"),
         "call_plugin_tool" => (Icon::Other, "Usar plugin", "tool"),
+        "AskUserQuestion" => (Icon::Other, "Perguntar", ""),
+        "ExitPlanMode" => (Icon::Other, "Apresentar o plano", ""),
+        "EnterPlanMode" => (Icon::Other, "Passar a planejar", ""),
         "Skill" | "use_skill" => (Icon::Other, "Usar skill", "skill"),
         _ => (Icon::Other, name, ""),
     };

@@ -6,14 +6,15 @@
 //! Quem fala com ele é o Agent SDK, do outro lado da ponte; veja `bridge`. Aqui as
 //! mensagens do SDK viram eventos.
 
+use super::asks;
 use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
 use super::config::{Account, Paths};
 use super::events::{AgentEvent, Emit, PermissionGate};
 use super::library::{self, Shelf};
 use super::log::log;
-use super::sessions::DENIED;
-use crate::protocol::{self, Limit, ModelItem, Status};
+use super::trust;
+use crate::protocol::{self, Answer, Limit, Mode, ModelItem, Place, Status};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -41,7 +42,7 @@ pub struct SessionConfig {
     pub session_id: String,
     /// O Claude Code já conhece a conversa.
     pub resume: bool,
-    /// O último conhecido; o esforço é o que a conversa deve usar.
+    /// O último conhecido; o esforço e o modo são os que a conversa deve usar.
     pub status: Status,
     pub paths: Paths,
 }
@@ -53,8 +54,11 @@ pub struct Claude {
     chat: Chat,
     ended: watch::Receiver<bool>,
     shelf: Shelf,
+    paths: Paths,
     /// Skills que o Claude pode usar sem perguntar.
     free: Vec<String>,
+    /// O processo foi aberto podendo passar para "Sem perguntas".
+    can_unask: bool,
     state: Mutex<State>,
 }
 
@@ -151,9 +155,11 @@ impl Claude {
         }
         options["includePartialMessages"] = true.into();
         // Explícito: sem isto, valeria o modo padrão do usuário (que pode ser "auto").
-        options["permissionMode"] = "default".into();
-        // Exige uma resposta estruturada, que permitir ou negar não carrega.
-        options["disallowedTools"] = json!(["AskUserQuestion"]);
+        options["permissionMode"] = json!(config.status.mode);
+        let can_unask = config.status.mode == Mode::Unasked;
+        if can_unask {
+            options["allowDangerouslySkipPermissions"] = true.into();
+        }
         options["settings"] = delivery.settings;
         options["plugins"] = plugins.into();
         options[if config.resume { "resume" } else { "sessionId" }] = config.session_id.as_str().into();
@@ -189,7 +195,9 @@ impl Claude {
             chat,
             ended,
             shelf,
+            paths: config.paths,
             free: delivery.free,
+            can_unask,
             state: Mutex::new(State {
                 begun: config.resume,
                 model: config.model,
@@ -252,6 +260,24 @@ impl Claude {
         }
     }
 
+    /// A regra que vai ser gravada na pasta passa a ser algo que ela traz. Se o usuário já confia
+    /// no que há ali agora, isso não é motivo para perguntar.
+    fn keep_trust(&self) {
+        let folder = &self.shelf.work_dir;
+        if trust::is_trusted(&self.paths, folder)
+            && let Err(error) = trust::answer(&self.paths, folder, true)
+        {
+            log(format!("{error:#}"));
+        }
+    }
+
+    /// Guarda o modo que o Claude Code diz estar valendo; um que o app não conhece é ignorado.
+    fn set_known_mode(&self, mode: &Value) {
+        if let Ok(mode) = serde_json::from_value(mode.clone()) {
+            self.change_status(|state| state.status.mode = mode);
+        }
+    }
+
     fn announce(&self) {
         let model = self.state().model.clone();
         (self.emit)(AgentEvent::Session { model });
@@ -277,7 +303,12 @@ impl Claude {
         while let Some(message) = incoming.recv().await {
             match message {
                 Incoming::Message(message) => self.handle(message),
-                Incoming::Ask { id, tool, input } => self.decide(id, tool, input),
+                Incoming::Ask {
+                    id,
+                    tool,
+                    input,
+                    details,
+                } => self.decide(id, tool, input, details),
                 // O Claude desistiu do pedido, por exemplo porque um hook respondeu antes.
                 Incoming::AskClosed(id) => self.permissions.withdraw(&id),
                 Incoming::Closed(why) => {
@@ -304,6 +335,7 @@ impl Claude {
     fn handle(self: &Arc<Self>, mut message: Value) {
         match message["type"].as_str().unwrap_or_default() {
             "system" if message["subtype"] == "init" => {
+                self.set_known_mode(&message["permissionMode"]);
                 let model = message["model"].as_str().unwrap_or_default();
                 let mut state = self.state();
                 state.begun = true;
@@ -315,6 +347,8 @@ impl Claude {
                     self.ask_status();
                 }
             }
+            // O próprio Claude também muda o modo, como ao entrar em um plano.
+            "system" if message["subtype"] == "status" => self.set_known_mode(&message["permissionMode"]),
             "stream_event" => {
                 // Texto de subagentes não faz parte da resposta ao usuário.
                 let delta = &message["event"]["delta"];
@@ -355,24 +389,31 @@ impl Claude {
     }
 
     /// Responde a um pedido do Claude, perguntando ao usuário quando for preciso.
-    fn decide(self: &Arc<Self>, id: String, tool: String, input: Value) {
+    fn decide(self: &Arc<Self>, id: String, tool: String, input: Value, details: Value) {
         let this = Arc::clone(self);
         // Uma skill que o usuário liberou ou acabou de chamar não precisa de outra resposta.
         let skill = input["skill"].as_str().filter(|_| tool == "Skill");
         let known = |names: &[String]| skill.is_some_and(|skill| names.iter().any(|name| name == skill));
         let free = known(&self.free) || known(&self.state().called);
+        let terms = asks::terms(&details, self.shelf.trusted);
         // Registrado antes de a próxima mensagem, que pode ser a desistência, ser lida.
-        let answer = (!free).then(|| self.permissions.ask(id.clone(), tool, input.clone()));
+        let asked = (!free).then(|| {
+            self.permissions
+                .ask(id.clone(), tool.clone(), input.clone(), terms.clone())
+        });
         tokio::spawn(async move {
-            let allowed = match answer {
-                Some(answer) => this.permissions.wait(id.clone(), answer).await,
-                None => true,
+            let answer = match asked {
+                Some(reply) => this.permissions.wait(id.clone(), reply).await,
+                None => Answer::Allow,
             };
-            let decision = if allowed {
-                json!({ "behavior": "allow", "updatedInput": input })
-            } else {
-                json!({ "behavior": "deny", "message": DENIED })
-            };
+            let saves = terms
+                .always
+                .as_ref()
+                .is_some_and(|always| !always.rules.is_empty());
+            if saves && answer == Answer::Always(Place::Folder) {
+                this.keep_trust();
+            }
+            let decision = asks::decision(answer, &tool, input, &details, &terms);
             this.chat.answer(&id, decision);
         });
     }
@@ -600,8 +641,26 @@ impl Claude {
         !*self.ended.borrow()
     }
 
-    pub fn respond_permission(&self, id: &str, allow: bool) {
-        self.permissions.respond(id, allow);
+    pub fn respond_permission(&self, id: &str, answer: Answer) {
+        self.permissions.respond(id, answer);
+    }
+
+    /// Falso se o modo só pode ser escolhido ao abrir a conversa.
+    pub fn accepts_mode(&self, mode: Mode) -> bool {
+        mode != Mode::Unasked || self.can_unask
+    }
+
+    /// Vale na hora, também no meio de uma resposta.
+    pub fn set_mode(self: Arc<Self>, mode: Mode) {
+        tokio::spawn(async move {
+            match self.chat.call("setMode", json!([mode])).await {
+                Ok(answer) => self.set_known_mode(&answer["mode"]),
+                Err(error) => log(format!("modo não mudou: {error:#}")),
+            }
+            // Mesmo sem mudança: a tela já mostra o que o usuário pediu.
+            let status = self.state().status.clone();
+            (self.emit)(AgentEvent::Status(status));
+        });
     }
 
     /// Vale a partir da próxima resposta.

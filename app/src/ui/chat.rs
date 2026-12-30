@@ -1,7 +1,8 @@
 //! Conversa nova e conversa em andamento.
 
-use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice, counts};
-use super::sidebar::{self, signal};
+use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice};
+use super::decision;
+use super::sidebar;
 use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
     composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
@@ -9,9 +10,7 @@ use super::theme::{
 use super::{Chat, Message, library};
 use crate::diff::{Block, Kind};
 use crate::protocol::EFFORTS;
-use crate::state::{
-    Conversation, Dictation, Entry, MAX_FOLDERS, Page, Permission, Signal, State, folder_name, remaining,
-};
+use crate::state::{Conversation, Dictation, Entry, MAX_FOLDERS, Page, State, Step, folder_name, remaining};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,6 +32,8 @@ const PANEL: f64 = 240.0;
 
 pub struct Refs {
     pub input: ElementRef<TextBox>,
+    /// O campo do cartão de decisão.
+    pub card: ElementRef<TextBox>,
     pub scroll: ElementRef<ScrollView>,
     pub search: ElementRef<TextBox>,
     pub skills: ElementRef<ScrollView>,
@@ -142,13 +143,6 @@ pub fn conversation(
     let mut rows = vec![
         keyed("history", history(state, conversation, palette, refs, context)),
         keyed(
-            "composer",
-            composer(state, focused, palette, refs, context)
-                .max_width(READING)
-                .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0))
-                .grid_row(2),
-        ),
-        keyed(
             "status",
             Grid::new()
                 .max_width(READING)
@@ -157,9 +151,15 @@ pub fn conversation(
                 .children((status_bar(state, palette, context),)),
         ),
     ];
-    if let Some(permission) = conversation.permissions.front() {
-        let sheet = change_sheet(permission, conversation.permissions.len(), palette, context);
-        rows.push(keyed("permission", sheet.grid_row(1)));
+    if let Some(permission) = conversation.deciding() {
+        let card = decision::view(permission, conversation.permissions.len(), palette, refs, context);
+        rows.push(keyed(format!("card-{}", permission.id), card.grid_row(1)));
+    }
+    if !decision::replaces_box(state, conversation) {
+        let composer = composer(state, focused, palette, refs, context)
+            .max_width(READING)
+            .margin(Thickness::new(MARGIN, 8.0, MARGIN, 0.0));
+        rows.push(keyed("composer", composer.grid_row(2)));
     }
     if let Some(list) = skill_list(state, palette, refs, context) {
         // Por cima do fim da conversa, que assim não se move.
@@ -190,12 +190,17 @@ fn history(
     refs: &Refs,
     context: &ViewContext<Chat>,
 ) -> ScrollView {
-    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool(_));
+    let is_tool = |entry: &Entry| matches!(entry, Entry::Tool(step) if step.said.is_none());
     let mut index = 0;
     let mut views = Vec::new();
     for chunk in conversation.entries.chunk_by(|a, b| is_tool(a) && is_tool(b)) {
         let last = index + chunk.len() == conversation.entries.len();
         let view: View = match &chunk[0] {
+            Entry::Tool(Step {
+                said: Some(said),
+                stage,
+                ..
+            }) => decision::said(said, *stage, palette),
             Entry::Tool(_) => {
                 let actions = chunk.iter().filter_map(|entry| match entry {
                     Entry::Tool(step) => Some((Rc::clone(&step.action), step.stage)),
@@ -295,100 +300,6 @@ fn file_glyph(file: &str) -> &'static str {
     }
 }
 
-/// O pedido de permissão, mostrado como uma folha de alteração.
-fn change_sheet(
-    permission: &Permission,
-    waiting: usize,
-    palette: &Palette,
-    context: &ViewContext<Chat>,
-) -> Border {
-    let action = &permission.action;
-    let title = match (&action.command, action.target.is_empty()) {
-        (Some(_), _) => "Executar comando".to_owned(),
-        (None, true) => action.verb.clone(),
-        (None, false) => format!("{} {}", action.verb, action.target),
-    };
-    let mut body: Vec<KeyedView> = Vec::new();
-    if action.disguised {
-        let warning =
-            "Tem caracteres invisíveis ou que trocam a ordem do texto; aqui eles aparecem como [U+…]";
-        body.push(keyed(
-            "disguised",
-            text(warning, CAPTION, palette.removed).text_wrapping(TextWrapping::Wrap),
-        ));
-    }
-    if permission.replaces {
-        body.push(keyed(
-            "replaces",
-            text("Substitui todo o arquivo atual", CAPTION, palette.removed),
-        ));
-    }
-    if let Some(command) = &action.command {
-        body.push(keyed("command", code(command, palette)));
-    }
-    if !action.change.is_empty() {
-        let blocks = action
-            .change
-            .iter()
-            .enumerate()
-            .map(|(index, b)| keyed(index, change_block(b, palette)));
-        body.push(keyed(
-            "change",
-            Border::new()
-                .border_brush(palette.hairline)
-                .border_thickness(1.0)
-                .corner_radius(CORNER)
-                .content(StackPanel::new().keyed_children(blocks)),
-        ));
-    }
-    if !action.details.is_empty() {
-        body.push(keyed("details", code(&action.details, palette)));
-    }
-
-    let queue = if waiting > 1 {
-        format!("mais {} na fila", waiting - 1)
-    } else {
-        String::new()
-    };
-    let decide = |name: &str, allow| {
-        Button::new()
-            .content(name)
-            .min_width(96.0)
-            .on_click(context.message(Message::Permit(allow)))
-    };
-    card()
-        .padding(16.0)
-        .max_width(READING)
-        .margin(Thickness::xy(MARGIN, 0.0))
-        .automation_name("Pedido de permissão")
-        .transitions([ThemeTransition::Entrance])
-        .content(
-            StackPanel::new().spacing(12.0).children((
-                Grid::new()
-                    .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
-                    .column_spacing(8.0)
-                    .children((
-                        signal(palette, Signal::Waiting),
-                        line(title, BODY, palette.primary)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .grid_column(1),
-                        counts(action, palette).grid_column(2),
-                    )),
-                ScrollView::new()
-                    .max_height(320.0)
-                    .content(StackPanel::new().spacing(8.0).keyed_children(body)),
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children((
-                        decide("Permitir", true).style(ButtonStyle::Accent),
-                        decide("Negar", false),
-                        text(queue, CAPTION, palette.secondary).margin(Thickness::xy(8.0, 0.0)),
-                    )),
-            )),
-        )
-}
-
 pub fn change_block(block: &Block, palette: &Palette) -> Border {
     let (mark, color, fill) = match block.kind {
         Kind::Same => (' ', palette.secondary, Color::transparent()),
@@ -472,22 +383,29 @@ fn composer(
     let choosing = state.mention.is_some();
     let listening = state.dictation == Dictation::Listening;
     let talking = state.talk.is_some();
+    let card = state.card_has_keys();
     let input = Border::new()
         .on_got_focus(context.callback(|_: FocusEventInfo| Message::ComposerFocus(true)))
         .on_lost_focus(context.callback(|_: FocusEventInfo| Message::ComposerFocus(false)))
         .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+            let next_mode = info.key == VirtualKey::TAB && info.modifiers == InputModifiers::SHIFT;
+            if next_mode && !choosing {
+                return sender.send(Message::NextMode);
+            }
             // Shift+Enter continua quebrando a linha.
             if info.modifiers != InputModifiers::NONE {
                 return false;
             }
             let message = match info.key {
-                VirtualKey::ENTER => Message::Enter,
+                VirtualKey::ENTER if !card || listening => Message::Enter,
                 VirtualKey::ESCAPE if listening => Message::CancelDictation,
                 VirtualKey::TAB if choosing => Message::Enter,
                 VirtualKey::UP if choosing => Message::MoveSkill(false),
                 VirtualKey::DOWN if choosing => Message::MoveSkill(true),
                 VirtualKey::ESCAPE if choosing => Message::CloseSkills,
                 VirtualKey::ESCAPE if talking => Message::Talk,
+                // Com um pedido na tela e nada escrito, as teclas são do cartão.
+                _ if card => return decision::key(&info, false).is_some_and(|message| sender.send(message)),
                 _ => return false,
             };
             sender.send(message)
@@ -685,7 +603,7 @@ fn controls(state: &State, context: &ViewContext<Chat>) -> Grid {
         .children((attach, buttons.grid_column(2)))
 }
 
-/// Embaixo da caixa de mensagem: a pasta à esquerda; o modelo, o esforço e os limites à direita.
+/// Embaixo da caixa de mensagem: a pasta e o modo à esquerda; o modelo, o esforço e os limites à direita.
 fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let (folder, model): (View, View) = match state.current() {
         Some(conversation) => {
@@ -709,7 +627,12 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(folder),
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children((folder, decision::mode_button(state, palette, context))),
+                ),
             Border::new()
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(1)

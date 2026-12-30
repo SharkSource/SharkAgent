@@ -197,6 +197,18 @@ pub fn view(
             speaker,
         ),
     ));
+    rows.push(keyed("permissions", group("Permissões", 24.0)));
+    let unasked = switch("Mostrar o modo Sem perguntas", settings.bypass_allowed)
+        .on_toggled(context.callback(Message::AllowUnasked));
+    rows.push(keyed(
+        "unasked",
+        setting(
+            palette,
+            "Mostrar o modo \"Sem perguntas\"",
+            "Nele o Claude altera arquivos e roda qualquer comando sem avisar. Use só em uma pasta que você possa perder",
+            unasked,
+        ),
+    ));
     rows.push(keyed("version", group("Versão", 24.0)));
     let alone = switch(
         "Atualizar sozinho",

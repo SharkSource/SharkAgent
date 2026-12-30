@@ -1,7 +1,7 @@
 // Uma conversa: um `query()` do Agent SDK, que abre um processo do Claude Code.
 
 import { randomUUID } from 'node:crypto';
-import type { Options, PermissionResult, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { CanUseTool, Options, PermissionResult, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
 export type Emit = (message: Record<string, unknown>) => void;
 export type Sdk = { query: (request: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => Query };
@@ -10,6 +10,7 @@ export type Sdk = { query: (request: { prompt: AsyncIterable<SDKUserMessage>; op
 const METHODS: Record<string, string> = {
   interrupt: 'interrupt',
   setModel: 'setModel',
+  setMode: 'setPermissionMode',
   applySettings: 'applyFlagSettings',
   settings: 'getSettings',
   usage: 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET',
@@ -36,7 +37,7 @@ export class Chat {
       options: {
         ...options,
         env: { ...process.env, ...key },
-        canUseTool: (tool, input, details) => this.#ask(tool, input, details.signal),
+        canUseTool: (tool, input, details) => this.#ask(tool, input, details),
         stderr: (text) => {
           this.#complaint = text.trim().split('\n').at(-1) || this.#complaint;
           console.error(`claude: ${text.trimEnd()}`);
@@ -80,7 +81,12 @@ export class Chat {
     }
   }
 
-  #ask(tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
+  /** `details` é o que o Claude Code diz do pedido: o motivo, a regra que sugere gravar. */
+  #ask(
+    tool: string,
+    input: Record<string, unknown>,
+    { signal, ...details }: Parameters<CanUseTool>[2],
+  ): Promise<PermissionResult> {
     const ask = randomUUID();
     return new Promise((resolve) => {
       const withdraw = () => {
@@ -90,7 +96,7 @@ export class Chat {
       if (signal.aborted) return withdraw();
       this.#asks.set(ask, resolve);
       signal.addEventListener('abort', withdraw, { once: true });
-      this.#emit({ type: 'ask', chat: this.#id, ask, tool, input });
+      this.#emit({ type: 'ask', chat: this.#id, ask, tool, input, details });
     });
   }
 

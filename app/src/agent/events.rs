@@ -1,6 +1,6 @@
 //! O que uma conversa com o Claude emite, os pedidos de permissão em aberto e o aviso de parar.
 
-use crate::protocol::{Limit, Status};
+use crate::protocol::{Answer, Answers, Limit, Status, Terms};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -10,12 +10,29 @@ use tokio::sync::{oneshot, watch};
 /// O host acrescenta a conversa a que pertence.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
-    Session { model: String },
+    Session {
+        model: String,
+    },
     TextDelta(String),
-    ToolUse { name: String, input: Value },
-    PermissionRequest { id: String, tool: String, input: Value },
-    PermissionClosed { id: String, denied: bool },
-    TurnEnd { ok: bool },
+    ToolUse {
+        name: String,
+        input: Value,
+    },
+    PermissionRequest {
+        id: String,
+        tool: String,
+        input: Value,
+        terms: Terms,
+    },
+    PermissionClosed {
+        id: String,
+        denied: bool,
+        /// O que o usuário respondeu, se eram perguntas.
+        answers: Answers,
+    },
+    TurnEnd {
+        ok: bool,
+    },
     Status(Status),
     Limits(Vec<Limit>),
     Error(String),
@@ -44,25 +61,21 @@ impl Cancel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Answer {
-    Allowed,
-    Denied,
-    /// Quem pediu não precisa mais da resposta.
-    Withdrawn,
-}
-
 /// Pedidos de permissão em aberto.
 pub struct PermissionGate {
     emit: Emit,
-    waiting: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+    waiting: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
 }
+
+/// Ausente se quem pediu não precisa mais da resposta.
+type Reply = Option<Answer>;
 
 /// Avisa que o pedido acabou, mesmo que quem esperava a resposta tenha sido descartado.
 struct Open<'a> {
     gate: &'a PermissionGate,
     id: String,
-    answer: Answer,
+    denied: bool,
+    answers: Answers,
 }
 
 impl Drop for Open<'_> {
@@ -70,7 +83,8 @@ impl Drop for Open<'_> {
         self.gate.waiting().remove(&self.id);
         (self.gate.emit)(AgentEvent::PermissionClosed {
             id: std::mem::take(&mut self.id),
-            denied: self.answer == Answer::Denied,
+            denied: self.denied,
+            answers: std::mem::take(&mut self.answers),
         });
     }
 }
@@ -83,43 +97,54 @@ impl PermissionGate {
         }
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Answer>>> {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Reply>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Pergunta ao usuário. Vale já ao voltar: o pedido pode ser retirado antes de alguém
     /// começar a esperar a resposta. Precisa ser seguida de `wait`.
-    pub fn ask(&self, id: String, tool: String, input: Value) -> oneshot::Receiver<Answer> {
+    pub fn ask(&self, id: String, tool: String, input: Value, terms: Terms) -> oneshot::Receiver<Reply> {
         let (sender, answer) = oneshot::channel();
         self.waiting().insert(id.clone(), sender);
-        (self.emit)(AgentEvent::PermissionRequest { id, tool, input });
+        (self.emit)(AgentEvent::PermissionRequest {
+            id,
+            tool,
+            input,
+            terms,
+        });
         answer
     }
 
     /// Sem resposta possível, conta como negado.
-    pub async fn wait(&self, id: String, answer: oneshot::Receiver<Answer>) -> bool {
+    pub async fn wait(&self, id: String, reply: oneshot::Receiver<Reply>) -> Answer {
         let mut open = Open {
             gate: self,
             id,
-            answer: Answer::Denied,
+            denied: true,
+            answers: Answers::new(),
         };
-        open.answer = answer.await.unwrap_or(Answer::Denied);
-        open.answer == Answer::Allowed
+        let refused = Answer::Deny(String::new());
+        let reply = reply.await.unwrap_or_else(|_| Some(refused.clone()));
+        open.denied = reply.as_ref().is_some_and(Answer::is_denied);
+        if let Some(Answer::Answers(answers)) = &reply {
+            open.answers.clone_from(answers);
+        }
+        reply.unwrap_or(refused)
     }
 
-    pub fn respond(&self, id: &str, allow: bool) {
-        self.close(id, if allow { Answer::Allowed } else { Answer::Denied });
+    pub fn respond(&self, id: &str, answer: Answer) {
+        self.close(id, Some(answer));
     }
 
     /// O pedido foi resolvido de outro modo, e a resposta do usuário não importa mais.
     pub fn withdraw(&self, id: &str) {
-        self.close(id, Answer::Withdrawn);
+        self.close(id, None);
     }
 
-    fn close(&self, id: &str, answer: Answer) {
+    fn close(&self, id: &str, reply: Reply) {
         let sender = self.waiting().remove(id);
         if let Some(sender) = sender {
-            _ = sender.send(answer);
+            _ = sender.send(reply);
         }
     }
 

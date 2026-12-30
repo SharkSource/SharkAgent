@@ -1,5 +1,6 @@
 //! Leitura em voz alta, ditado e conversa por voz.
 
+use super::decision::Kind;
 use super::draft::append;
 use super::{Commands, Entry, Page, State};
 use crate::voice::script::{self, Part};
@@ -85,7 +86,11 @@ impl State {
             && reading.warned.as_ref() != Some(&permission.id)
         {
             reading.warned = Some(permission.id.clone());
-            found.extend(script::parts("Preciso da sua permissão. Responda na tela."));
+            found.extend(script::parts(match permission.kind {
+                Kind::Action { .. } => "Preciso da sua permissão. Responda na tela.",
+                Kind::Plan => "O plano está pronto. Responda na tela.",
+                Kind::Questions(_) => "Tenho uma pergunta. Responda na tela.",
+            }));
         }
         (found, done)
     }
@@ -176,9 +181,7 @@ impl State {
         let current = self.current();
         let status = match self.talk? {
             Talk::Starting => "Abrindo o microfone",
-            _ if current.is_some_and(|current| !current.permissions.is_empty()) => {
-                "Responda ao pedido de permissão acima"
-            }
+            _ if current.is_some_and(|current| !current.permissions.is_empty()) => "Responda no cartão acima",
             Talk::Hearing => "Ouvindo você",
             Talk::Understanding => "Entendendo",
             Talk::Listening if self.reading.as_ref().is_some_and(|reading| reading.sounding) => {

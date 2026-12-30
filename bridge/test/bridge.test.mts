@@ -100,8 +100,9 @@ test('a permissão vai ao app e volta', limit, async () => {
   const bridge = new Bridge();
   await bridge.start('a');
   bridge.tell({ type: 'send', chat: 'a', content: 'grava' });
-  const { ask, tool, input } = await bridge.next((m) => m.type === 'ask');
+  const { ask, tool, input, details } = await bridge.next((m) => m.type === 'ask');
   assert.deepEqual([tool, input], ['Write', { file_path: 'a.txt' }]);
+  assert.deepEqual(details, { toolUseID: 't1' });
   bridge.tell({ type: 'answer', chat: 'a', ask, result: { behavior: 'allow' } });
   assert.equal(await bridge.text('a'), 'permitido');
 
@@ -117,6 +118,7 @@ test('só chama o que está na lista', limit, async () => {
   await bridge.start('a');
   const call = (method: string, ...args: unknown[]) => bridge.request({ type: 'call', chat: 'a', method, args });
   await call('applySettings', { effortLevel: 'high' });
+  assert.equal((await call('setMode', 'plan')).result.mode, 'plan');
   assert.equal((await call('settings')).result.applied.effort, 'high');
   for (const name of ['close', 'constructor', 'toString']) assert.match((await call(name)).error, /não tem/);
   assert.match((await bridge.request({ type: 'call', chat: 'x', method: 'settings' })).error, /terminou/);

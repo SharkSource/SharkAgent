@@ -1,8 +1,11 @@
 //! Testes do estado da interface.
 
 use super::*;
-use crate::protocol::{Brought, LibraryChange, ModelItem, ServerChange};
-use serde_json::json;
+use crate::protocol::{
+    Always, Answer, Brought, LibraryChange, ModelItem, PLAN, Place, QUESTIONS, ServerChange, Terms,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
 
 #[test]
 fn long_paths_lose_the_middle() {
@@ -60,6 +63,7 @@ fn first_message_starts_a_session_and_is_sent_after_it() {
         model: "m1".into(),
         work_dir: r"C:\proj".into(),
         effort: None,
+        mode: Mode::Manual,
     };
     assert_eq!(state.send(), [start]);
     assert!(!state.can_send(), "não inicia duas vezes");
@@ -116,6 +120,7 @@ fn effort_and_limits_follow_the_conversation_on_screen() {
     let status = Status {
         model: "Opus 5.5".into(),
         effort: Some("xhigh".into()),
+        ..Status::default()
     };
     state.event(Event::Status {
         session_id: "s".into(),
@@ -320,13 +325,14 @@ fn voice_never_grants_a_permission() {
         id: "p".into(),
         tool: "Bash".into(),
         input: json!({}),
+        terms: Terms::default(),
     });
     let (warning, _) = spoken(&mut state);
     assert!(warning.starts_with("Preciso da sua permissão"), "{warning}");
     assert_eq!(spoken(&mut state).0, "", "avisa uma vez só");
     assert_eq!(state.said("Sim, pode."), []);
     assert_eq!(state.signal("s"), Signal::Waiting);
-    assert_eq!(state.talk_status(), Some("Responda ao pedido de permissão acima"));
+    assert_eq!(state.talk_status(), Some("Responda no cartão acima"));
 }
 
 #[test]
@@ -432,6 +438,7 @@ fn a_step_shows_whether_it_was_done() {
         id: id.into(),
         tool: "Bash".into(),
         input: json!({ "command": command }),
+        terms: Terms::default(),
     };
     let close = |id: &str, denied| Event::PermissionClosed {
         session_id: "s".into(),
@@ -457,8 +464,8 @@ fn a_step_shows_whether_it_was_done() {
         [Stage::Waiting; 4],
         "o alterado fica com o que sobrou"
     );
-    state.permit(true);
-    state.permit(false);
+    permit(&mut state, Reply::Allow);
+    permit(&mut state, Reply::Deny);
     // A confirmação do agente não mexe no pedido seguinte.
     state.event(close("1", false));
     state.event(close("2", true));
@@ -491,24 +498,23 @@ fn background_conversation_keeps_receiving_and_signals() {
         id: id.into(),
         tool: "run_command".into(),
         input: json!({"command": "x"}),
+        terms: Terms::default(),
     };
     state.event(request("1"));
     state.event(request("2"));
     assert_eq!(state.signal("s"), Signal::Waiting);
     assert!(
-        state.permit(true).is_empty(),
+        permit(&mut state, Reply::Allow).is_empty(),
         "não responde a uma conversa que não está na tela"
     );
 
     state.show(Page::Conversation("s".into()));
     assert_eq!(state.current().unwrap().entries[1], Entry::Agent("ab".into()));
-    let allow = |id: &str, allow| Command::PermissionResponse {
-        session_id: "s".into(),
-        id: id.into(),
-        allow,
-    };
-    assert_eq!(state.permit(true), [allow("1", true)]);
-    assert_eq!(state.permit(false), [allow("2", false)]);
+    assert_eq!(permit(&mut state, Reply::Allow), [response("1", Answer::Allow)]);
+    assert_eq!(
+        permit(&mut state, Reply::Deny),
+        [response("2", Answer::Deny(String::new()))]
+    );
     assert_eq!(state.signal("s"), Signal::Working);
     state.event(Event::TurnEnd {
         session_id: "s".into(),
@@ -1020,4 +1026,236 @@ fn conversations_with_other_providers_are_only_read() {
     state.show(Page::Conversation("nova".into()));
     state.event(history(item("nova", r"C:\proj")));
     assert!(state.has_box());
+}
+
+fn response(id: &str, answer: Answer) -> Command {
+    Command::PermissionResponse {
+        session_id: "s".into(),
+        id: id.into(),
+        answer,
+    }
+}
+
+/// O cartão já está na tela há tempo de ser lido.
+fn read_card(state: &mut State) {
+    if let Some(conversation) = state.current_mut() {
+        conversation.front_since -= Duration::from_secs(1);
+    }
+}
+
+fn permit(state: &mut State, reply: Reply) -> Commands {
+    read_card(state);
+    let id = state
+        .current()
+        .and_then(|current| Some(current.deciding()?.id.clone()));
+    id.map_or_else(Vec::new, |id| state.decide(&id, reply))
+}
+
+fn asks(state: &mut State, id: &str, tool: &str, input: Value, always: Option<Always>) {
+    state.event(Event::PermissionRequest {
+        session_id: "s".into(),
+        id: id.into(),
+        tool: tool.into(),
+        input,
+        terms: Terms {
+            always,
+            ..Terms::default()
+        },
+    });
+}
+
+fn npm() -> Option<Always> {
+    Some(Always {
+        rules: vec!["Bash(npm test *)".into()],
+        places: vec![Place::Folder, Place::User],
+        ..Always::default()
+    })
+}
+
+#[test]
+fn a_stray_key_or_click_grants_nothing() {
+    let mut state = started();
+    asks(&mut state, "1", "Bash", json!({ "command": "npm test" }), npm());
+    asks(&mut state, "2", "Bash", json!({ "command": "npm test" }), npm());
+    assert!(state.card_has_keys());
+    read_card(&mut state);
+    assert_eq!(state.confirm(), [], "nada vem escolhido");
+    assert_eq!(state.decline(), [], "Esc só vale para perguntas");
+    state.move_choice(true);
+    assert_eq!(state.confirm(), [response("1", Answer::Allow)]);
+    // O segundo clique de um duplo não vale para o cartão que apareceu no lugar.
+    assert_eq!(state.decide("2", Reply::Allow), []);
+    assert_eq!(state.confirm(), []);
+    assert_eq!(state.decide("1", Reply::Allow), [], "o pedido já saiu da frente");
+    assert_eq!(state.current().unwrap().permissions.len(), 1);
+
+    // Quem já escreve uma mensagem continua escrevendo.
+    state.set_draft("espere".into());
+    assert!(!state.card_has_keys());
+    // Escrever no cartão destaca a recusa, e nunca uma permissão.
+    state.write_note("2", "use pnpm".into());
+    assert_eq!(state.confirm(), [response("2", Answer::Deny("use pnpm".into()))]);
+}
+
+#[test]
+fn permitting_always_shows_the_rule_and_where_it_lasts() {
+    let mut state = started();
+    asks(&mut state, "1", "Bash", json!({ "command": "npm test" }), npm());
+    let row = |state: &State| state.current().unwrap().deciding().unwrap().rows()[1].clone();
+    assert_eq!(row(&state).grants, ["npm test *"]);
+    assert_eq!(
+        row(&state).legend,
+        "Todo comando que começa assim, nesta pasta, também no terminal"
+    );
+    state.set_place("1", Place::Session);
+    assert!(row(&state).legend.contains("nesta pasta"), "não foi oferecido");
+    state.set_place("1", Place::User);
+    assert!(row(&state).legend.contains("em todas as pastas"));
+    assert_eq!(
+        permit(&mut state, Reply::Always),
+        [response("1", Answer::Always(Place::User))]
+    );
+
+    let edits = Always {
+        edits: true,
+        folders: vec!["C:\\fora\u{202E}".into()],
+        ..Always::default()
+    };
+    asks(&mut state, "2", "Edit", json!({ "file_path": "a" }), Some(edits));
+    assert_eq!(row(&state).grants, [r"C:\fora[U+202E]"]);
+    asks(&mut state, "3", "Edit", json!({ "file_path": "a" }), None);
+    permit(&mut state, Reply::Deny);
+    let rows = state.current().unwrap().deciding().unwrap().rows();
+    assert_eq!(
+        rows.iter().map(|row| row.reply).collect::<Vec<_>>(),
+        [Reply::Allow, Reply::Deny]
+    );
+}
+
+#[test]
+fn questions_are_answered_one_at_a_time() {
+    let mut state = started();
+    let option = |label: &str| json!({ "label": label, "description": "" });
+    let input = json!({ "questions": [
+        { "question": "Cor?", "header": "Cor", "options": [option("Azul"), option("Verde")], "multiSelect": false },
+        { "question": "Frutas?", "header": "", "options": [option("Uva"), option("Pera")], "multiSelect": true },
+    ]});
+    asks(&mut state, "1", QUESTIONS, input.clone(), None);
+    let form = |state: &State| match &state.current().unwrap().deciding().unwrap().kind {
+        Kind::Questions(form) => form.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(form(&state).questions[1].header, "Pergunta 2");
+    assert_eq!(state.confirm(), [], "sem resposta, Enter não faz nada");
+    state.write_note("1", "Roxo".into());
+    state.move_choice(true);
+    assert_eq!(
+        form(&state).current().other,
+        "",
+        "escolha única: a opção troca o texto"
+    );
+    state.move_choice(true);
+    assert_eq!(state.confirm(), [], "falta uma pergunta");
+    assert_eq!(form(&state).at, 1);
+    state.move_choice(true);
+    state.toggle_choice();
+    state.pick("1", 1);
+    state.write_note("1", " Caju ".into());
+    let answers = [("Cor?", "Verde"), ("Frutas?", "Uva, Pera, Caju")];
+    let answers: Vec<_> = answers.map(|(a, b)| (a.to_owned(), b.to_owned())).into();
+    let answer = Answer::Answers(answers.iter().cloned().collect());
+    assert_eq!(state.confirm(), [response("1", answer)]);
+    let last = state.current().unwrap().entries.last().cloned().unwrap();
+    assert!(matches!(last, Entry::Tool(step) if step.said == Some(Said::Questions(answers))));
+
+    asks(&mut state, "2", QUESTIONS, input, None);
+    assert_eq!(state.decline(), [response("2", Answer::Deny(String::new()))]);
+    // Um pedido sem perguntas ainda tem uma tela.
+    asks(&mut state, "3", QUESTIONS, json!({ "questions": [] }), None);
+    assert_eq!(state.current().unwrap().deciding().unwrap().rows().len(), 2);
+}
+
+#[test]
+fn a_plan_stays_in_the_conversation() {
+    let mut state = started();
+    let input = json!({ "plan": "# Plano" });
+    state.event(Event::ToolUse {
+        session_id: "s".into(),
+        name: PLAN.into(),
+        input: input.clone(),
+    });
+    asks(&mut state, "1", PLAN, input.clone(), None);
+    let stages = |state: &State| -> Vec<Stage> {
+        let entries = state.current().unwrap().entries.iter();
+        let plans = entries.filter_map(|entry| match entry {
+            Entry::Tool(step) if step.said == Some(Said::Plan("# Plano".into())) => Some(step.stage),
+            _ => None,
+        });
+        plans.collect()
+    };
+    assert_eq!(stages(&state), [Stage::Waiting]);
+    state.write_note("1", "menor".into());
+    assert_eq!(state.confirm(), [response("1", Answer::Deny("menor".into()))]);
+    asks(&mut state, "2", PLAN, input, None);
+    assert_eq!(
+        stages(&state),
+        [Stage::Denied, Stage::Waiting],
+        "o plano nunca falta na tela"
+    );
+    assert_eq!(
+        permit(&mut state, Reply::ApproveEdits),
+        [response("2", Answer::Approve(Mode::AcceptEdits))]
+    );
+    assert_eq!(stages(&state), [Stage::Denied, Stage::Done]);
+}
+
+#[test]
+fn the_mode_follows_the_conversation_on_screen() {
+    let mut state = ready();
+    assert_eq!(state.set_mode(Mode::Unasked), []);
+    assert_eq!(
+        state.shown_mode(),
+        Mode::Manual,
+        "escondido até ser ligado nos ajustes"
+    );
+    assert_eq!(state.modes().count(), 4);
+    state.allow_unasked(true);
+    assert_eq!(state.modes().count(), 5);
+    state.set_mode(Mode::Unasked);
+    state.set_draft("olá".into());
+    let sent = state.send();
+    assert!(matches!(
+        &sent[..],
+        [Command::StartSession {
+            mode: Mode::Unasked,
+            ..
+        }]
+    ));
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    assert_eq!((state.shown_mode(), state.mode), (Mode::Unasked, Mode::Manual));
+    let set = |mode| Command::SetMode {
+        session_id: "s".into(),
+        mode,
+    };
+    assert_eq!(state.allow_unasked(false), [set(Mode::Manual)]);
+    for mode in [Mode::AcceptEdits, Mode::Plan, Mode::Auto, Mode::Manual] {
+        assert_eq!(
+            state.next_mode(),
+            [set(mode)],
+            "Shift+Tab não chega a Sem perguntas"
+        );
+    }
+    // O Claude entrou em um plano sozinho: só esta conversa muda.
+    let status = Status {
+        mode: Mode::Plan,
+        ..Status::default()
+    };
+    state.event(Event::Status {
+        session_id: "s".into(),
+        status,
+    });
+    assert_eq!((state.shown_mode(), state.mode), (Mode::Plan, Mode::Manual));
 }

@@ -51,8 +51,8 @@ Funções que `call` libera ou vai liberar, cada uma na etapa que a usa:
 
 | Grupo | Funções do SDK |
 |---|---|
-| Etapa 1, prontas | `interrupt`, `setModel`, `applyFlagSettings`, `getSettings` e a de uso do plano |
-| Ajustes | `setPermissionMode`; `updateSettings`, que só grava o estilo e o esforço padrão |
+| Prontas | `interrupt`, `setModel`, `setPermissionMode`, `applyFlagSettings`, `getSettings` e a de uso do plano |
+| Ajustes | `updateSettings`, que só grava o estilo e o esforço padrão |
 | Consultas | `supportedCommands`, `supportedModels`, `supportedAgents`, `getContextUsage`, `accountInfo`, `mcpServerStatus` |
 | Voltar | Arquivos: `rewindFiles`, primeiro com `dryRun`. Conversa: `start` com `resume` e `resumeSessionAt` |
 | Tarefas e servidores | `stopTask`, `reconnectMcpServer`, `toggleMcpServer`, `reloadPlugins`, `reloadSkills` |

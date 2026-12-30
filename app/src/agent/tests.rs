@@ -6,8 +6,9 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, LibraryChange, Offer, Pick,
-    Plugin, ReviewItem, Server, ServerChange, Skill, Source,
+    Answer, Answers, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, LibraryChange,
+    Mode, Offer, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server, ServerChange, Skill, Source,
+    Terms,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -163,6 +164,7 @@ impl Fixture {
             model: model.into(),
             work_dir: self.work_dir.display().to_string(),
             effort: Some("low".into()),
+            mode: Mode::Manual,
         });
     }
 
@@ -287,12 +289,41 @@ impl Fixture {
         .await
     }
 
-    async fn answer(&mut self, allow: bool) {
-        let (id, _) = self.permission().await;
+    /// Responde ao próximo pedido e devolve o que ele mostrou.
+    async fn answer(&mut self, answer: Answer) -> (String, Value, Terms) {
+        let (id, tool, input, terms) = self
+            .until(|event| match event {
+                Event::PermissionRequest {
+                    id,
+                    tool,
+                    input,
+                    terms,
+                    ..
+                } => Some((id.clone(), tool.clone(), input.clone(), terms.clone())),
+                _ => None,
+            })
+            .await;
         self.send(Command::PermissionResponse {
             session_id: self.session.clone(),
             id,
-            allow,
+            answer,
+        });
+        (tool, input, terms)
+    }
+
+    /// Espera a conversa passar para o modo.
+    async fn mode(&mut self, mode: Mode) {
+        self.until(|event| match event {
+            Event::Status { status, .. } if status.mode == mode => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        self.send(Command::SetMode {
+            session_id: self.session.clone(),
+            mode,
         });
     }
 
@@ -642,7 +673,7 @@ async fn one_conversation_works_while_another_is_used() {
     fixture.send(Command::PermissionResponse {
         session_id: first.clone(),
         id,
-        allow: true,
+        answer: Answer::Allow,
     });
     assert_eq!(fixture.until(ended).await, first);
     assert_eq!(fixture.texts(), ["oi", "permitido"]);
@@ -655,7 +686,7 @@ async fn saved_conversation_continues_after_a_restart() {
     fixture.say("eco primeira\ncom detalhes");
     fixture.turn_end().await;
     fixture.say("grava");
-    fixture.answer(true).await;
+    fixture.answer(Answer::Allow).await;
     fixture.turn_end().await;
     fixture.restart().await;
 
@@ -1598,10 +1629,13 @@ async fn the_agent_suggests_and_the_user_decides() {
     let mut fixture = Fixture::new();
     write(fixture.root.join("library/skills/revisar/SKILL.md"), "Revise.");
     fixture.start("fake-a").await;
-    for (allow, expected) in [(false, "negado: O usuário negou esta ação."), (true, "permitido")] {
+    for (answer, expected) in [
+        (Answer::Deny(String::new()), "negado: O usuário negou esta ação."),
+        (Answer::Allow, "permitido"),
+    ] {
         fixture.seen.clear();
         fixture.say("skill shark:revisar");
-        fixture.answer(allow).await;
+        fixture.answer(answer).await;
         assert!(fixture.turn_end().await);
         assert_eq!(fixture.texts().concat(), expected);
     }
@@ -1741,6 +1775,7 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
         model: "x".into(),
         work_dir: fixture.work_dir.join("nada").display().to_string(),
         effort: None,
+        mode: Mode::Manual,
     });
     assert!(fixture.error().await.contains("pasta de trabalho"));
 
@@ -1777,7 +1812,7 @@ async fn real_claude_asks_resumes_and_stops() {
     fixture.send(Command::PermissionResponse {
         session_id: fixture.session.clone(),
         id,
-        allow: true,
+        answer: Answer::Allow,
     });
     assert!(fixture.turn_end().await);
     assert!(fixture.work_dir.join("a.txt").exists());
@@ -1906,7 +1941,7 @@ async fn real_claude_uses_the_library() {
     fixture.send(Command::PermissionResponse {
         session_id: fixture.session.clone(),
         id,
-        allow: true,
+        answer: Answer::Allow,
     });
     assert!(fixture.turn_end().await);
     let reply = fixture.texts().concat();
@@ -1985,28 +2020,30 @@ async fn real_claude_opens_every_conversation() {
     fixture.close().await;
 }
 
+/// Uma pergunta ao Claude Code instalado, como quem o usa em um terminal na pasta.
+async fn terminal(work_dir: &Path, args: &[&str]) -> Value {
+    let installed = Paths {
+        program: None,
+        ..paths(work_dir)
+    };
+    let mut claude = tokio::process::Command::new(super::claude::program(&installed).unwrap());
+    claude
+        .args(["-p", "--model", "haiku", "--output-format", "json"])
+        .args(args);
+    claude.current_dir(work_dir).stdin(std::process::Stdio::null());
+    claude
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    serde_json::from_slice(&claude.output().await.unwrap().stdout).unwrap()
+}
+
 /// A mesma conversa passa do app ao terminal e volta, comece onde começar.
 #[tokio::test]
 #[ignore = "usa o Claude real"]
 async fn real_claude_shares_with_the_terminal() {
     let mut fixture = Fixture::real("haiku").await;
     let work_dir = fixture.work_dir.clone();
-    let program = super::claude::program(&Paths {
-        program: None,
-        ..paths(&fixture.root)
-    })
-    .unwrap();
-    let terminal = async |args: &[&str]| -> Value {
-        let mut claude = tokio::process::Command::new(&program);
-        claude
-            .args(["-p", "--model", "haiku", "--output-format", "json"])
-            .args(args);
-        claude.current_dir(&work_dir).stdin(std::process::Stdio::null());
-        claude
-            .env_remove("CLAUDECODE")
-            .env_remove("CLAUDE_CODE_ENTRYPOINT");
-        serde_json::from_slice(&claude.output().await.unwrap().stdout).unwrap()
-    };
+    let terminal = async |args: &[&str]| terminal(&work_dir, args).await;
     let begin = "Sem usar ferramentas, só lembre: a fruta é jabuticaba. Responda ok";
     let more = "Sem usar ferramentas: qual é a fruta? E lembre também: o número é 4821";
     let end = "Sem usar ferramentas: qual é a fruta e qual é o número?";
@@ -2327,7 +2364,7 @@ async fn real_claude_uses_the_users_servers() {
     fixture.send(Command::PermissionResponse {
         session_id: fixture.session.clone(),
         id,
-        allow: true,
+        answer: Answer::Allow,
     });
     assert!(fixture.turn_end().await);
     assert!(fixture.texts().concat().contains("42"));
@@ -2375,13 +2412,19 @@ async fn claude_answers_and_resumes_through_the_bridge() {
 #[tokio::test]
 async fn claude_waits_for_the_answer_to_each_permission() {
     let mut fixture = Fixture::started().await;
-    for (allow, expected) in [(true, "permitido"), (false, "negado: O usuário negou esta ação.")] {
+    let menor = "negado: O usuário negou esta ação. Em vez disso, ele pediu: menor";
+    for (answer, expected) in [
+        (Answer::Allow, "permitido"),
+        (Answer::Deny(String::new()), "negado: O usuário negou esta ação."),
+        (Answer::Deny(" menor\n".into()), menor),
+    ] {
+        let denied = answer.is_denied();
         fixture.seen.clear();
         fixture.say("grava");
-        fixture.answer(allow).await;
+        fixture.answer(answer).await;
         assert!(fixture.turn_end().await);
         assert_eq!(fixture.texts().concat(), expected);
-        assert_eq!(fixture.closed(), [!allow]);
+        assert_eq!(fixture.closed(), [denied]);
     }
     // O Claude desiste sozinho do pedido.
     fixture.reply("desiste").await;
@@ -2442,6 +2485,261 @@ async fn says_what_claude_code_needs() {
         fixture.request_session("fake-a");
         let error = fixture.error().await;
         assert!(error.contains(expected), "{error}");
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_lasts_returns_only_what_was_shown() {
+    let mut fixture = Fixture::started().await;
+    fixture.say("roda npm test");
+    let (_, _, terms) = fixture.answer(Answer::Always(Place::User)).await;
+    let always = terms.always.unwrap();
+    assert_eq!(always.rules, ["Bash(npm *)"]);
+    assert_eq!(always.places[0], Place::Folder);
+    assert!(fixture.turn_end().await);
+    let reply = fixture.texts().concat();
+    let saved: Value = serde_json::from_str(reply.strip_prefix("permitido ").unwrap()).unwrap();
+    assert_eq!(saved[0]["destination"], "userSettings");
+    assert_eq!(
+        saved[0]["rules"],
+        json!([{ "toolName": "Bash", "ruleContent": "npm *" }])
+    );
+
+    fixture.say("edita");
+    let (_, _, terms) = fixture.answer(Answer::Always(Place::Session)).await;
+    assert!(terms.always.unwrap().edits);
+    fixture.mode(Mode::AcceptEdits).await;
+    assert!(fixture.turn_end().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn questions_and_plans_are_answered_and_stay_in_the_conversation() {
+    let mut fixture = Fixture::started().await;
+    let answers: Answers = [("Qual cor?", "Azul"), ("Quais frutas?", "Uva, a \"Pera\"")]
+        .map(|(question, answer)| (question.to_owned(), answer.to_owned()))
+        .into();
+    fixture.say("pergunta");
+    let (tool, input, _) = fixture.answer(Answer::Answers(answers.clone())).await;
+    assert_eq!(
+        (tool.as_str(), input["questions"][1]["multiSelect"] == true),
+        (QUESTIONS, true)
+    );
+    assert!(fixture.turn_end().await);
+    fixture.say("pergunta");
+    fixture.answer(Answer::Deny(String::new())).await;
+    assert!(fixture.turn_end().await);
+
+    fixture.say("planeja");
+    let (tool, input, _) = fixture.answer(Answer::Deny("Sem testes".into())).await;
+    assert_eq!(
+        (tool.as_str(), &input["plan"]),
+        (PLAN, &json!("# Plano\n\n- Um passo"))
+    );
+    assert!(fixture.turn_end().await);
+    assert!(fixture.texts().concat().contains("Sem testes"));
+    fixture.say("planeja");
+    fixture.answer(Answer::Approve(Mode::AcceptEdits)).await;
+    fixture.mode(Mode::AcceptEdits).await;
+    assert!(fixture.turn_end().await);
+
+    // Na memória e depois de reler do Claude Code, a conversa é a mesma.
+    for again in [false, true] {
+        if again {
+            let session = fixture.session.clone();
+            fixture.restart().await;
+            fixture.session = session;
+        }
+        let tools = fixture
+            .history()
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                HistoryEntry::Tool { input, denied, .. } => Some((input["answers"].clone(), denied)),
+                _ => None,
+            });
+        let expected = [
+            (json!(answers), false),
+            (Value::Null, true),
+            (Value::Null, true),
+            (Value::Null, false),
+        ];
+        assert_eq!(tools.collect::<Vec<_>>(), expected, "relida: {again}");
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn the_mode_changes_at_any_time_and_is_remembered() {
+    let mut fixture = Fixture::started().await;
+    assert_eq!(fixture.reply("modo").await, "default");
+    fixture.say("grava");
+    let (id, _) = fixture.permission().await;
+    fixture.set_mode(Mode::Plan);
+    fixture.mode(Mode::Plan).await;
+    fixture.send(Command::PermissionResponse {
+        session_id: fixture.session.clone(),
+        id,
+        answer: Answer::Allow,
+    });
+    assert!(fixture.turn_end().await);
+    assert_eq!(fixture.reply("modo").await, "plan");
+
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    assert_eq!(fixture.reply("modo").await, "plan");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn without_questions_is_never_remembered() {
+    let mut fixture = Fixture::started().await;
+    assert!(fixture.options().await["allowDangerouslySkipPermissions"].is_null());
+    fixture.begin().await;
+    fixture.set_mode(Mode::Unasked);
+    assert!(fixture.error().await.contains("espere a resposta"));
+    fixture.interrupt();
+    fixture.turn_end().await;
+    assert_eq!(fixture.reply("modo").await, "default");
+
+    fixture.set_mode(Mode::Unasked);
+    assert_eq!(fixture.reply("modo").await, "bypassPermissions");
+    fixture.set_mode(Mode::Manual);
+    fixture.mode(Mode::Manual).await;
+    fixture.set_mode(Mode::Unasked);
+    fixture.mode(Mode::Unasked).await;
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    assert_eq!(fixture.reply("modo").await, "default");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_respects_the_saved_rule() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    let work_dir = fixture.work_dir.clone();
+    let run = |what: &str| format!("Rode com a ferramenta Bash, sem mais nada: npm config get {what}");
+    fixture.say(&run("registry"));
+    let (tool, _, terms) = fixture.answer(Answer::Always(Place::Folder)).await;
+    assert_eq!(tool, "Bash");
+    assert!(fixture.turn_end().await);
+    let file = std::fs::read_to_string(work_dir.join(".claude/settings.local.json")).unwrap();
+    let saved: Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(
+        saved["permissions"]["allow"],
+        json!(terms.always.unwrap().rules),
+        "o que foi mostrado"
+    );
+
+    // Vale aqui, também depois de abrir de novo, sem a pasta pedir confiança outra vez.
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    fixture.seen.clear();
+    fixture.say(&run("cache"));
+    let asked = fixture
+        .until(|event| match event {
+            Event::PermissionRequest { .. } => Some(true),
+            Event::TurnEnd { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+    assert!(!asked && super::trust::is_trusted(&paths(&fixture.root), &work_dir));
+
+    // E no terminal, só nesta pasta.
+    let other = fixture.root.join("outra");
+    std::fs::create_dir_all(&other).unwrap();
+    let ask = run("prefix");
+    let args = ["--no-session-persistence", "--permission-mode", "default", &ask];
+    let (here, there) = tokio::join!(terminal(&work_dir, &args), terminal(&other, &args));
+    assert_eq!(here["permission_denials"], json!([]), "{here}");
+    assert_ne!(there["permission_denials"], json!([]), "{there}");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_asks_questions() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    fixture.say(
+        "Use a ferramenta AskUserQuestion uma vez, com duas perguntas: a cor (azul ou verde, uma escolha) e \
+         as frutas (uva, pera ou caju, várias escolhas). Depois repita as respostas, sem mais ferramentas.",
+    );
+    let (id, input) = fixture
+        .until(|event| match event {
+            Event::PermissionRequest { id, tool, input, .. } if tool == QUESTIONS => {
+                Some((id.clone(), input.clone()))
+            }
+            _ => None,
+        })
+        .await;
+    let questions = input["questions"].as_array().unwrap();
+    assert_eq!(questions[1]["multiSelect"], true);
+    let asked = questions
+        .iter()
+        .map(|question| question["question"].as_str().unwrap().to_owned());
+    let answers: Answers = asked
+        .zip(["Magenta, a \"forte\"", "Uva, Caju"].map(str::to_owned))
+        .collect();
+    fixture.send(Command::PermissionResponse {
+        session_id: fixture.session.clone(),
+        id,
+        answer: Answer::Answers(answers.clone()),
+    });
+    assert!(fixture.turn_end().await);
+    let reply = fixture.texts().concat().to_lowercase();
+    assert!(
+        ["magenta", "uva", "caju"].iter().all(|word| reply.contains(word)),
+        "{reply}"
+    );
+
+    // Relida do Claude Code, a conversa ainda tem as respostas.
+    let session = fixture.session.clone();
+    fixture.restart().await;
+    fixture.session = session;
+    let kept = fixture.history().await.into_iter().find_map(|entry| match entry {
+        HistoryEntry::Tool { name, input, .. } if name == QUESTIONS => Some(input["answers"].clone()),
+        _ => None,
+    });
+    assert_eq!(kept, Some(json!(answers)));
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_plans_before_changing() {
+    let mut fixture = Fixture::real("haiku").await;
+    write(fixture.work_dir.join("a.txt"), "um\n");
+    fixture.start("haiku").await;
+    fixture.set_mode(Mode::Plan);
+    fixture.mode(Mode::Plan).await;
+    fixture.say(
+        "Em a.txt, troque \"um\" por \"dois\". É só isso, sem perguntas: apresente logo o plano com ExitPlanMode.",
+    );
+    let refused = fixture
+        .answer(Answer::Deny("Troque por \"três\", e não por \"dois\"".into()))
+        .await;
+    let approved = fixture.answer(Answer::Approve(Mode::AcceptEdits)).await;
+    for (tool, input, _) in [&refused, &approved] {
+        assert_eq!(tool, PLAN);
+        // O Claude Code guarda os planos na pasta do usuário; estes são do teste.
+        if let Some(file) = input["planFilePath"].as_str() {
+            _ = std::fs::remove_file(file);
+        }
+    }
+    assert_ne!(refused.1["plan"], approved.1["plan"]);
+    fixture.mode(Mode::AcceptEdits).await;
+    assert!(fixture.turn_end().await);
+    let changed = std::fs::read_to_string(fixture.work_dir.join("a.txt")).unwrap();
+    assert_eq!(changed.trim(), "três");
+    if let Some(file) = approved.1["planFilePath"].as_str() {
+        _ = std::fs::remove_file(file);
     }
     fixture.close().await;
 }

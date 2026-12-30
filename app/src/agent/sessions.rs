@@ -7,7 +7,7 @@ use super::config::Paths;
 use super::disk;
 use super::log::log;
 use super::store::{CLAUDE, Conversation};
-use crate::protocol::{ConversationItem, HistoryEntry, Status};
+use crate::protocol::{Answers, ConversationItem, HistoryEntry, Mode, PLAN, QUESTIONS, Status, keep_answers};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +22,9 @@ pub const ATTACHED: &str =
     "Arquivos anexados pelo usuário (abra com as ferramentas os que vierem sem conteúdo):";
 /// O que o Claude recebe quando o usuário nega uma ação aqui.
 pub const DENIED: &str = "O usuário negou esta ação.";
+/// O mesmo, para um plano e para perguntas.
+pub const PLAN_DENIED: &str = "O usuário não aprovou o plano.";
+pub const UNANSWERED: &str = "O usuário preferiu não responder.";
 /// O mesmo, no terminal.
 const DENIED_THERE: &str = "The user doesn't want to";
 
@@ -46,6 +49,9 @@ pub struct Mark {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// O último modo; "Sem perguntas" nunca fica aqui.
+    #[serde(skip_serializing_if = "Mode::is_manual")]
+    pub mode: Mode,
     /// Nome dado em uma versão 1.x. Vale enquanto o Claude Code não tiver um.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -189,6 +195,7 @@ impl Sessions {
         let status = Status {
             model: model_name(&model),
             effort: self.mark(id).effort,
+            mode: self.mark(id).mode,
         };
         if item.model.is_empty() {
             item.model = model;
@@ -388,13 +395,20 @@ fn history(messages: &[Value]) -> History {
             match block["type"].as_str().unwrap_or_default() {
                 "text" => said.push(text(&block["text"])),
                 "image" => images += 1,
-                "tool_result" if block["is_error"] == true => {
+                "tool_result" => {
                     let step = steps.get(block["tool_use_id"].as_str().unwrap_or_default());
-                    let refused = refused(&block["content"]);
-                    if let Some(HistoryEntry::Tool { denied, .. }) =
+                    if let Some(HistoryEntry::Tool { name, input, denied }) =
                         step.and_then(|step| entries.get_mut(*step))
                     {
-                        *denied = refused;
+                        let failed = block["is_error"] == true;
+                        let result = result_text(&block["content"]);
+                        let asked = name == QUESTIONS;
+                        // Estas duas só terminam bem com o sim do usuário.
+                        *denied = failed && (asked || name == PLAN || refused(result));
+                        if asked && !failed {
+                            let answers = read_answers(&input["questions"], result);
+                            keep_answers(input, &answers);
+                        }
                     }
                 }
                 _ => {}
@@ -413,9 +427,31 @@ fn notice(text: &str) -> HistoryEntry {
     HistoryEntry::Notice { text: text.into() }
 }
 
-fn refused(result: &Value) -> bool {
+fn result_text(result: &Value) -> &str {
     let first = result.as_str().or_else(|| result[0]["text"].as_str());
-    first.is_some_and(|text| text.starts_with(DENIED) || text.starts_with(DENIED_THERE))
+    first.unwrap_or_default()
+}
+
+fn refused(result: &str) -> bool {
+    result.starts_with(DENIED) || result.starts_with(DENIED_THERE)
+}
+
+/// As respostas, tiradas do texto que o Claude recebeu: `"pergunta"="resposta"`, separadas por
+/// vírgulas. Uma resposta pode ter aspas; o que a encerra é a pergunta seguinte ou a frase final.
+fn read_answers(questions: &Value, result: &str) -> Answers {
+    let questions = questions.as_array().into_iter().flatten();
+    let questions: Vec<_> = questions
+        .filter_map(|question| question["question"].as_str())
+        .collect();
+    let start = |question: &str| format!("\"{question}\"=\"");
+    let answer = |question: &&str| {
+        let (_, rest) = result.split_once(&start(question))?;
+        let next = questions.iter().map(|other| format!("\", {}", start(other)));
+        let ends = next.filter_map(|next| rest.find(&next)).min();
+        let end = ends.or_else(|| rest.rfind("\". ")).or_else(|| rest.rfind('"'))?;
+        Some(((*question).to_owned(), rest[..end].to_owned()))
+    };
+    questions.iter().filter_map(answer).collect()
 }
 
 /// `made_up` é o que o próprio Claude Code escreveu no lugar do modelo, como um erro.

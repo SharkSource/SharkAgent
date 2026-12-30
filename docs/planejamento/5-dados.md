@@ -31,6 +31,7 @@ erDiagram
 | `used` | sim/não | Já usada no app: não conta como feita por um programa |
 | `work_dir` | texto | Projeto para onde foi movida; vazio usa a pasta original |
 | `model`, `effort` | texto | Os últimos escolhidos no app |
+| `mode` | texto | Último modo de permissão. Manual e "Sem perguntas" não são gravados |
 | `title` | texto | Nome dado em uma versão 1.x, enquanto o Claude Code não tiver um |
 
 Só entram os campos com valor. Estar aberta no terminal (F19) fica só na memória. O modo de exibição entra aqui na etapa 6.
@@ -106,7 +107,7 @@ Não há índice em disco. A lista de sessões vem do SDK e fica na memória, po
 | Ação | Usuário na tela | Claude, na conversa | Pasta aberta |
 |---|---|---|---|
 | Alterar arquivos do projeto | Sim | Conforme o modo e as regras | Não |
-| Gravar regra de permissão | Sim | Só por "Permitir sempre", com clique | Só se houver confiança |
+| Gravar regra de permissão | Sim | Só por "Permitir sempre", na tela | Só se houver confiança |
 | Instalar plugin ou servidor | Sim | Só com permissão | Não |
 | Ler `providers.json` e `mcp.json` antigos | Só pela migração | Não | Não |
 | Responder permissão por voz | Não | Não | Não |

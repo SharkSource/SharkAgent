@@ -2,7 +2,7 @@
 
 use crate::action::{self, Action};
 use crate::diff::Kind;
-use crate::protocol::{Command, Event};
+use crate::protocol::{Answer, Command, Event, Mode, PLAN, QUESTIONS};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -122,7 +122,10 @@ impl Console {
         self.state = match self.permissions.front() {
             Some((_, tool, input)) => {
                 print_request(&action::describe(tool, input, &self.options.work_dir));
-                print!("Permitir? (s/n) ");
+                match tool.as_str() {
+                    QUESTIONS => print!("Respostas, separadas por \"|\" (vazio não responde): "),
+                    _ => print!("Permitir? (s/n, ou o que fazer em vez disso) "),
+                }
                 State::Permission
             }
             None => State::Waiting,
@@ -134,6 +137,7 @@ impl Console {
             model,
             work_dir: self.options.work_dir.clone(),
             effort: None,
+            mode: Mode::Manual,
         });
         self.state = State::Waiting;
     }
@@ -142,13 +146,13 @@ impl Console {
     fn line(&mut self, line: String) -> bool {
         let line = line.trim();
         if self.state == State::Permission {
-            let allow = matches!(line.to_lowercase().as_str(), "s" | "sim");
-            if let Some((id, ..)) = self.permissions.pop_front() {
+            if let Some((id, tool, input)) = self.permissions.pop_front() {
+                let answer = answer(line, &tool, &input);
                 let session_id = self.session_id.clone();
                 self.send(Command::PermissionResponse {
                     session_id,
                     id,
-                    allow,
+                    answer,
                 });
             }
             self.ask_permission();
@@ -272,6 +276,27 @@ impl Console {
             | Event::Exported { .. }
             | Event::Exited => {}
         }
+    }
+}
+
+/// O que a linha digitada responde ao pedido. Só um sim claro permite.
+fn answer(line: &str, tool: &str, input: &Value) -> Answer {
+    if tool == QUESTIONS {
+        let asked = input["questions"].as_array().into_iter().flatten();
+        let asked = asked.filter_map(|question| question["question"].as_str());
+        let answers = asked.zip(line.split('|').map(str::trim));
+        let answers = answers.map(|(question, answer)| (question.to_owned(), answer.to_owned()));
+        return if line.is_empty() {
+            Answer::Deny(String::new())
+        } else {
+            Answer::Answers(answers.collect())
+        };
+    }
+    match line.to_lowercase().as_str() {
+        "s" | "sim" if tool == PLAN => Answer::Approve(Mode::Manual),
+        "s" | "sim" => Answer::Allow,
+        "" | "n" | "não" | "nao" => Answer::Deny(String::new()),
+        _ => Answer::Deny(line.to_owned()),
     }
 }
 

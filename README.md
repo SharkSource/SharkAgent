@@ -41,7 +41,8 @@ app/src/
 │   ├── host.rs       conversas abertas, inclusive em segundo plano
 │   ├── claude.rs     uma conversa com o Claude, os modelos e os limites
 │   ├── bridge.rs     abre a ponte em Node (pasta bridge/) e baixa o Agent SDK
-│   ├── events.rs     o que uma conversa emite e os pedidos de permissão
+│   ├── events.rs     o que uma conversa emite e os pedidos que esperam resposta
+│   ├── asks.rs       o que mostrar de cada pedido e o que devolver ao Claude Code
 │   ├── sessions.rs   as conversas do Claude Code e as marcas do app (sessions.json)
 │   ├── terminal.rs   conversas abertas em um terminal
 │   ├── trust.rs      confiança em uma pasta (trust.json)
@@ -240,8 +241,8 @@ mensagem quando você faz uma pausa de quase um segundo, e a resposta é falada 
 escrita. Falar por cima cala a voz e interrompe o agente; se não eram palavras, ela continua de
 onde parou. Com caixas de som funciona, mas com fone é mais fácil interromper.
 
-Pedidos de permissão são avisados em voz alta, mas só valem com clique, porque o microfone
-também ouve outras pessoas. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
+Permissões, perguntas e planos são avisados em voz alta, mas só se respondem na tela, porque o
+microfone também ouve outras pessoas. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
 fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e de ditado.
 
 ## Skills e plugins
@@ -299,17 +300,39 @@ valores aceitam `${VARIAVEL}`, trocada pela variável de ambiente do Windows.
 
 O Claude trabalha no app como no terminal: com os seus plugins, skills, agentes, hooks, permissões, servidores
 MCP e o seu `CLAUDE.md`. Os servidores e a biblioteca do app somam-se a isso. O app não muda essas
-configurações.
+configurações, a não ser pela regra que você manda gravar em **Permitir sempre**.
 
 O que vem **dentro de uma pasta** pede antes a sua confiança, porque pode rodar programas: hooks, servidores,
 comandos, permissões, skills e o `CLAUDE.md` dela. Na primeira vez, um cartão mostra o que ela traz, com
 **Confiar** e **Abrir sem isto**. Sem a sua resposta, nada disso é carregado. Se os hooks, os servidores ou a
 lista de skills mudarem, o app pergunta de novo.
 
-## Permissões e segurança
+## Permissões, perguntas e planos
+
+Quando o Claude precisa de você, um cartão aparece acima da caixa de mensagem. As setas escolhem e `Enter`
+confirma; nada vem escolhido, e um cartão que acabou de aparecer ainda não aceita permissões, para uma tecla
+perdida não liberar nada.
+
+- **Permissão:** mostra o comando ou a alteração por inteiro. **Permitir uma vez**, **Permitir sempre** ou
+  **Negar**, com um texto opcional sobre o que fazer em vez disso. **Permitir sempre** mostra a regra que será
+  gravada no Claude Code, que também vale no terminal, e **Mudar onde vale** escolhe entre esta pasta, todas
+  as pastas e só esta conversa.
+- **Perguntas:** uma por vez, com as opções e um campo para outra resposta. `Esc` recusa responder.
+- **Plano:** fica na conversa. Você aprova aceitando as edições, aprova vendo cada uma ou diz o que mudar.
+
+O modo fica embaixo da caixa, ao lado da pasta, e `Shift+Tab` passa ao próximo:
+
+| Modo | O que faz |
+|---|---|
+| Manual | Pergunta antes de alterar arquivos e rodar comandos |
+| Aceitar edições | Altera arquivos da pasta sem perguntar |
+| Planejar | Só lê e propõe um plano |
+| Automático | O Claude Code avalia cada ação e só pergunta na dúvida |
+| Sem perguntas | Não pergunta nada. Só aparece se ligado em Ajustes › Geral, e a conversa não volta nele quando o app reabre |
+
+## Segurança
 
 - Valem as suas regras do Claude Code e, nas pastas em que você confia, as da pasta.
-- O que ele pede para fazer aparece na tela, com a alteração, e só acontece se você permitir.
 - **Servidores MCP:** um servidor local é um programa e roda com os seus privilégios. As chaves dos que
   vêm em plugins saem das variáveis de ambiente; as dos seus ficam no `mcp.json`.
 - Um comando autorizado roda com os seus privilégios, sem sandbox.

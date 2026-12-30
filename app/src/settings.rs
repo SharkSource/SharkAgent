@@ -2,6 +2,7 @@
 
 use crate::agent::disk;
 use crate::agent::log::log;
+use crate::protocol::Mode;
 use crate::voice::Speaker;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
@@ -47,6 +48,10 @@ pub struct Settings {
     pub model: String,
     /// Último esforço escolhido; vazio, o padrão do modelo.
     pub effort: String,
+    /// Último modo de permissão; "Sem perguntas" nunca fica aqui.
+    pub mode: Mode,
+    /// Mostrar "Sem perguntas" entre os modos.
+    pub bypass_allowed: bool,
     /// Ler em voz alta cada resposta que termina.
     pub read_aloud: bool,
     /// Quanto a voz fala mais rápido que o normal, em porcentagem.

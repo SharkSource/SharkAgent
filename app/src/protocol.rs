@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Da interface para o agente.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +60,11 @@ pub enum Command {
         work_dir: String,
         /// Um de `EFFORTS`; sem ele, o padrão do modelo.
         effort: Option<String>,
+        mode: Mode,
+    },
+    SetMode {
+        session_id: String,
+        mode: Mode,
     },
     SetEffort {
         session_id: String,
@@ -110,7 +116,7 @@ pub enum Command {
     PermissionResponse {
         session_id: String,
         id: String,
-        allow: bool,
+        answer: Answer,
     },
     Interrupt {
         session_id: String,
@@ -308,6 +314,98 @@ pub const EFFORTS: [(&str, &str); 5] = [
     ("max", "Máximo"),
 ];
 
+/// O que o Claude faz sem perguntar. No arquivo e no SDK, os nomes são os do Claude Code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[default]
+    #[serde(rename = "default")]
+    Manual,
+    AcceptEdits,
+    Plan,
+    Auto,
+    /// "Sem perguntas": só aparece se o usuário o ligar, e nunca é lembrado.
+    #[serde(rename = "bypassPermissions")]
+    Unasked,
+}
+
+impl Mode {
+    pub fn is_manual(&self) -> bool {
+        *self == Self::Manual
+    }
+}
+
+/// As ferramentas com que o Claude pergunta ao usuário e apresenta um plano.
+pub const QUESTIONS: &str = "AskUserQuestion";
+pub const PLAN: &str = "ExitPlanMode";
+
+/// O que o Claude Code diz de um pedido, além da ação.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Terms {
+    /// Por que perguntou; vazio se não há nada além do comum.
+    pub reason: String,
+    /// O que "Permitir sempre" faria; ausente se ele não vale para este pedido.
+    pub always: Option<Always>,
+}
+
+/// Uma permissão que vale além deste pedido. Tudo o que ela libera está aqui, para o usuário ver.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Always {
+    /// Como o Claude Code as grava, ex.: "Bash(npm test *)".
+    pub rules: Vec<String>,
+    /// Pastas fora do projeto que passam a valer nesta conversa.
+    pub folders: Vec<String>,
+    /// A conversa passa para o modo Aceitar edições.
+    pub edits: bool,
+    /// Onde as regras podem ser gravadas; o primeiro é o sugerido.
+    pub places: Vec<Place>,
+}
+
+/// Onde uma regra é gravada. Os nomes são os do Claude Code. Falta o arquivo que vai junto com o
+/// projeto: mudá-lo faria a pasta pedir confiança de novo, a este usuário e aos outros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Place {
+    /// Na pasta, só para este usuário.
+    #[serde(rename = "localSettings")]
+    Folder,
+    #[serde(rename = "userSettings")]
+    User,
+    /// Só nesta conversa.
+    #[serde(rename = "session")]
+    Session,
+}
+
+/// De cada pergunta do Claude, pelo texto dela, a resposta.
+pub type Answers = BTreeMap<String, String>;
+
+/// A resposta do usuário a um pedido.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Allow,
+    /// Aceita também o que `Terms::always` propõe, com as regras gravadas ali.
+    Always(Place),
+    /// Com o que fazer em vez disso, que pode ser vazio.
+    Deny(String),
+    Answers(Answers),
+    /// Aprova o plano e segue no modo informado.
+    Approve(Mode),
+}
+
+impl Answer {
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Deny(_))
+    }
+}
+
+/// As respostas ficam junto das perguntas, como no resultado que o Claude recebe.
+pub fn keep_answers(input: &mut Value, answers: &Answers) {
+    if input.is_object() && !answers.is_empty() {
+        input["answers"] = serde_json::json!(answers);
+    }
+}
+
 /// Como está uma conversa. O que o Claude Code não informa fica vazio.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -315,6 +413,7 @@ pub struct Status {
     /// Nome do modelo para mostrar, ex.: "Opus 5.5".
     pub model: String,
     pub effort: Option<String>,
+    pub mode: Mode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -538,6 +637,7 @@ pub enum Event {
         id: String,
         tool: String,
         input: Value,
+        terms: Terms,
     },
     /// O pedido acabou: foi respondido ou não vale mais.
     PermissionClosed {

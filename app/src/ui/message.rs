@@ -6,9 +6,9 @@ use crate::agent::attach;
 use crate::agent::config::Paths;
 use crate::agent::servers::ServerForm;
 use crate::dictation::Heard;
-use crate::protocol::{Event, ItemChange, LibraryChange};
+use crate::protocol::{Event, ItemChange, LibraryChange, Mode, Place};
 use crate::settings::Theme;
-use crate::state::{Dialog, Dictation, Page, ProjectChange, Talk, Target};
+use crate::state::{Dialog, Dictation, Page, ProjectChange, Reply, Talk, Target};
 use crate::update;
 use crate::voice::{Speaker, speakers};
 use windows_reactor::*;
@@ -73,7 +73,26 @@ pub(super) enum Message {
     /// Tecla Enter: completa a skill destacada ou envia, se houver o que enviar.
     Enter,
     Stop,
-    Permit(bool),
+    /// Responde ao pedido informado.
+    Decide(String, Reply),
+    /// Move o destaque do cartão; verdadeiro desce.
+    MoveChoice(bool),
+    ToggleChoice,
+    /// Enter no cartão.
+    Confirm,
+    /// Escolhe a opção da posição informada na pergunta que está na tela.
+    Pick(String, usize),
+    ShowQuestion(String, usize),
+    Respond(String),
+    /// Esc no cartão.
+    Decline,
+    Note(String, String),
+    Place(String, Place),
+    FocusCard,
+    Mode(Mode),
+    /// Shift+Tab.
+    NextMode,
+    AllowUnasked(bool),
     Change(String, ItemChange),
     ChangeProject(String, ProjectChange),
     AskDeleteProject(String),
@@ -231,6 +250,15 @@ impl Chat {
             Message::FocusInput => {
                 _ = self.refs.input.request_focus();
             }
+            Message::FocusCard => {
+                _ = self.refs.card.request_focus();
+            }
+            Message::MoveChoice(down) => state.move_choice(down),
+            Message::ToggleChoice => state.toggle_choice(),
+            Message::Pick(id, option) => state.pick(&id, option),
+            Message::ShowQuestion(id, index) => state.show_question(&id, index),
+            Message::Note(id, text) => state.write_note(&id, text),
+            Message::Place(id, place) => state.set_place(&id, place),
             Message::MoveSkill(down) => {
                 state.move_mention(down);
                 if let Some(mention) = &state.mention {

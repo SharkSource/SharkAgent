@@ -4,6 +4,7 @@
 mod adding;
 mod answer;
 mod chat;
+mod decision;
 mod header;
 mod library;
 mod message;
@@ -16,7 +17,7 @@ mod theme;
 use crate::agent::config::{self, Paths};
 use crate::agent::servers;
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event, LibraryChange, ServerChange};
+use crate::protocol::{Command, Event, LibraryChange, Mode, ServerChange};
 use crate::settings::{ProjectMark, Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Link, Page, State};
 use crate::update;
@@ -164,6 +165,13 @@ impl Chat {
 /// O que decide a ordem dos itens da lateral: de cada conversa, se está fixada, se está
 /// arquivada e a seção; e as escolhas para os projetos.
 type Order = (Vec<(String, bool, bool, String)>, Vec<ProjectMark>);
+
+/// O pedido na tela e a pergunta dele que está à mostra.
+fn deciding(state: &State) -> Option<(String, usize)> {
+    let (id, at) = state.current()?.deciding()?.step();
+    Some((id.to_owned(), at))
+}
+
 /// Faz o que o diálogo propôs.
 fn accept(state: &mut State, dialog: Dialog) -> Commands {
     let path = Paths::from_env().providers;
@@ -216,6 +224,8 @@ impl Component for Chat {
         state.read_aloud = settings.read_aloud;
         state.effort = Some(settings.effort.clone()).filter(|effort| !effort.is_empty());
         state.marks = settings.projects.clone();
+        state.mode = settings.mode;
+        state.can_unask = settings.bypass_allowed;
         state.restoring = Some(settings.tabs.clone());
         let chat = Self {
             bridge: bridge.clone(),
@@ -249,6 +259,7 @@ impl Component for Chat {
             scroll_timer: None,
             refs: chat::Refs {
                 input: ElementRef::new(),
+                card: ElementRef::new(),
                 scroll: ElementRef::new(),
                 search: ElementRef::new(),
                 skills: ElementRef::new(),
@@ -272,7 +283,11 @@ impl Component for Chat {
         let talking = self.state.talk.is_some();
         let (mut scroll, mut resume) = (false, false);
         // Estes botões somem com o clique, e o foco iria parar em outro controle.
-        let vanishing = matches!(message, Message::Stop | Message::Permit(_));
+        let vanishing = matches!(
+            message,
+            Message::Stop | Message::Decide(..) | Message::Confirm | Message::Respond(_) | Message::Decline
+        );
+        let asked = deciding(&self.state);
         let state = &mut self.state;
         let commands = match message {
             Message::Agent(events) => {
@@ -374,7 +389,20 @@ impl Component for Chat {
                 commands
             }
             Message::Stop => state.stop(),
-            Message::Permit(allow) => state.permit(allow),
+            Message::Decide(id, reply) => state.decide(&id, reply),
+            Message::Confirm => state.confirm(),
+            Message::Respond(id) => state.respond(&id),
+            Message::Decline => state.decline(),
+            Message::Mode(mode) => {
+                crate::menus::close_panel();
+                state.set_mode(mode)
+            }
+            Message::NextMode => state.next_mode(),
+            Message::AllowUnasked(allowed) => {
+                let commands = state.allow_unasked(allowed);
+                self.change_settings(|settings| settings.bypass_allowed = allowed);
+                commands
+            }
             Message::Change(id, change) => state.change(id, change),
             Message::Fork(session_id) => vec![Command::ForkConversation { session_id }],
             Message::Terminal(session_id, true) => vec![Command::OpenTerminal { session_id }],
@@ -434,12 +462,23 @@ impl Component for Chat {
             // Se a leitura foi encerrada ou trocada, isto vale só para a próxima.
             self.narrator.pause(false);
         }
-        let deciding = self
-            .state
-            .current()
-            .is_some_and(|current| !current.permissions.is_empty());
-        if vanishing && !deciding {
-            _ = self.refs.input.request_focus();
+        let mode = self.state.mode;
+        if mode != Mode::Unasked && mode != self.settings.mode {
+            self.change_settings(|settings| settings.mode = mode);
+        }
+        let now = deciding(&self.state);
+        if now.is_some() {
+            let plan = self.state.current();
+            let plan = plan.is_some_and(|current| decision::replaces_box(&self.state, current));
+            // Quem está escrevendo continua onde está.
+            let free = self.state.composing().text.is_empty() || plan;
+            let quiet = self.state.dictation == Dictation::Off && self.state.talk.is_none();
+            if now != asked && free && quiet && self.state.dialog.is_none() {
+                self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusCard));
+            }
+        } else if vanishing {
+            // Só depois do desenho: no lugar do plano, a caixa ainda não existe.
+            self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
         }
         let order = self.state.list.iter();
         let order: Vec<_> = order

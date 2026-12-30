@@ -55,6 +55,7 @@ export async function forkSession(id, { title } = {}) {
 export function query({ prompt, options }) {
   const session_id = options.resume ?? options.sessionId;
   const state = { model: options.model ?? 'fake-a', effort: options.effort ?? 'medium' };
+  let mode = options.permissionMode ?? 'default';
   let stop = () => {};
   let closed = false;
   const closing = new Promise((done) => (stop = done)).then(() => (closed = true));
@@ -76,18 +77,32 @@ export function query({ prompt, options }) {
     }
   }
 
-  async function* tool(name, input) {
+  // O começo do que o Claude Code grava em cada resposta, que muda de uma para outra.
+  const results = {
+    AskUserQuestion: ({ answers = {} }) => {
+      const said = Object.entries(answers).map(([question, answer]) => `"${question}"="${answer}"`);
+      return `The user answered: ${said.join(', ')}. Read the answers carefully — they may change what you do.`;
+    },
+  };
+
+  async function* tool(name, input, details) {
     const id = randomUUID();
     save('assistant', [{ type: 'tool_use', id, name, input }]);
     yield { type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] }, session_id };
     const abort = new AbortController();
-    const asked = options.canUseTool(name, input, { signal: abort.signal, toolUseID: 't1' });
+    const asked = options.canUseTool(name, input, { signal: abort.signal, toolUseID: 't1', ...details });
     if (input.withdrawn) abort.abort(); // Logo em seguida, que é o caso mais difícil.
     const answer = await asked;
     const denied = answer.behavior !== 'allow';
-    const content = denied ? answer.message : 'feito';
+    const content = denied ? answer.message : (results[name]?.(answer.updatedInput) ?? 'feito');
     save('user', [{ type: 'tool_result', tool_use_id: id, content, is_error: denied }]);
+    for (const update of answer.updatedPermissions ?? []) {
+      if (update.type !== 'setMode') continue;
+      mode = update.mode;
+      yield { type: 'system', subtype: 'status', status: null, permissionMode: mode, session_id };
+    }
     yield* text(!denied ? 'permitido' : `negado: ${answer.message}`);
+    if (answer.updatedPermissions) yield* text(` ${JSON.stringify(answer.updatedPermissions)}`);
   }
 
   async function* turn(content) {
@@ -101,7 +116,7 @@ export function query({ prompt, options }) {
       write(session_id, { info, messages: [] });
     }
     save('user', content);
-    yield { type: 'system', subtype: 'init', model: state.model, session_id };
+    yield { type: 'system', subtype: 'init', model: state.model, permissionMode: mode, session_id };
     let stopped = false;
     const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
     if (/^[/@]/.test(word)) yield* text(message); // Uma skill: mostra o que chegou.
@@ -112,6 +127,22 @@ export function query({ prompt, options }) {
     else if (word === 'opcoes') yield* text(JSON.stringify(options, (k, v) => (k === 'env' ? undefined : v)));
     else if (word === 'chave') yield* text(options.env.ANTHROPIC_API_KEY ?? 'nenhuma');
     else if (word === 'grava') yield* tool('Write', { file_path: 'a.txt' });
+    else if (word === 'roda') {
+      const rules = [{ toolName: 'Bash', ruleContent: `${said.split(' ')[0]} *` }];
+      const suggestions = [{ type: 'addRules', rules, behavior: 'allow', destination: 'localSettings' }];
+      yield* tool('Bash', { command: said }, { suggestions, decisionReason: 'This command requires approval' });
+    } else if (word === 'edita') {
+      const suggestions = [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }];
+      yield* tool('Edit', { file_path: 'a.txt', old_string: 'x', new_string: 'y' }, { suggestions });
+    } else if (word === 'pergunta') {
+      const options = (...labels) => labels.map((label) => ({ label, description: `Usar ${label}` }));
+      const questions = [
+        { question: 'Qual cor?', header: 'Cor', options: options('Azul', 'Verde'), multiSelect: false },
+        { question: 'Quais frutas?', header: 'Frutas', options: options('Uva', 'Pera'), multiSelect: true },
+      ];
+      yield* tool('AskUserQuestion', { questions }, { requiresUserInteraction: true });
+    } else if (word === 'planeja') yield* tool('ExitPlanMode', { plan: '# Plano\n\n- Um passo' });
+    else if (word === 'modo') yield* text(mode);
     else if (word === 'desiste') yield* tool('Write', { withdrawn: true });
     else if (word === 'sem-conta') {
       yield { type: 'assistant', error: 'authentication_failed', message: { content: [] }, session_id };
@@ -155,6 +186,11 @@ export function query({ prompt, options }) {
     initializationResult: async () => ({ models, account, claude_code_version }),
     interrupt: async () => interrupt(),
     setModel: async (model) => void (state.model = model),
+    setPermissionMode: async (asked) => {
+      const allowed = asked !== 'bypassPermissions' || options.allowDangerouslySkipPermissions;
+      if (!allowed) throw new Error('the session was not launched with --dangerously-skip-permissions');
+      return { mode: (mode = asked) };
+    },
     applyFlagSettings: async ({ effortLevel }) => void (state.effort = effortLevel),
     getSettings: async () => ({ applied: { ...state } }),
     usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({

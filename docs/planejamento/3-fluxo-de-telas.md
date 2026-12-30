@@ -81,15 +81,17 @@ Uma lista de verificação, que some quando tudo está certo:
 
 ### Pedido de permissão
 
-Um cartão acima da caixa, com o que será feito e o motivo. Botões: **Permitir**, **Permitir sempre** e **Negar**. "Permitir sempre" abre a regra e o lugar onde será gravada, antes de confirmar. Negar aceita um texto, que o Claude recebe.
+Um cartão acima da caixa, com o que será feito e o motivo. As respostas são linhas: **Permitir uma vez**, **Permitir sempre** e **Negar**. A linha "Permitir sempre" já mostra a regra e onde vale, e **Mudar onde vale** troca o lugar: esta pasta, todas as pastas ou só esta conversa. Em alterações de arquivos, ela é **Aceitar todas as edições desta conversa**. Negar aceita um texto, que o Claude recebe. As setas escolhem e `Enter` confirma; nada vem escolhido.
+
+O arquivo que vai junto com o projeto (`.claude/settings.json`) não é oferecido: mudá-lo faria a pasta pedir confiança de novo.
 
 ### Pergunta do Claude
 
-Um cartão com até quatro perguntas, as opções e um campo livre. `Esc` recusa responder.
+Um cartão com até quatro perguntas, uma por vez, com as opções e um campo livre. As abas mostram as já respondidas. `Esc` recusa responder. As respostas ficam na conversa.
 
 ### Plano
 
-O plano formatado. Botões: **Aprovar e aceitar edições**, **Aprovar e pedir cada uma**, **Pedir mudanças**.
+O plano formatado fica na conversa. No lugar da caixa, um cartão pergunta se é para segui-lo: **Aprovar e aceitar edições**, **Aprovar e pedir cada uma**, **Pedir mudanças**.
 
 ### Voltar até aqui
 

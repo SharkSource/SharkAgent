@@ -1,6 +1,7 @@
 //! O agente: conduz o Claude Code e guarda as conversas.
 //! A interface conversa com ele só pelos canais, com as mensagens de `protocol`.
 
+mod asks;
 pub mod attach;
 mod bridge;
 mod claude;

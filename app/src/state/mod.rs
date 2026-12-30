@@ -3,6 +3,7 @@
 
 mod account;
 mod conversation;
+mod decision;
 mod draft;
 mod extensions;
 mod places;
@@ -15,15 +16,16 @@ use crate::action::Stage;
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Account, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Plugin, Server,
-    Skill, Status,
+    Account, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Mode, Plugin,
+    Server, Skill, Status,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 pub use account::remaining;
-pub use conversation::{Conversation, Entry, Permission, Signal, Step};
+pub use conversation::{Conversation, Entry, Said, Signal, Step};
+pub use decision::{Form, Kind, MODES, Permission, Reply, Row, place_name};
 pub use draft::{Draft, Mention};
 use draft::{append, title};
 pub use extensions::{Check, ImportForm, size_label};
@@ -165,6 +167,10 @@ pub struct State {
     pub preferred: String,
     /// Esforço das próximas conversas; nenhum, o padrão do modelo.
     pub effort: Option<String>,
+    /// Modo das próximas conversas.
+    pub mode: Mode,
+    /// O usuário ligou "Sem perguntas" nos ajustes.
+    pub can_unask: bool,
     /// Limites de uso do plano; nada, até o Claude Code os informar.
     pub limits: Option<Vec<Limit>>,
     limits_asked: Option<Instant>,
@@ -216,6 +222,8 @@ impl State {
             checking: false,
             preferred: String::new(),
             effort: None,
+            mode: Mode::Manual,
+            can_unask: false,
             limits: None,
             limits_asked: None,
             query: String::new(),
@@ -451,9 +459,10 @@ impl State {
                 id,
                 tool,
                 input,
+                terms,
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
-                    conversation.ask(id, &tool, &input);
+                    conversation.ask(id, &tool, &input, &terms);
                 }
             }
             Event::PermissionClosed {
@@ -462,11 +471,8 @@ impl State {
                 denied,
             } => {
                 // O que o usuário respondeu já saiu da fila.
-                if let Some(conversation) = self.open.get_mut(&session_id)
-                    && let Some(at) = conversation.permissions.iter().position(|p| p.id == id)
-                    && let Some(permission) = conversation.permissions.remove(at)
-                {
-                    conversation.settle(permission.entry, denied);
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.close_request(&id, denied);
                 }
             }
             Event::TurnEnd { session_id, ok } => {
@@ -565,6 +571,7 @@ impl State {
                     status,
                     entries,
                     permissions: VecDeque::new(),
+                    front_since: Instant::now(),
                     busy,
                     draft: Draft::default(),
                     outdated: false,
@@ -595,14 +602,20 @@ impl State {
             active_model: model,
             status: Status {
                 effort: self.effort.clone(),
+                mode: self.mode,
                 ..Status::default()
             },
             entries: Vec::new(),
             permissions: VecDeque::new(),
+            front_since: Instant::now(),
             busy: false,
             draft: Draft::default(),
             outdated: false,
         };
+        if self.mode == Mode::Unasked {
+            // Vale só para esta conversa.
+            self.mode = Mode::Manual;
+        }
         let say = conversation.say(message);
         self.open.insert(session_id.clone(), conversation);
         // A aba nova vira a da conversa, no mesmo lugar.

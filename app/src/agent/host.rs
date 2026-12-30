@@ -12,7 +12,8 @@ use super::sessions::{Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
 use super::{attach, collection, export, incoming, library, mcp, servers, terminal, trust};
 use crate::protocol::{
-    Command, ConversationItem, Event, HistoryEntry, ItemChange, ReviewItem, Status, step_of,
+    Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, ReviewItem, Status, keep_answers,
+    step_of,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
@@ -210,6 +211,7 @@ pub async fn serve(
         running: BTreeSet::new(),
         sent: HashSet::new(),
         claimed: HashSet::new(),
+        unasked: HashSet::new(),
         live: Arc::clone(&live),
         additions: Arc::clone(&finder.additions),
         active: String::new(),
@@ -273,10 +275,10 @@ pub async fn serve(
             Some(Command::PermissionResponse {
                 session_id,
                 id,
-                allow,
+                answer,
             }) => {
                 if let Some(session) = find(&live, &session_id) {
-                    session.agent().respond_permission(&id, allow);
+                    session.agent().respond_permission(&id, answer);
                 }
             }
             Some(Command::UserMessage {
@@ -396,6 +398,8 @@ struct Host {
     sent: HashSet<String>,
     /// O usuário quis continuar aqui, mesmo com o terminal aberto.
     claimed: HashSet<String>,
+    /// Conversas em "Sem perguntas". Só na memória: ao abrir de novo o app, voltam a perguntar.
+    unasked: HashSet<String>,
     additions: Additions,
     /// Conversa aberta na interface. Ociosa, só ela mantém o agente.
     active: String,
@@ -471,6 +475,7 @@ impl Host {
                 model,
                 work_dir,
                 effort,
+                mode,
             } => {
                 let item = ConversationItem {
                     session_id: uuid(),
@@ -481,12 +486,16 @@ impl Host {
                     ..ConversationItem::default()
                 };
                 self.activate(&item.session_id).await;
+                if mode == Mode::Unasked {
+                    self.unasked.insert(item.session_id.clone());
+                }
                 let conversation = Conversation {
                     item,
                     entries: Vec::new(),
                     state: Value::Null, // Nada a retomar.
                     status: Status {
                         effort,
+                        mode,
                         ..Status::default()
                     },
                 };
@@ -510,6 +519,7 @@ impl Host {
                 self.sessions
                     .change(&session_id, |mark| mark.effort = Some(effort))
             }
+            Command::SetMode { session_id, mode } => self.set_mode(&session_id, mode).await,
             Command::DeleteConversation { session_id } => self.delete(&session_id).await,
             Command::ForkConversation { session_id } => {
                 let busy = find(&self.live, &session_id).is_some_and(|session| session.busy());
@@ -580,6 +590,42 @@ impl Host {
         for session in self.live().values() {
             session.stale.store(true, SeqCst);
         }
+    }
+
+    async fn set_mode(&mut self, id: &str, mode: Mode) -> Result<()> {
+        let session = find(&self.live, id);
+        if let Some(session) = &session
+            && !session.agent().accepts_mode(mode)
+        {
+            if session.busy() {
+                let status = session.conversation().status.clone();
+                self.outlet.send(Event::Status {
+                    session_id: id.to_owned(),
+                    status,
+                });
+                bail!("espere a resposta terminar para passar para Sem perguntas");
+            }
+            // Só vale em um Claude Code aberto para isso; a próxima mensagem abre outro.
+            session.conversation().status.mode = mode;
+            self.close(id).await;
+        } else if let Some(session) = session {
+            Arc::clone(session.agent()).set_mode(mode);
+            session.conversation().status.mode = mode;
+        }
+        if let Some(conversation) = self.kept.get_mut(id) {
+            conversation.status.mode = mode;
+        }
+        self.keep_mode(id, mode)
+    }
+
+    /// Lembra o modo da conversa para a próxima vez, menos "Sem perguntas".
+    fn keep_mode(&mut self, id: &str, mode: Mode) -> Result<()> {
+        if mode == Mode::Unasked {
+            self.unasked.insert(id.to_owned());
+            return Ok(());
+        }
+        self.unasked.remove(id);
+        self.sessions.change(id, |mark| mark.mode = mode)
     }
 
     async fn change_item(&mut self, id: &str, change: ItemChange) -> Result<()> {
@@ -714,6 +760,7 @@ impl Host {
                 work_dir: item.work_dir,
                 model: item.model,
                 effort: None,
+                mode: Mode::Manual,
                 title: item.title,
             };
             self.sessions.change(&session, |new| *new = mark)?;
@@ -772,6 +819,9 @@ impl Host {
         }
         let mut conversation = self.sessions.read(id).await?;
         conversation.item.outside = self.is_outside(id);
+        if self.unasked.contains(id) {
+            conversation.status.mode = Mode::Unasked;
+        }
         Ok(conversation)
     }
 
@@ -958,7 +1008,13 @@ impl Host {
         if !current {
             return Ok(());
         }
-        session.conversation().item.updated_at = now();
+        let mode = {
+            let mut conversation = session.conversation();
+            conversation.item.updated_at = now();
+            conversation.status.mode
+        };
+        // Um plano aprovado, por exemplo, muda o modo sem passar por `SetMode`.
+        self.keep_mode(&id, mode)?;
         let unneeded = id != self.active || session.stale.load(SeqCst);
         if (unneeded || self.is_outside(&id)) && !session.busy() {
             self.close(&id).await;
@@ -1061,7 +1117,12 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
                 input,
             }
         }
-        AgentEvent::PermissionRequest { id, tool, input } => {
+        AgentEvent::PermissionRequest {
+            id,
+            tool,
+            input,
+            terms,
+        } => {
             let mut asking = session.asking();
             let free = entries
                 .iter()
@@ -1081,12 +1142,16 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
                 id,
                 tool,
                 input,
+                terms,
             }
         }
-        AgentEvent::PermissionClosed { id, denied } => {
+        AgentEvent::PermissionClosed { id, denied, answers } => {
             let step = session.asking().remove(&id).flatten();
             if denied {
                 deny(entries, step);
+            } else if let Some(HistoryEntry::Tool { input, .. }) = step.and_then(|step| entries.get_mut(step))
+            {
+                keep_answers(input, &answers);
             }
             Event::PermissionClosed {
                 session_id,

@@ -42,6 +42,8 @@ console.rs ◀───────────────Event──── (Ou
 - **`agent/` não conhece a interface.** O `host.rs` mantém as conversas (várias podem trabalhar ao mesmo tempo, separadas por `session_id`) e é a única saída de eventos.
 - **As conversas são do Claude Code.** `sessions.rs` as lista, lê, renomeia, ramifica, arquiva e apaga pelo SDK (`bridge/sessions.mts`), todas as do computador, e guarda no `sessions.json` só o que ele não tem (`Mark`). O `session_id` é o mesmo nos dois. As feitas por programas vêm com `automatic` e só aparecem em Procurar, até serem usadas no app. `store.rs` só lê as conversas das versões 1.x; as que o Claude Code ainda tem viram marcas (`Host::adopt`).
 - **Uma conversa aberta em um terminal só é lida** (`ConversationItem::outside`). `terminal.rs` descobre quais são pelas anotações de `~/.claude/sessions`, que não têm documentação, e o `host.rs` as olha a cada 3 segundos. Ao fechar o terminal, a tela relê o histórico (`Conversation::outdated`).
+- **Decisões** (permissão, pergunta e plano) chegam pelo `canUseTool` do SDK e são um só `PermissionRequest`. `asks.rs` diz o que mostrar (`Terms`) e traduz a resposta (`Answer`): "Permitir sempre" devolve só as sugestões do Claude Code que a tela mostrou, com o lugar escolhido, e é ele quem grava a regra. Gravada na pasta, ela não faz a confiança ser perguntada de novo (`keep_trust`). Na tela, `state/decision.rs` tem a lógica e `ui/decision.rs` o desenho.
+- **Modo de permissão** (`protocol::Mode`) é de cada conversa e fica em `Mark.mode`; o Claude também o muda sozinho, e o app acompanha pela mensagem `status`. "Sem perguntas" (`bypassPermissions`) exige abrir a conversa com `allowDangerouslySkipPermissions`: o `host.rs` a reabre e nunca o guarda.
 - **Confiança na pasta** (`trust.rs`, `trust.json`): o que vem nela e pode rodar é mostrado antes, e sem o sim o Claude Code abre só com `settingSources: ["user"]`. A resposta vale para a soma do que foi mostrado; se mudar, pergunta-se de novo.
 - **Só o Claude.** `claude.rs` traduz as mensagens do Agent SDK; ferramentas, permissões e histórico são os do Claude Code. As versões 1.x tinham outros provedores: o que há deles no `providers.json` é preservado e ignorado (`config.rs`), e as conversas feitas com eles só podem ser lidas (`ConversationItem::old`).
 - **Situação da conversa e limites.** `Status` (modelo e esforço) é de cada conversa e fica salvo com ela; `Limits` é do plano e vale para todas. Vêm de `getSettings` e da função de uso do SDK, que não gastam cota, e o esforço muda por `applyFlagSettings`; `CheckLimits` pergunta sem conversa aberta, em um processo curto. A lista de modelos, com o nome e o esforço padrão de cada um, também é perguntada a ele (`claude::describe`); "default" é só um apelido e nunca aparece na tela.
@@ -60,8 +62,9 @@ console.rs ◀───────────────Event──── (Ou
 
 - Todo `UserMessage` aceito termina com exatamente um `TurnEnd`, inclusive em erro e interrupção.
 - Tudo o que o Claude Code pede para confirmar passa pelo `PermissionGate`. Sem resposta, conta como negado.
+- Nada no cartão de decisão vem escolhido, e um que acabou de aparecer não concede nada por 400 ms (`SETTLING`). O que uma resposta libera aparece por inteiro antes.
 - Chaves nunca entram em `protocol.rs`: a tela de ajustes as grava direto no arquivo, por `agent::config` e `agent::servers`, e a interface só recebe `has_key` ou os nomes dos campos. Nenhum anexo abre o `providers.json` nem o `mcp.json` (`paths::Protected`). Todo valor secreto novo deve ser registrado em `secrets::register`, e tudo o que sai do agente passa por `redact`. Erros de configuração citam o campo, nunca o conteúdo.
-- O app só altera o que é do Claude Code (`~/.claude`) a pedido do usuário, na tela, e pelo SDK. Hoje isso é só o nome, a cópia, o arquivamento e a exclusão de conversas.
+- O app só altera o que é do Claude Code (`~/.claude`) a pedido do usuário, na tela, e pelo SDK. Hoje isso é só o nome, a cópia, o arquivamento e a exclusão de conversas, e a regra de "Permitir sempre".
 - O app não escreve em uma conversa aberta em um terminal: ela se dividiria em duas.
 - Um caminho de rede (`\\servidor\…`) é reconhecido pelo texto (`paths::is_remote`) e a tela não pergunta por ele: perguntar se ele existe já entrega ao servidor a senha cifrada do usuário.
 - Todo `PermissionRequest` termina com um `PermissionClosed`. A ação negada, ou que ficou sem resposta, é gravada com `denied` e nunca aparece como feita.
@@ -73,7 +76,7 @@ console.rs ◀───────────────Event──── (Ou
 
 ## Testes
 
-`agent/tests.rs` roda o agente inteiro pela ponte de verdade, com um SDK falso (`bridge/test/fake-sdk.mjs`, em que a primeira palavra da mensagem diz o que fazer: `eco`, `grava`, `demora`, `opcoes`…). `Fixture::new()` cria pastas temporárias e um servidor local, que faz de GitHub e de servidor MCP; `Fixture::started()` também abre uma conversa; `reply` envia e devolve a resposta, e `until` espera um evento. Os `real_claude` criam conversas de verdade junto das do usuário: `Fixture::close` as apaga (`made`), e nenhum deles pode mostrar ou mudar as outras. Prefira esse caminho para mudanças no agente; os demais módulos têm testes no próprio arquivo.
+`agent/tests.rs` roda o agente inteiro pela ponte de verdade, com um SDK falso (`bridge/test/fake-sdk.mjs`, em que a primeira palavra da mensagem diz o que fazer: `eco`, `grava`, `demora`, `opcoes`, `pergunta`, `planeja`…). `Fixture::new()` cria pastas temporárias e um servidor local, que faz de GitHub e de servidor MCP; `Fixture::started()` também abre uma conversa; `reply` envia e devolve a resposta, e `until` espera um evento. Os `real_claude` criam conversas de verdade junto das do usuário: `Fixture::close` as apaga (`made`), e nenhum deles pode mostrar ou mudar as outras. Prefira esse caminho para mudanças no agente; os demais módulos têm testes no próprio arquivo.
 
 ## Convenções
 
@@ -88,5 +91,6 @@ console.rs ◀───────────────Event──── (Ou
 - O lado em que um `.menu()` abre também não é exposto: `menus.rs` o ajusta direto no WinUI, quando o botão recebe o foco. `winrt.rs` é a base comum dele e de `font.rs`.
 - Só o `TextBlock` tem `.font_family()`. Nos controles e no `RichTextBlock` a letra vem dos recursos do WinUI, que `font.rs` troca, e só vale para o que nasce depois: por isso a chave do corpo da janela inclui a letra.
 - A `NavigationView` esconde o `pane_header` quando recolhida; por isso o botão de abrir a lateral é também um item dela.
+- Um `Flyout` rico não fecha com um clique dentro dele: `menus::close_panel` o fecha.
 - Na `TitleBar` só os controles interativos recebem o mouse; o resto, mesmo um `Border` com eventos, arrasta a janela. Essa área só é recalculada quando a barra muda de tamanho (`tabs::nudge`).
 - `on_toggled` do `ToggleSwitch` também dispara quando o próprio app muda o valor.

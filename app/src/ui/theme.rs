@@ -194,6 +194,15 @@ pub mod glyph {
     pub const OTHER: &str = "\u{E90F}";
     pub const REFRESH: &str = "\u{E72C}";
     pub const PANE: &str = "\u{E700}";
+    pub const KEY: &str = "\u{E8D7}";
+    pub const BOLT: &str = "\u{E945}";
+    pub const WARNING: &str = "\u{E7BA}";
+    /// "Aceitar", com a lista.
+    pub const DONE_ALL: &str = "\u{E8FB}";
+    pub const RADIO_OFF: &str = "\u{ECCA}";
+    pub const RADIO_ON: &str = "\u{ECCB}";
+    pub const BOX_OFF: &str = "\u{E739}";
+    pub const BOX_ON: &str = "\u{E73A}";
 }
 
 /// Todo ícone tem 16px e ocupa uma coluna de 16, para os rótulos se alinharem.

@@ -50,6 +50,7 @@ Regras para todas as etapas:
 - **Depende de:** etapa 3.
 - **Conferir:** "Permitir sempre" grava a regra mostrada, e o terminal a respeita. Perguntas com uma e com várias escolhas. Plano aprovado e plano recusado. `Enter` em digitação não concede nada.
 - **Pronto:** nenhum pedido do Claude fica sem tela ou sem fechamento.
+- **Situação:** feita em 30/12/2026. Conferido com o Claude Code: a regra mostrada é a gravada, vale no terminal e só naquela pasta; perguntas de uma e de várias escolhas; plano recusado com um pedido e depois aprovado.
 
 ## Etapa 5 — Caixa de mensagem
 

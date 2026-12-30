@@ -42,7 +42,13 @@ pub enum Incoming {
     /// Uma mensagem do SDK, como veio.
     Message(Value),
     /// O Claude quer usar uma ferramenta e espera `Chat::answer`.
-    Ask { id: String, tool: String, input: Value },
+    /// `details` traz o motivo e a regra que o Claude Code sugere gravar.
+    Ask {
+        id: String,
+        tool: String,
+        input: Value,
+        details: Value,
+    },
     /// O pedido não precisa mais de resposta.
     AskClosed(String),
     /// Não haverá mais nada. Traz o motivo, se for conhecido.
@@ -280,6 +286,7 @@ impl Bridge {
                 id: text("ask"),
                 tool: text("tool"),
                 input: message["input"].take(),
+                details: message["details"].take(),
             },
             "ask_closed" => Incoming::AskClosed(text("ask")),
             "closed" => {

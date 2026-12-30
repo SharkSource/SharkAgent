@@ -25,6 +25,7 @@ const FLYOUT: usize = 6;
 const FLYOUT_PROPERTY: usize = 6;
 const SET_PLACEMENT: usize = 7;
 const SET_CONSTRAINED: usize = 21;
+const HIDE: usize = 40;
 const WATCH: usize = 11;
 const UNWATCH: usize = 12;
 
@@ -35,6 +36,7 @@ type AddHandler = unsafe extern "system" fn(Object, Object, *mut i64) -> i32;
 type Watch = unsafe extern "system" fn(Object, Object, Object, *mut i64) -> i32;
 type Unwatch = unsafe extern "system" fn(Object, Object, i64) -> i32;
 type SetNumber = unsafe extern "system" fn(Object, i32) -> i32;
+type Act = unsafe extern "system" fn(Object) -> i32;
 type SetBool = unsafe extern "system" fn(Object, u8) -> i32;
 
 #[repr(C)]
@@ -81,6 +83,17 @@ thread_local! {
     /// O último botão focado e o registro do aviso nele. Ao fechar o app a referência
     /// não é liberada, porque o WinUI já pode ter saído.
     static WATCHED: Cell<Option<(Object, i64)>> = const { Cell::new(None) };
+    /// O painel do último botão focado que tinha um, do mesmo jeito.
+    static PANEL: Cell<Option<Object>> = const { Cell::new(None) };
+}
+
+/// Fecha o painel aberto. Diferente de um menu, ele não se fecha sozinho com um clique dentro.
+pub fn close_panel() {
+    if let Some(panel) = PANEL.take() {
+        let panel = Com(panel);
+        // SAFETY: `place` guardou uma referência a um IFlyoutBase, liberada ao fim daqui.
+        unsafe { panel.method::<Act>(HIDE)(panel.0) };
+    }
 }
 
 /// Passa a abrir os menus para baixo, mesmo que saiam da janela. Sem espaço na tela, o
@@ -169,6 +182,8 @@ fn place(button: &Com) -> Result<(), i32> {
         base.method::<SetBool>(SET_CONSTRAINED)(base.0, 0);
         if flyout.query(&MENU_FLYOUT).is_ok() {
             base.method::<SetNumber>(SET_PLACEMENT)(base.0, BOTTOM_EDGE_ALIGNED_LEFT);
+        } else if let Some(last) = PANEL.replace(Some(ManuallyDrop::new(base).0)) {
+            drop(Com(last));
         }
     }
     Ok(())
