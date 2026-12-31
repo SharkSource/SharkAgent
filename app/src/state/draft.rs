@@ -2,7 +2,7 @@
 
 use super::commands::Own;
 use super::{Commands, Page, State, folder_name, same_folder};
-use crate::protocol::{Command, Skill, SkillSource};
+use crate::protocol::Command;
 use std::ops::Range;
 
 /// Quantos arquivos e agentes a lista do "@" mostra; digitar mais uma letra acha os outros.
@@ -166,14 +166,14 @@ impl State {
 
     /// Começa uma conversa com a skill, mantendo o que já estava escrito.
     pub fn use_skill(&mut self, name: &str) -> Commands {
-        let mine = |skill: &&Skill| skill.name == name && skill.source == SkillSource::User;
-        // As soltas da biblioteca chegam ao Claude Code como um plugin.
-        let owner = if self.skills.iter().any(|skill| mine(&skill)) {
-            "shark:"
-        } else {
-            ""
-        };
-        self.draft.text = format!("/{owner}{name} {}", self.draft.text);
+        self.draft.text = format!("/{name} {}", self.draft.text);
+        self.show(Page::New)
+    }
+
+    /// Começa uma conversa em que o usuário descreve o agente que quer.
+    pub fn draft_agent(&mut self) -> Commands {
+        let start = "Crie um agente em ~/.claude/agents que ";
+        self.draft.text = format!("{start}{}", self.draft.text);
         self.show(Page::New)
     }
 

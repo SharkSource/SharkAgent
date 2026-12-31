@@ -1,7 +1,7 @@
 //! O topo da página, com o título e as ações dela, e os avisos.
 
 use super::theme::{BODY, MARGIN, glyph, line, named_button};
-use super::{Chat, Message, NARROW, adding, chat, library, settings, sidebar, theme};
+use super::{Chat, Message, NARROW, adding, chat, extensions, library, settings, sidebar, theme};
 use crate::state::{Link, Page};
 use std::rc::Rc;
 use windows_reactor::*;
@@ -136,8 +136,19 @@ impl Chat {
             }
             Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
             Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
-            Page::Skills | Page::Plugins => ("Ajustes", String::new(), library::actions(context)),
-            Page::Servers => ("Ajustes", String::new(), library::server_actions(context)),
+            Page::Skills => ("Ajustes", String::new(), extensions::skill_actions(context)),
+            Page::Plugins => ("Ajustes", String::new(), extensions::plugin_actions(context)),
+            Page::Agents => ("Ajustes", String::new(), extensions::agent_actions(context)),
+            Page::Servers => (
+                "Ajustes",
+                String::new(),
+                extensions::server_actions(state, palette, context),
+            ),
+            Page::Store => (
+                "Adicionar plugin",
+                String::new(),
+                extensions::store_actions(context),
+            ),
             Page::Add => match &state.adding {
                 Some(adding) => {
                     adding_title = adding::title(adding);

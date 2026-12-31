@@ -230,13 +230,11 @@ impl State {
 
     /// Troca a pasta da próxima conversa; as skills do projeto dependem dela.
     pub fn set_folder(&mut self, work_dir: String) -> Commands {
+        self.leave_folder();
         self.work_dir.clone_from(&work_dir);
         self.apart = false;
         self.error = None;
-        let check = Command::CheckFolder {
-            work_dir: work_dir.clone(),
-        };
-        vec![Command::ListLibrary { work_dir }, check]
+        vec![Command::CheckFolder { work_dir }]
     }
 
     pub(super) fn find(&self, session_id: &str) -> Option<&ConversationItem> {

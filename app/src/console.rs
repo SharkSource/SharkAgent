@@ -267,9 +267,10 @@ impl Console {
                 }
             }
             Event::Conversations { .. }
-            | Event::Library { .. }
-            | Event::ServerChecked { .. }
-            | Event::Imports { .. }
+            | Event::Extensions { .. }
+            | Event::Servers { .. }
+            | Event::Store { .. }
+            | Event::Extended { .. }
             | Event::Offers { .. }
             | Event::Review { .. }
             | Event::AddFailed { .. }

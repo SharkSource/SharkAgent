@@ -1,13 +1,14 @@
 //! Ajustes: a barra de seções, as seções geral e da conta e os diálogos da janela.
 
 use super::theme::{
-    BODY, CAPTION, CODE_FONTS, CORNER, FONTS, MARGIN, PAGE, Palette, card, code_family, face, family, glyph,
-    group, icon, icon_button, line, named_button, switch, text, with_fallback,
+    BODY, CAPTION, CODE_FONTS, CORNER, FONTS, MARGIN, PAGE, Palette, card, code_family, code_weight, face,
+    family, glyph, group, icon, icon_button, line, named_button, switch, text, with_fallback,
 };
 use super::{Chat, Message};
 use crate::agent::servers::ServerForm;
+use crate::protocol::{Extension, Scope};
 use crate::settings::{Settings, Theme};
-use crate::state::{Dialog, Page, State};
+use crate::state::{Dialog, Page, State, folder_name};
 use crate::update;
 use crate::voice::Speaker;
 use std::rc::Rc;
@@ -33,20 +34,24 @@ pub fn account_actions(state: &State, palette: &Palette, context: &ViewContext<C
     ]
 }
 
-/// Leva às seções dos ajustes; as de skills, plugins e servidores estão em `library`.
-pub fn sections(page: &Page, context: &ViewContext<Chat>) -> Border {
+/// O que as seções ocupam com os ícones.
+const SECTIONS_WIDTH: f64 = 510.0;
+
+/// Leva às seções dos ajustes; as que mudam o Claude Code estão em `extensions`.
+/// Sem espaço, como com o Visor aberto, ficam só os nomes.
+pub fn sections(page: &Page, room: f64, context: &ViewContext<Chat>) -> KeyedView {
+    let icons = room >= SECTIONS_WIDTH;
     let items = Page::SECTIONS.iter().map(|(section, name)| {
-        let item = SelectorBarItem::new()
-            .text(name)
-            .icon(Icon::font(match section {
-                Page::Account => glyph::PERSON,
-                Page::Skills => glyph::LIBRARY,
-                Page::Plugins => glyph::PLUGIN,
-                Page::Servers => glyph::SERVER,
-                _ => glyph::SETTINGS,
-            }))
-            .is_selected(section == page);
-        keyed(*name, item)
+        let item = SelectorBarItem::new().text(name).is_selected(section == page);
+        let glyph = match section {
+            Page::Account => glyph::PERSON,
+            Page::Skills => glyph::LIBRARY,
+            Page::Plugins => glyph::PLUGIN,
+            Page::Agents => glyph::AGENT,
+            Page::Servers => glyph::SERVER,
+            _ => glyph::SETTINGS,
+        };
+        keyed(*name, if icons { item.icon(Icon::font(glyph)) } else { item })
     });
     let choose = |name: Option<Rc<str>>| Message::Section(name.map(|name| name.to_string()));
     let bar = SelectorBar::new()
@@ -56,10 +61,11 @@ pub fn sections(page: &Page, context: &ViewContext<Chat>) -> Border {
         .margin(Thickness::new(-12.0, 0.0, 0.0, 0.0))
         .keyed_items(items)
         .on_selected_text_changed(context.callback(choose));
-    Border::new()
+    let bar = Border::new()
         .max_width(PAGE)
         .margin(Thickness::new(MARGIN, 0.0, MARGIN, 12.0))
-        .content(bar)
+        .content(bar);
+    keyed(if icons { "sections" } else { "short-sections" }, bar)
 }
 
 /// Quanto a voz pode falar mais rápido, em porcentagem.
@@ -376,7 +382,9 @@ fn fonts<const COUNT: usize>(
                                 line(name, BODY, palette.primary)
                                     .font_family(&font)
                                     .font_weight(FontWeight::SEMI_BOLD),
-                                line(sample, BODY, palette.primary).font_family(&font),
+                                line(sample, BODY, palette.primary)
+                                    .font_family(&font)
+                                    .font_weight(code_weight(&font)),
                             )),
                             Grid::new().grid_column(1).keyed_children(check),
                         )),
@@ -526,41 +534,61 @@ pub fn dialog(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             .content(explain(
                 "A chave salva será apagada deste computador. Passa a valer a conta do Claude Code.".to_owned(),
             )),
-        Some(Dialog::Import(form)) => base
-            .title("Importar do Claude Code")
-            .primary_button_text("Importar")
-            .is_primary_button_enabled(form.has_choice())
-            .content(super::library::import_form(form, palette, context)),
-        Some(Dialog::RemoveSkill(name)) => base
-            .title("Remover skill?")
-            .primary_button_text("Remover")
-            .is_primary_button_enabled(true)
-            .content(explain(format!(
-                "A cópia de \"{name}\" na biblioteca do SharkAgent será apagada. O original no Claude Code não muda."
-            ))),
-        Some(Dialog::RemovePlugin { name, .. }) => base
-            .title("Remover plugin?")
-            .primary_button_text("Remover")
-            .is_primary_button_enabled(true)
-            .content(explain(format!(
-                "A cópia de \"{name}\" na biblioteca do SharkAgent será apagada, com as skills, os agentes e os servidores dele. O original no Claude Code não muda."
-            ))),
-        Some(Dialog::RemoveServer(name)) => base
-            .title("Remover servidor?")
-            .primary_button_text("Remover")
-            .is_primary_button_enabled(true)
-            .content(explain(format!(
-                "\"{name}\" e as chaves salvas com ele serão removidos do SharkAgent."
-            ))),
+        Some(Dialog::Remove { change, name }) => {
+            let (title, act, what) = removal(change, name);
+            base.title(title)
+                .primary_button_text(act)
+                .is_primary_button_enabled(true)
+                .content(explain(what))
+        }
+        Some(Dialog::Plugin { plugin, arrived }) => {
+            let title = if *arrived {
+                format!("{} foi instalado", plugin.name)
+            } else {
+                plugin.name.clone()
+            };
+            let base = if plugin.on || plugin.scope == Scope::Other {
+                base.default_button(ContentDialogButton::Close)
+            } else {
+                base.primary_button_text("Ligar").is_primary_button_enabled(true)
+            };
+            base.title(title)
+                .close_button_text(if *arrived { "Deixar desligado" } else { "Fechar" })
+                .default_button(ContentDialogButton::Close)
+                .content(super::extensions::plugin_details(plugin, *arrived, palette))
+        }
+        Some(Dialog::Store(source)) => base
+            .title("Adicionar loja de plugins")
+            .primary_button_text("Adicionar")
+            .is_primary_button_enabled(!source.trim().is_empty())
+            .content(
+                StackPanel::new().spacing(16.0).width(440.0).children((
+                    TextBox::new()
+                        .automation_name("Endereço da loja")
+                        .header("Repositório, endereço ou pasta")
+                        .placeholder_text("dono/repositório")
+                        .text(source)
+                        .on_text_changed(
+                            context.callback(|text: Rc<str>| Message::FormName(text.to_string())),
+                        ),
+                    text(
+                        "O Claude Code baixa a lista da loja. Nenhum plugin dela é instalado sem você pedir",
+                        CAPTION,
+                        palette.secondary,
+                    )
+                    .text_wrapping(TextWrapping::Wrap),
+                )),
+            ),
         Some(Dialog::Server(form)) => {
             let title = match &form.old {
                 Some(name) => format!("Editar {name}"),
                 None => "Adicionar servidor MCP".to_owned(),
             };
+            let folder = if state.trusts_work_dir() { &state.work_dir } else { "" };
             base.title(title)
                 .primary_button_text("Salvar")
                 .is_primary_button_enabled(form.problem().is_none())
-                .content(server_form(form, palette, context))
+                .content(server_form(form, folder, palette, context))
         }
         Some(Dialog::Rename { title, .. }) => base
             .title("Mudar o nome")
@@ -592,7 +620,68 @@ pub fn dialog(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
     }
 }
 
-fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {
+/// O título, o botão e a explicação de uma remoção.
+fn removal(change: &Extension, name: &str) -> (&'static str, &'static str, String) {
+    match change {
+        Extension::RemoveSkill(_) => (
+            "Apagar skill?",
+            "Apagar",
+            format!("A pasta de \"{name}\" será apagada das skills do Claude Code. Não dá para desfazer."),
+        ),
+        Extension::RemoveAgent(_) => (
+            "Apagar agente?",
+            "Apagar",
+            format!("O arquivo de \"{name}\" será apagado deste computador. Não dá para desfazer."),
+        ),
+        Extension::RemoveStore(_) => (
+            "Remover loja?",
+            "Remover",
+            format!("\"{name}\" e os plugins instalados dela serão removidos do Claude Code"),
+        ),
+        Extension::RemoveServer {
+            scope: Scope::Project,
+            ..
+        } => (
+            "Remover servidor do projeto?",
+            "Remover",
+            format!(
+                "\"{name}\" sai do arquivo .mcp.json da pasta. Quem mais usa o projeto também deixa de ter o servidor quando receber a mudança."
+            ),
+        ),
+        Extension::RemoveServer { .. } => (
+            "Remover servidor?",
+            "Remover",
+            format!(
+                "\"{name}\" e as chaves salvas com ele serão removidos do Claude Code, também no terminal"
+            ),
+        ),
+        Extension::RemovePlugin {
+            scope: Scope::Project,
+            ..
+        } => (
+            "Remover plugin do projeto?",
+            "Remover",
+            format!(
+                "\"{name}\" sai das configurações da pasta. Quem mais usa o projeto também deixa de ter o plugin quando receber a mudança."
+            ),
+        ),
+        _ => (
+            "Remover plugin?",
+            "Remover",
+            format!(
+                "\"{name}\" será removido do Claude Code, também no terminal, com as skills, os agentes e os servidores que trouxe"
+            ),
+        ),
+    }
+}
+
+/// `folder` é a pasta em que um servidor pode valer só ali; vazia, se não há uma confiável.
+fn server_form(
+    form: &ServerForm,
+    folder: &str,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> StackPanel {
     let mut rows = Vec::new();
     // Trocar o tipo de um que já existe seria criar outro.
     if form.old.is_none() {
@@ -604,6 +693,17 @@ fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>
             .selected_index(Some(usize::from(form.remote)))
             .on_selection_changed(context.callback(Message::ServerKind));
         rows.push(keyed("kind", kind));
+        let folder = folder_name(folder);
+        if !folder.is_empty() {
+            let place = ComboBox::new()
+                .automation_name("Onde vale")
+                .header("Onde vale")
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .items_source(["Em todas as pastas".to_owned(), format!("Só em {folder}")])
+                .selected_index(Some(usize::from(form.scope == Scope::Local)))
+                .on_selection_changed(context.callback(Message::ServerScope));
+            rows.push(keyed("place", place));
+        }
     }
     rows.push(keyed(
         "name",
@@ -660,7 +760,9 @@ fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>
     } else {
         ""
     };
-    let hint = format!("{about}: use só um em que confia. As chaves ficam só neste computador.{saved}");
+    let hint = format!(
+        "{about}: use só um em que confia. Ele vale também no terminal, e as chaves ficam só neste computador.{saved}"
+    );
     rows.push(keyed(
         "hint",
         text(hint, CAPTION, palette.secondary).text_wrapping(TextWrapping::Wrap),

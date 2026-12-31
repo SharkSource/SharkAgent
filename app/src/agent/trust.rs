@@ -94,6 +94,21 @@ pub fn follow(paths: &Paths, copy: &Path, original: &Path) -> Result<()> {
     Ok(())
 }
 
+/// O usuário mudou algo da pasta pelo app: não é motivo para perguntar de novo. `before` é o que ela
+/// trazia, e `own`, o que ele acabou de pôr. Se chegou mais alguma coisa, a pergunta volta.
+pub fn keep(paths: &Paths, work_dir: &Path, before: &FolderTrust, own: &str) -> Result<()> {
+    let now = check(paths, work_dir);
+    let known = |brought: &Brought| {
+        let old = before.brings.iter().find(|old| old.kind == brought.kind);
+        let mut names = brought.names.iter();
+        names.all(|name| name == own || old.is_some_and(|old| old.names.contains(name)))
+    };
+    if before.trusted == Some(true) && now.trusted.is_none() && now.brings.iter().all(known) {
+        return answer(paths, work_dir, true);
+    }
+    Ok(())
+}
+
 fn read(file: &Path) -> Result<Answers> {
     let answers: Vec<Answer> = match std::fs::read(file) {
         Ok(text) => serde_json::from_slice(&text).context("trust.json não pôde ser lido")?,

@@ -69,6 +69,19 @@ pub fn with_fallback(code_font: &str) -> String {
     format!("{code_font}, Cascadia Mono, Consolas")
 }
 
+/// A Cascadia tem traços mais grossos do que as outras: no peso normal, parece negrito.
+pub fn is_heavy(code_font: &str) -> bool {
+    code_font.starts_with("Cascadia")
+}
+
+pub fn code_weight(code_font: &str) -> FontWeight {
+    if is_heavy(code_font) {
+        FontWeight::SEMI_LIGHT
+    } else {
+        FontWeight::NORMAL
+    }
+}
+
 /// Vale para o que for criado depois; o que já está na tela precisa ser refeito.
 pub fn use_fonts(text: &str, code: &str) {
     FONT.store(index(&FONTS, text), Ordering::Relaxed);
@@ -236,7 +249,6 @@ pub mod glyph {
     pub const OPEN_FOLDER: &str = "\u{E838}";
     pub const FORK: &str = "\u{F003}";
     pub const EXPORT: &str = "\u{EDE1}";
-    pub const IMPORT: &str = "\u{E8B5}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const VIEW: &str = "\u{E890}";
     pub const UNDO: &str = "\u{E7A7}";
@@ -249,9 +261,9 @@ pub mod glyph {
     pub const UPDATE: &str = "\u{E895}";
     pub const PERSON: &str = "\u{E77B}";
     pub const LIBRARY: &str = "\u{E8F1}";
+    pub const STORE: &str = "\u{E719}";
     pub const INFO: &str = "\u{E946}";
     pub const ERASE: &str = "\u{E75C}";
-    pub const POWER: &str = "\u{E7E8}";
     pub const SPEAKER: &str = "\u{E7F5}";
     pub const SEND: &str = "\u{E724}";
     pub const SHRINK: &str = RESTORE;
@@ -283,7 +295,16 @@ pub fn line(content: impl AsRef<str>, size: f64, color: Color) -> TextBlock {
 }
 
 pub fn mono(content: impl AsRef<str>, color: Color) -> TextBlock {
-    text(content, BODY, color).font_family(with_fallback(code_family()))
+    text(content, BODY, color)
+        .font_family(with_fallback(code_family()))
+        .font_weight(code_weight(code_family()))
+}
+
+/// O mesmo em uma linha só, para nomes e caminhos.
+pub fn code_line(content: impl AsRef<str>, color: Color) -> TextBlock {
+    line(content, BODY, color)
+        .font_family(with_fallback(code_family()))
+        .font_weight(code_weight(code_family()))
 }
 
 /// Texto corrido, que pode ser selecionado.

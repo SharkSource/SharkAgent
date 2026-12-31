@@ -6,7 +6,7 @@ use super::decision;
 use super::files::{Files, FilesInput, file_glyph};
 use super::sidebar;
 use super::theme::{
-    BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
+    BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family, code_weight,
     composer_button, glyph, icon, icon_button, labeled, line, mono, named_button, prose, quiet_button, text,
     with_fallback,
 };
@@ -727,6 +727,7 @@ fn choice_list(
                         .children((
                             line(&choice.title, BODY, palette.primary)
                                 .font_family(with_fallback(code_family()))
+                                .font_weight(code_weight(code_family()))
                                 .max_width(400.0),
                             origin,
                         )),

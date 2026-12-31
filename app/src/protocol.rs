@@ -1,7 +1,10 @@
 //! Mensagens entre a interface e o agente, trocadas por canais. Os eventos são
 //! serializáveis para que nenhum saia com uma chave; veja `agent::secrets`.
 
+mod extensions;
+
 use crate::diff::Block;
+pub use extensions::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -12,50 +15,48 @@ pub enum Command {
     /// Pergunta ao Claude Code se dá para usá-lo e com quais modelos.
     CheckAccount,
     ListConversations,
-    /// Skills, plugins e servidores MCP; as skills do projeto dependem da pasta.
-    ListLibrary {
+    /// Skills, plugins e agentes do Claude Code; os do projeto dependem da pasta.
+    ListExtensions {
         work_dir: String,
     },
-    /// O que há no Claude Code que ainda não está na biblioteca.
-    ListImports,
-    /// Procura skills e plugins em um lugar. `ticket` identifica a adição nas respostas;
-    /// uma nova encerra a anterior.
+    /// Servidores MCP da pasta. Liga cada um para ver se funciona.
+    ListServers {
+        work_dir: String,
+    },
+    /// Procura plugins nas lojas.
+    SearchStore {
+        query: String,
+    },
+    Extend {
+        change: Extension,
+        work_dir: String,
+    },
+    /// Desiste de um login em andamento, por `Extension::item`.
+    StopExtending {
+        item: String,
+    },
+    /// Procura skills em um lugar. `ticket` identifica a adição nas respostas; uma nova encerra a
+    /// anterior.
     Browse {
         ticket: u64,
         source: Source,
     },
-    /// Baixa o que foi escolhido e mostra o que chegou, ainda fora da biblioteca.
+    /// Baixa as escolhidas, por `Offer::path`, e mostra o que chegou, ainda sem instalar.
     Prepare {
         ticket: u64,
-        picks: Vec<Pick>,
+        picks: Vec<String>,
     },
-    /// Baixa a versão atual de algo que já está na biblioteca: o nome de uma skill ou o
-    /// id de um plugin.
+    /// Baixa a versão atual de uma skill já instalada, por `Skill::id`.
     PrepareUpdate {
         ticket: u64,
-        plugin: bool,
         id: String,
     },
-    /// Põe na biblioteca o que `Event::Review` mostrou.
+    /// Entrega ao Claude Code o que `Event::Review` mostrou.
     Install {
         ticket: u64,
         work_dir: String,
     },
     CancelAdding,
-    ChangeLibrary {
-        change: LibraryChange,
-        /// A pasta de `LibraryChange::Always` e da lista enviada em resposta.
-        work_dir: String,
-    },
-    ChangeServers {
-        change: ServerChange,
-        work_dir: String,
-    },
-    /// Liga um servidor MCP só para ver se funciona.
-    CheckServer {
-        name: String,
-        work_dir: String,
-    },
     StartSession {
         model: String,
         work_dir: String,
@@ -284,49 +285,6 @@ impl ItemChange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum LibraryChange {
-    /// Liga ou desliga uma skill solta da biblioteca.
-    Skill {
-        skill: String,
-        on: bool,
-    },
-    /// Liga ou desliga um plugin.
-    Plugin {
-        id: String,
-        on: bool,
-    },
-    /// O agente pode usar a skill sem perguntar.
-    Auto {
-        skill: String,
-        on: bool,
-    },
-    /// A skill vale em toda conversa da pasta.
-    Always {
-        skill: String,
-        on: bool,
-    },
-    /// Copia do Claude Code: nomes de skills e ids de plugins.
-    Import {
-        skills: Vec<String>,
-        plugins: Vec<String>,
-    },
-    RemoveSkill(String),
-    RemovePlugin(String),
-}
-
-/// Mudança nos servidores MCP do usuário.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ServerChange {
-    Switch {
-        name: String,
-        on: bool,
-    },
-    Remove(String),
-    /// A janela gravou o mcp.json, por `agent::servers`.
-    Saved,
-}
-
 /// De onde instalar.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
@@ -335,18 +293,9 @@ pub enum Source {
     Folder(String),
 }
 
-/// Algo escolhido para instalar.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Pick {
-    pub plugin: bool,
-    /// `Offer::path`.
-    pub path: String,
-}
-
-/// Uma skill ou um plugin encontrado em `Source`.
+/// Uma skill encontrada em `Source`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
-    pub plugin: bool,
     pub name: String,
     pub description: String,
     /// Pasta dentro do lugar; vazia é a raiz.
@@ -354,14 +303,13 @@ pub struct Offer {
     pub files: usize,
     /// Em bytes.
     pub size: u64,
-    /// Já há um com este nome na biblioteca.
+    /// Já há uma com este nome.
     pub present: bool,
 }
 
-/// O que vai entrar na biblioteca, para o usuário conferir.
+/// Uma skill que vai ser instalada, para o usuário conferir.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReviewItem {
-    pub plugin: bool,
     pub name: String,
     pub description: String,
     /// Tudo o que pode ser executado, uma frase para cada.
@@ -801,25 +749,6 @@ impl Display {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    pub source: SkillSource,
-    /// Plugin de onde veio (`Plugin::id`).
-    pub plugin: Option<String>,
-    /// O agente usa sem perguntar; senão, ele sugere e o usuário decide.
-    pub auto: bool,
-    /// Vale em toda conversa da pasta de trabalho.
-    pub always: bool,
-    /// Tamanho das instruções, em bytes.
-    pub size: usize,
-    /// Está na biblioteca, mas não é usada.
-    pub off: bool,
-    /// De onde veio; vazia se não dá para buscar uma versão nova.
-    pub origin: String,
-}
-
 /// O que uma pasta de trabalho traz e que muda o que o Claude Code faz.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FolderTrust {
@@ -837,45 +766,6 @@ pub struct Brought {
     /// Para mostrar, ex.: "Hooks".
     pub kind: String,
     pub names: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SkillSource {
-    /// Solta na biblioteca.
-    #[default]
-    User,
-    Project,
-    Plugin,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Plugin {
-    /// Pasta na biblioteca; em `Event::Imports`, o "nome@loja" do Claude Code.
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub version: String,
-    /// Em `Event::Imports`, se está ligado no Claude Code.
-    pub on: bool,
-    /// Inclui os comandos.
-    pub skills: usize,
-    pub agents: usize,
-    /// Servidores MCP.
-    pub servers: usize,
-    /// Como em `Skill::origin`.
-    pub origin: String,
-}
-
-/// Servidor MCP: do usuário ou de um plugin ligado.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Server {
-    pub name: String,
-    /// Nome do plugin que o traz.
-    pub plugin: Option<String>,
-    pub on: bool,
-    /// Endereço ou programa, sem o que possa ter uma chave.
-    pub address: String,
 }
 
 /// O que o agente pede à página que o Claude usa, no Visor.
@@ -922,10 +812,36 @@ pub enum Event {
     Conversations {
         items: Vec<ConversationItem>,
     },
-    Library {
+    /// Resposta a `Command::ListExtensions`.
+    Extensions {
+        work_dir: String,
         skills: Vec<Skill>,
         plugins: Vec<Plugin>,
+        agents: Vec<AgentFile>,
+        /// Por que não há a lista de plugins.
+        problem: Option<String>,
+    },
+    /// Resposta a `Command::ListServers`, repetida enquanto eles se ligam.
+    Servers {
+        work_dir: String,
         servers: Vec<Server>,
+        problem: Option<String>,
+    },
+    /// Resposta a `Command::SearchStore`.
+    Store {
+        query: String,
+        items: Vec<StoreItem>,
+        /// Quantos combinam, além dos que vieram.
+        total: usize,
+        stores: Vec<Store>,
+        problem: Option<String>,
+    },
+    /// Uma `Extension` terminou. A lista nova vem em seguida.
+    Extended {
+        item: String,
+        problem: Option<String>,
+        /// O que dizer se deu certo e a tela não mostra.
+        news: Option<String>,
     },
     /// Resposta a `Command::ListCatalog`, ou o que uma conversa aberta na pasta informou.
     /// Ausente: não foi possível perguntar.
@@ -989,16 +905,6 @@ pub enum Event {
     /// Resposta a `Command::ExportConversation`.
     Exported {
         file: String,
-    },
-    /// Resposta a `Command::CheckServer`: quantas ferramentas há ou o que deu errado.
-    ServerChecked {
-        name: String,
-        result: Result<usize, String>,
-    },
-    /// Resposta a `Command::ListImports`.
-    Imports {
-        skills: Vec<Skill>,
-        plugins: Vec<Plugin>,
     },
     /// Resposta a `Command::Browse`.
     Offers {

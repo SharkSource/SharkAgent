@@ -9,7 +9,7 @@ use crate::content::Found;
 use crate::dictation::Heard;
 use crate::links::{self, Target};
 use crate::markdown::is_site;
-use crate::protocol::{Event, ItemChange, LibraryChange, Mode, Place};
+use crate::protocol::{Event, Extension, ItemChange, Mode, Place, Scope, SkillSource, SkillUse};
 use crate::settings::Theme;
 use crate::state::{self, Dialog, Dictation, File, Page, Part, ProjectChange, Reply, Talk};
 use crate::update;
@@ -175,23 +175,31 @@ pub(super) enum Message {
     /// O botão da atualização, que procura, baixa ou abre a página.
     Update,
     Updated(update::State),
-    Library(LibraryChange),
+    /// Muda algo do Claude Code.
+    Extend(Extension),
+    /// Abre um diálogo.
+    Ask(Dialog),
+    /// Quando usar uma skill, pela pasta dela.
+    SetSkill(String, SkillSource, SkillUse),
     /// Plugin e se deve ficar ligado.
-    SetPlugin(String, bool),
-    AskRemoveSkill(String),
-    /// Id e nome do plugin.
-    AskRemovePlugin(String, String),
-    /// Procura o que importar do Claude Code.
-    FindImports,
+    SetPlugin(String, Scope, bool),
+    ViewPlugin(String, Scope),
+    SearchStore(String),
+    /// Começa a conversa em que o Claude escreve um agente.
+    DraftAgent,
     Add(Step),
     /// Nome da seção dos ajustes.
     Section(Option<String>),
     /// Servidor MCP e se deve ficar ligado.
     SetServer(String, bool),
-    CheckServer(String),
-    /// Abre o formulário; sem nome, para um servidor novo.
-    EditServer(Option<String>),
-    AskRemoveServer(String),
+    NewServer,
+    EditServer(String, Scope),
+    /// O servidor do formulário foi gravado, ou por que não.
+    ServerSaved(Option<String>),
+    /// Desiste de esperar o login de um servidor.
+    StopLogin(String),
+    /// Onde o servidor novo vale, pela posição na lista.
+    ServerScope(Option<usize>),
     /// Programa ou endereço, pela posição na lista.
     ServerKind(Option<usize>),
     /// Um de `protocol::EFFORTS`.
@@ -219,8 +227,6 @@ pub(super) enum Message {
     /// Escolhe a pasta de onde adicionar.
     PickSource,
     PickSourceOver(isize),
-    /// Marca ou desmarca um item a importar: se é plugin, a posição e a escolha.
-    ChooseImport(bool, usize, bool),
     Refresh,
     /// Leva a conversa ao fim. `true`: de novo daqui a pouco, porque a largura dela ainda muda.
     ScrollToEnd(bool),
@@ -362,13 +368,21 @@ impl Chat {
             Message::Unfold(path) => state.unfold(path),
             Message::BackChoice(part) => state.choose_back(part),
             Message::Apart(apart) => state.set_apart(apart),
-            Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
-            Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
-            Message::AskRemoveServer(name) => state.dialog = Some(Dialog::RemoveServer(name)),
-            Message::EditServer(name) => {
-                match ServerForm::open(&Paths::from_env().servers, name.as_deref()) {
-                    Ok(form) => state.dialog = Some(Dialog::Server(form)),
+            Message::Ask(dialog) => state.dialog = Some(dialog),
+            Message::ViewPlugin(id, scope) => state.view_plugin(&id, scope),
+            Message::NewServer => state.new_server(),
+            Message::EditServer(name, scope) => {
+                match ServerForm::open(&Paths::from_env(), &state.work_dir, &name, scope) {
+                    Ok(mut form) => {
+                        form.taken = state.server_names(Some(&name));
+                        state.dialog = Some(Dialog::Server(form));
+                    }
                     Err(error) => state.error = Some(format!("{error:#}")),
+                }
+            }
+            Message::ServerScope(Some(place)) => {
+                if let Some(Dialog::Server(form)) = &mut state.dialog {
+                    form.scope = if place == 1 { Scope::Local } else { Scope::User };
                 }
             }
             Message::ServerKind(Some(kind)) => {
@@ -379,18 +393,6 @@ impl Chat {
                     // O que estava escrito era para o outro tipo.
                     form.target.clear();
                     form.fields.clear();
-                }
-            }
-            Message::ChooseImport(is_plugin, index, chosen) => {
-                if let Some(Dialog::Import(form)) = &mut state.dialog {
-                    let mark = if is_plugin {
-                        form.plugins.get_mut(index).map(|(_, mark)| mark)
-                    } else {
-                        form.skills.get_mut(index).map(|(_, mark)| mark)
-                    };
-                    if let Some(mark) = mark {
-                        *mark = chosen;
-                    }
                 }
             }
             Message::CaretToEnd => crate::caret::to_end(self.window as _),
@@ -443,7 +445,7 @@ impl Chat {
             Message::PickSourceOver(window) => {
                 let start = state.work_dir.clone();
                 _ = context.spawn_background(move |_| {
-                    let title = "Escolher pasta de skills ou plugins";
+                    let title = "Escolher pasta de skills";
                     match crate::picker::folder(window, &start, title) {
                         Some(folder) => Message::Add(Step::Folder(folder)),
                         None => Message::Nothing,
@@ -489,6 +491,7 @@ impl Chat {
                 Some(Dialog::Rename { title, .. }) => *title = text,
                 Some(Dialog::Section { name, .. }) => *name = text,
                 Some(Dialog::Server(form)) => form.name = text,
+                Some(Dialog::Store(source)) => *source = text,
                 _ => {}
             },
             Message::FormUrl(text) => {

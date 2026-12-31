@@ -19,6 +19,9 @@ const METHODS: Record<string, string> = {
   rewind: 'rewindFiles',
   context: 'getContextUsage',
   settings: 'getSettings',
+  servers: 'mcpServerStatus',
+  toggleServer: 'toggleMcpServer',
+  reconnectServer: 'reconnectMcpServer',
   usage: 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET',
 };
 

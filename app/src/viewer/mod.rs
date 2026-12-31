@@ -145,6 +145,7 @@ fn file_address(found: &Found) -> String {
 pub struct Look {
     pub dark: bool,
     pub code_font: &'static str,
+    pub code_weight: u16,
 }
 
 struct Reply {
@@ -226,10 +227,11 @@ fn page(shown: &Shown, look: Look) -> String {
     };
     format!(
         "<!DOCTYPE html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><title>{}</title>\
-         <style>:root{{--letra:\"{}\"}}\n{STYLE}</style><body class=\"{theme}\">{body}{scripts}\
+         <style>:root{{--letra:\"{}\";--peso:{}}}\n{STYLE}</style><body class=\"{theme}\">{body}{scripts}\
          <script src=\"/viewer.js\"></script></body></html>",
         escape(&shown.title()),
         look.code_font,
+        look.code_weight,
     )
 }
 
@@ -349,6 +351,7 @@ mod tests {
     const LOOK: Look = Look {
         dark: true,
         code_font: "Consolas",
+        code_weight: 400,
     };
 
     fn file(path: &Path) -> Shown {

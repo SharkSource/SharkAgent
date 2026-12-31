@@ -6,16 +6,17 @@ use super::bridge::Link;
 use super::claude::{self, Claude, SessionConfig};
 use super::config::{self, Paths};
 use super::events::{AgentEvent, Cancel, Request, now, uuid};
+use super::extensions::Keeper;
 use super::log::log;
 use super::secrets::redact_event;
 use super::sessions::{self, Copy, Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
-use super::{attach, collection, export, files, git, incoming, library, mcp, servers, terminal, trust};
+use super::{attach, export, files, git, terminal, trust};
 use crate::protocol::{
     Answers, BackFiles, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, Queued,
-    ReviewItem, Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
+    Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -23,17 +24,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// De quanto em quanto tempo ver quais conversas estão abertas em um terminal.
 const WATCH: Duration = Duration::from_secs(3);
 
 /// Conversa com um agente pronto para responder.
-struct Session {
+pub struct Session {
     conversation: Mutex<Conversation>,
     agent: OnceLock<Arc<Claude>>,
     busy: AtomicBool,
-    /// A biblioteca mudou no meio de uma resposta; o agente é refeito ao fim dela.
+    /// As extensões mudaram no meio de uma resposta; o agente é refeito ao fim dela.
     stale: AtomicBool,
     /// Excluída: nada mais do que ela emitir interessa.
     muted: AtomicBool,
@@ -99,10 +100,10 @@ fn find(live: &Live, id: &str) -> Option<Arc<Session>> {
 
 /// Única saída de eventos, e por isso o lugar de remover as chaves.
 #[derive(Clone)]
-struct Outlet(mpsc::UnboundedSender<Event>);
+pub struct Outlet(mpsc::UnboundedSender<Event>);
 
 impl Outlet {
-    fn send(&self, event: Event) {
+    pub fn send(&self, event: Event) {
         _ = self.0.send(redact_event(event));
     }
 
@@ -114,78 +115,7 @@ impl Outlet {
     }
 }
 
-/// O que está sendo adicionado à biblioteca. Uma busca nova descarta a anterior.
-type Additions = Arc<Mutex<Option<incoming::Adding>>>;
-
-fn adding(additions: &Additions) -> MutexGuard<'_, Option<incoming::Adding>> {
-    additions.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Busca o que instalar e mostra antes de instalar. Usa a rede, por isso roda fora da
-/// fila; a instalação entra nela.
-#[derive(Clone)]
-struct Finder {
-    paths: Paths,
-    client: Client,
-    outlet: Outlet,
-    additions: Additions,
-}
-
-impl Finder {
-    async fn run(self, command: Command) {
-        let (ticket, result) = match command {
-            Command::Browse { ticket, source } => {
-                let found = incoming::browse(&self.paths, &self.client, source).await;
-                let offers = found.map(|(tree, items)| {
-                    let place = tree.place.label();
-                    *adding(&self.additions) = Some(incoming::Adding {
-                        ticket,
-                        tree: Some(tree),
-                        staged: None,
-                    });
-                    Event::Offers { ticket, place, items }
-                });
-                (ticket, offers)
-            }
-            Command::Prepare { ticket, picks } => {
-                let tree = adding(&self.additions)
-                    .as_ref()
-                    .filter(|adding| adding.ticket == ticket)
-                    .and_then(|adding| adding.tree.clone());
-                let staged = match &tree {
-                    Some(tree) => incoming::prepare(&self.paths, tree, picks).await,
-                    None => Err(anyhow!("a lista não vale mais; procure de novo")),
-                };
-                (ticket, staged.map(|staged| self.review(ticket, tree, staged)))
-            }
-            Command::PrepareUpdate { ticket, plugin, id } => {
-                let staged = incoming::prepare_update(&self.paths, &self.client, plugin, &id).await;
-                (ticket, staged.map(|staged| self.review(ticket, None, staged)))
-            }
-            _ => return,
-        };
-        self.outlet.send(result.unwrap_or_else(|error| Event::AddFailed {
-            ticket,
-            message: format!("{error:#}"),
-        }));
-    }
-
-    fn review(
-        &self,
-        ticket: u64,
-        tree: Option<Arc<super::source::Tree>>,
-        (staged, items): (incoming::Staged, Vec<ReviewItem>),
-    ) -> Event {
-        *adding(&self.additions) = Some(incoming::Adding {
-            ticket,
-            tree,
-            staged: Some(staged),
-        });
-        Event::Review { ticket, items }
-    }
-}
-
-enum Job {
+pub enum Job {
     Command(Command),
     Message(Message),
     AfterTurn(Arc<Session>),
@@ -193,10 +123,12 @@ enum Job {
     Running(BTreeSet<String>),
     /// O terminal aberto daqui para esta conversa fechou.
     TerminalClosed(String),
+    /// As extensões mudaram; responde quando as conversas paradas tiverem fechado.
+    Renew(oneshot::Sender<()>),
     Shutdown,
 }
 
-struct Message {
+pub struct Message {
     session_id: String,
     content: Queued,
     /// Foi enviada durante uma resposta, e a tela a mostra na fila.
@@ -217,17 +149,8 @@ pub async fn serve(
     let outlet = Outlet(events);
     let live = Live::default();
     let link = Link::new(paths.bridge.clone(), client.clone());
-    let finder = Finder {
-        paths: paths.clone(),
-        client: client.clone(),
-        outlet: outlet.clone(),
-        additions: Additions::default(),
-    };
-    let mut finding: Option<tokio::task::JoinHandle<()>> = None;
-    let mut checking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     // Mensagens ainda não entregues a um agente.
     let mut sending: Vec<(String, tokio::sync::watch::Sender<bool>)> = Vec::new();
-    incoming::clean(&paths);
     let (jobs, queue) = mpsc::unbounded_channel();
     let host = Host {
         outlet: outlet.clone(),
@@ -241,11 +164,17 @@ pub async fn serve(
         claimed: HashSet::new(),
         unasked: HashSet::new(),
         live: Arc::clone(&live),
-        additions: Arc::clone(&finder.additions),
         active: String::new(),
         jobs: jobs.clone(),
     };
     let worker = tokio::spawn(host.run(queue));
+    let keeper = Keeper::new(
+        paths.clone(),
+        client,
+        Arc::clone(&link),
+        outlet.clone(),
+        jobs.clone(),
+    );
     let watching = tokio::spawn(watch(paths.claude.clone(), jobs.clone()));
     outlet.send(Event::Ready);
 
@@ -261,40 +190,18 @@ pub async fn serve(
             Some(Command::CheckAccount) => {
                 tokio::spawn(check_account(paths.clone(), Arc::clone(&link), outlet.clone()));
             }
-            Some(Command::ListLibrary { work_dir }) => {
-                let (outlet, paths) = (outlet.clone(), paths.clone());
-                tokio::task::spawn_blocking(move || list_library(&paths, &work_dir, &outlet));
-            }
-            Some(Command::ListImports) => {
-                let (outlet, paths) = (outlet.clone(), paths.clone());
-                tokio::task::spawn_blocking(move || {
-                    let (skills, plugins) = collection::importable(&paths);
-                    outlet.send(Event::Imports { skills, plugins });
-                });
-            }
             Some(
-                command @ (Command::Browse { .. } | Command::Prepare { .. } | Command::PrepareUpdate { .. }),
-            ) => {
-                if let Some(finding) = finding.replace(tokio::spawn(finder.clone().run(command))) {
-                    finding.abort();
-                }
-            }
-            Some(Command::CancelAdding) => {
-                if let Some(finding) = finding.take() {
-                    finding.abort();
-                }
-                *adding(&finder.additions) = None;
-                let paths = paths.clone();
-                tokio::task::spawn_blocking(move || incoming::clean(&paths));
-            }
-            Some(Command::CheckServer { name, work_dir }) => {
-                let shelf = library::Shelf::new(&paths, Path::new(&work_dir));
-                let check = check_server(shelf, name.clone(), client.clone(), outlet.clone());
-                // Só o teste mais recente vale: o servidor pode ter acabado de mudar.
-                if let Some(check) = checking.insert(name, tokio::spawn(check)) {
-                    check.abort();
-                }
-            }
+                command @ (Command::ListExtensions { .. }
+                | Command::ListServers { .. }
+                | Command::SearchStore { .. }
+                | Command::Extend { .. }
+                | Command::StopExtending { .. }
+                | Command::Browse { .. }
+                | Command::Prepare { .. }
+                | Command::PrepareUpdate { .. }
+                | Command::Install { .. }
+                | Command::CancelAdding),
+            ) => keeper.handle(command),
             Some(Command::CheckFolder { work_dir }) => {
                 let (outlet, paths) = (outlet.clone(), paths.clone());
                 tokio::task::spawn_blocking(move || show_folder(&paths, &work_dir, &outlet));
@@ -405,23 +312,12 @@ pub async fn serve(
             Some(command) => _ = jobs.send(Job::Command(command)),
         }
     }
-    for check in checking.values() {
-        check.abort();
-    }
     watching.abort();
+    keeper.close().await;
     // Entra no fim da fila, para não perder o salvamento do último turno.
     _ = jobs.send(Job::Shutdown);
     _ = worker.await;
     link.close().await;
-}
-
-fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
-    let listing = library::list(&library::Shelf::new(paths, Path::new(work_dir)));
-    outlet.send(Event::Library {
-        skills: listing.skills,
-        plugins: listing.plugins,
-        servers: listing.servers,
-    });
 }
 
 fn show_folder(paths: &Paths, work_dir: &str, outlet: &Outlet) {
@@ -458,20 +354,6 @@ async fn watch(claude: PathBuf, jobs: mpsc::UnboundedSender<Job>) {
         }
         tokio::time::sleep(WATCH).await;
     }
-}
-
-async fn check_server(mut shelf: library::Shelf, name: String, client: Client, outlet: Outlet) {
-    if !shelf.work_dir.is_dir() {
-        shelf.work_dir = std::env::temp_dir();
-    }
-    let check = async {
-        let spec = library::server(&shelf, &name).context("este servidor não existe mais")?;
-        let server = mcp::Server::connect(&spec, &shelf.work_dir, &client).await?;
-        server.stop().await;
-        anyhow::Ok(server.tools)
-    };
-    let result = check.await.map_err(|error| format!("{error:#}"));
-    outlet.send(Event::ServerChecked { name, result });
 }
 
 /// Sem resposta, a tela só não mostra o uso; não é um erro para interromper o usuário.
@@ -525,7 +407,6 @@ struct Host {
     claimed: HashSet<String>,
     /// Conversas em "Sem perguntas". Só na memória: ao abrir de novo o app, voltam a perguntar.
     unasked: HashSet<String>,
-    additions: Additions,
     /// Conversa aberta na interface. Ociosa, só ela mantém o agente.
     active: String,
     jobs: mpsc::UnboundedSender<Job>,
@@ -542,6 +423,11 @@ impl Host {
                 Job::TerminalClosed(id) => {
                     self.sent.remove(&id);
                     self.refresh().await
+                }
+                Job::Renew(done) => {
+                    self.renew().await;
+                    _ = done.send(());
+                    Ok(())
                 }
                 Job::Shutdown => break,
             };
@@ -571,31 +457,6 @@ impl Host {
     async fn handle(&mut self, command: Command) -> Result<()> {
         match command {
             Command::ListConversations => self.refresh().await,
-            Command::ChangeLibrary { change, work_dir } => {
-                let folder = PathBuf::from(&work_dir);
-                let work = move |paths: &Paths| collection::change(paths, &folder, change);
-                self.change_library(&work_dir, work).await
-            }
-            Command::ChangeServers { change, work_dir } => {
-                let work = move |paths: &Paths| servers::change(&paths.servers, change);
-                self.change_library(&work_dir, work).await
-            }
-            Command::Install { ticket, work_dir } => {
-                let staged = adding(&self.additions)
-                    .as_mut()
-                    .filter(|adding| adding.ticket == ticket)
-                    .and_then(|adding| adding.staged.take());
-                let installed = match staged {
-                    Some(staged) => {
-                        let work = move |paths: &Paths| incoming::install(paths, &staged);
-                        self.change_library(&work_dir, work).await
-                    }
-                    None => Err(anyhow!("o que foi mostrado não está mais aqui; procure de novo")),
-                };
-                let problem = installed.err().map(|error| format!("{error:#}"));
-                self.outlet.send(Event::Installed { ticket, problem });
-                Ok(())
-            }
             Command::StartSession {
                 model,
                 work_dir,
@@ -757,13 +618,16 @@ impl Host {
             Command::CheckAccount
             | Command::StopTask { .. }
             | Command::ReadHelper { .. }
-            | Command::ListLibrary { .. }
-            | Command::ListImports
+            | Command::ListExtensions { .. }
+            | Command::ListServers { .. }
+            | Command::SearchStore { .. }
+            | Command::Extend { .. }
+            | Command::StopExtending { .. }
+            | Command::Install { .. }
             | Command::Browse { .. }
             | Command::Prepare { .. }
             | Command::PrepareUpdate { .. }
             | Command::CancelAdding
-            | Command::CheckServer { .. }
             | Command::CheckFolder { .. }
             | Command::CheckLimits
             | Command::ListCatalog { .. }
@@ -882,20 +746,6 @@ impl Host {
             whole,
         });
         self.refresh().await
-    }
-
-    async fn change_library(
-        &mut self,
-        work_dir: &str,
-        work: impl FnOnce(&Paths) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        // Antes, para soltarem os arquivos de um plugin que vai ser removido ou trocado.
-        self.renew().await;
-        let paths = self.paths.clone();
-        let saved = tokio::task::spawn_blocking(move || work(&paths)).await;
-        // Mesmo com erro: a tela volta a mostrar o que está valendo.
-        list_library(&self.paths, work_dir, &self.outlet);
-        saved?
     }
 
     /// Fecha os agentes ociosos, que reabrem na próxima mensagem já com a escolha nova; os

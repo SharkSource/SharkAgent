@@ -17,6 +17,7 @@
 | **Ajustes › Conta** | Seção | F2 | Substitui Provedores |
 | **Ajustes › Skills** | Seção | F13 | Muda |
 | **Ajustes › Plugins** | Seção | F13 | Muda |
+| **Adicionar plugin** | Página, aberta por Ajustes › Plugins: busca nas lojas e as lojas | F13 | Nova |
 | **Ajustes › Agentes** | Seção | F13 | Nova |
 | **Ajustes › MCP** | Seção | F14 | Muda |
 | **Ajustes › Permissões** | Seção | F4, F15 | Nova, com regras e hooks |

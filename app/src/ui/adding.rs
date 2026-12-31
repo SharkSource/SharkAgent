@@ -1,9 +1,9 @@
-//! Página de adicionar e atualizar skills e plugins. A lógica está em `crate::adding`.
+//! Página de adicionar e atualizar skills. A lógica está em `crate::adding`.
 
 use super::chat::{change_block, code};
 use super::theme::{
-    BODY, CAPTION, MARGIN, PAGE, Palette, card, code_family, glyph, group, icon, line, named_button,
-    quiet_button, text, with_fallback,
+    BODY, CAPTION, MARGIN, PAGE, Palette, card, code_line, glyph, group, icon, line, named_button,
+    quiet_button, text,
 };
 use super::{Chat, Message};
 use crate::adding::{Adding, Busy, Step};
@@ -21,7 +21,7 @@ const MIN_FILTER: usize = 8;
 pub fn title(adding: &Adding) -> String {
     match &adding.updating {
         Some(name) => format!("Atualizar {name}"),
-        None => "Adicionar à biblioteca".to_owned(),
+        None => "Adicionar skills".to_owned(),
     }
 }
 
@@ -166,8 +166,7 @@ fn github(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>) -> Bo
 fn folder(palette: &Palette, context: &ViewContext<Chat>) -> Border {
     let pick =
         named_button(glyph::OPEN_FOLDER, "Escolher pasta").on_click(context.message(Message::PickSource));
-    let detail =
-        "A pasta de uma skill, a de um plugin ou uma que reúna várias. O SharkAgent guarda uma cópia";
+    let detail = "A pasta de uma skill ou uma que reúna várias. O Claude Code fica com uma cópia";
     source("Deste computador", detail, pick, palette)
 }
 
@@ -183,7 +182,7 @@ fn offers(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>, rows:
     let message = format!(
         "{}: {}. Marque o que quer conferir; nada é instalado ainda",
         adding.place,
-        count(adding.offers.len(), "item", "itens")
+        count(adding.offers.len(), "skill", "skills")
     );
     rows.push(keyed("intro", intro(message, palette)));
     if adding.offers.len() > MIN_FILTER {
@@ -195,18 +194,11 @@ fn offers(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>, rows:
         rows.push(keyed("filter", filter));
     }
     let shown: Vec<_> = adding.shown().collect();
-    for (plugins, title) in [(true, "Plugins"), (false, "Skills")] {
-        let some = shown.iter().take(MAX_SHOWN);
-        let some = some.filter(|(_, offer, _)| offer.plugin == plugins);
-        let mut some = some.peekable();
-        if some.peek().is_some() {
-            rows.push(keyed(title, group(title, 0.0)));
-        }
-        rows.extend(some.map(|(index, offer, chosen)| {
-            let row = option(*index, offer, *chosen, palette, context);
-            keyed(format!("{plugins}/{}", offer.path), row)
-        }));
-    }
+    let some = shown.iter().take(MAX_SHOWN);
+    rows.extend(some.map(|(index, offer, chosen)| {
+        let row = option(*index, offer, *chosen, palette, context);
+        keyed(format!("offer:{}", offer.path), row)
+    }));
     if shown.is_empty() {
         rows.push(keyed("none", intro("Nada combina com o filtro", palette)));
     } else if shown.len() > MAX_SHOWN {
@@ -217,7 +209,7 @@ fn offers(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>, rows:
 
 fn option(index: usize, offer: &Offer, chosen: bool, palette: &Palette, context: &ViewContext<Chat>) -> View {
     let about = if offer.present {
-        "Já está na biblioteca".to_owned()
+        "Você já tem uma com este nome".to_owned()
     } else {
         format!(
             "{}, {}",
@@ -251,7 +243,7 @@ fn review_intro(adding: &Adding) -> &'static str {
     if adding.updating.is_some() {
         "Confira o que muda. Suas escolhas continuam as mesmas, e nada é trocado antes de você confirmar"
     } else {
-        "Confira o conteúdo. Instalar guarda uma cópia na sua biblioteca, desligada até você ligar"
+        "Confira o conteúdo. Instalar põe uma cópia nas skills do Claude Code, desligada até você ligar"
     }
 }
 
@@ -262,7 +254,6 @@ fn review(
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Border {
-    let kind = if item.plugin { "Plugin" } else { "Skill" };
     let files = if adding.updating.is_some() {
         format!("{} de {} com mudanças", item.files.len(), item.total)
     } else {
@@ -270,10 +261,7 @@ fn review(
     };
     let mut rows = vec![
         keyed("name", group(&item.name, 0.0)),
-        keyed(
-            "kind",
-            text(format!("{kind}, {files}"), CAPTION, palette.secondary),
-        ),
+        keyed("count", text(files, CAPTION, palette.secondary)),
     ];
     if !item.description.is_empty() {
         let description = text(&item.description, BODY, palette.primary).text_wrapping(TextWrapping::Wrap);
@@ -335,9 +323,7 @@ fn file_row(
         .column_spacing(8.0)
         .children((
             icon(arrow, palette.secondary).font_size(12.0),
-            line(&file.path, BODY, palette.primary)
-                .font_family(with_fallback(code_family()))
-                .grid_column(1),
+            code_line(&file.path, palette.primary).grid_column(1),
             text(state, CAPTION, palette.secondary).grid_column(2),
         ));
     let toggle = quiet_button()

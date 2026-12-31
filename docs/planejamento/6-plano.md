@@ -111,6 +111,8 @@ Regras para todas as etapas:
 - **Depende de:** etapa 3.
 - **Conferir:** instalar, desligar e remover um plugin e um servidor no app, e comparar com `claude plugin list` e `claude mcp list`. Um servidor com login.
 - **Pronto:** app e terminal mostram a mesma lista.
+- **Escolhas (31/12/2026):** um plugin chega desligado, com o que ele traz à vista; skills avulsas do GitHub ou de uma pasta continuam possíveis e vão para `~/.claude/skills`; um servidor é desligado só na pasta atual; agentes podem ser lidos e apagados, e quem os cria é o Claude.
+- **Situação:** construída em 31/12/2026. Conferido na janela com o Claude Code de verdade, em uma configuração temporária: adicionar e remover uma loja; instalar, ligar, atualizar, desligar e remover um plugin, com `claude plugin list` igual a cada passo. Servidores de uma pasta e skills desligadas também foram conferidos com ele. **Falta conferir com o Claude Code de verdade:** adicionar um servidor pela janela e o login de um servidor pelo navegador, testados só com um de mentira. A pedido do usuário, a Cascadia Mono ficou mais leve (peso 350).
 
 ## Etapa 9 — Regras e memória
 

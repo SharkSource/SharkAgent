@@ -9,6 +9,12 @@ import { join } from 'node:path';
 const wait = (time) => new Promise((done) => setTimeout(done, time));
 
 const folder = new URL('./sessions/', import.meta.url);
+/** A pasta de configuração do `fake-claude.mjs`. */
+const claudePath = (name) => new URL(`../../claude/${name}`, import.meta.url);
+const jsonAt = (file) => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
+const claudeFile = (name) => jsonAt(claudePath(name));
+const place = (folder) => folder.replaceAll('\\', '/');
+
 const file = (id) => new URL(`${id}.json`, folder);
 
 function read(id) {
@@ -92,6 +98,7 @@ export function query({ prompt, options }) {
     return true;
   };
   const tasks = new Map();
+  let linked = false;
 
   function save(type, content, { helper, parent_tool_use_id = null, uuid = randomUUID() } = {}) {
     const message = { role: type, content, ...(type === 'assistant' && { model: state.model }) };
@@ -461,6 +468,35 @@ export function query({ prompt, options }) {
   const account = program.endsWith('sem-conta') ? { tokenSource: 'none' } : { email: 'x' };
   const claude_code_version = program.endsWith('antigo') ? '2.0.0' : '9.0.0';
   return Object.assign(run(), {
+    // Os servidores do `fake-claude.mjs`, que se ligam na segunda vez em que se pergunta.
+    mcpServerStatus: async () => {
+      const [{ mcpServers = {}, projects = {} }, { logged = [] }] = ['.claude.json', 'fake.json'].map(claudeFile);
+      const here = projects[place(options.cwd)] ?? {};
+      const shared = options.settingSources?.includes('project') ? jsonAt(join(options.cwd, '.mcp.json')) : {};
+      const all = Object.entries({ user: mcpServers, local: here.mcpServers, project: shared.mcpServers });
+      const servers = all.flatMap(([source, servers = {}]) =>
+        Object.entries(servers).map(([name, config]) => {
+          const off = here.disabledMcpServers?.includes(name);
+          const broken = name.includes('quebrado') && { status: 'failed', error: 'Connection closed' };
+          const closed = name.includes('conta') && !logged.includes(name) && { status: 'needs-auth' };
+          const works = broken || closed || { status: 'connected', tools: [{ name: 'somar' }] };
+          const now = off ? { status: 'disabled' } : linked ? works : { status: 'pending' };
+          return { name, config, source, scope: source, ...now };
+        }),
+      );
+      linked = true;
+      return servers;
+    },
+    toggleMcpServer: async (name, on) => {
+      const all = claudeFile('.claude.json');
+      const here = ((all.projects ??= {})[place(options.cwd)] ??= {});
+      const others = (here.disabledMcpServers ?? []).filter((other) => other !== name);
+      here.disabledMcpServers = on ? others : [...others, name];
+      writeFileSync(claudePath('.claude.json'), JSON.stringify(all));
+    },
+    reconnectMcpServer: async (name) => {
+      if (name.includes('quebrado')) throw new Error('Connection closed');
+    },
     initializationResult: async () => ({ models, account, claude_code_version, ...catalog }),
     interrupt: async ({ cancelQueued = false } = {}) => {
       const cancelled = cancelQueued ? inbox.map(({ uuid }) => uuid).filter(cancel) : [];

@@ -3,7 +3,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--back); color: var(--text); font: 14px/20px "Segoe UI Variable Text", "Segoe UI", sans-serif; }
-.codigo { margin: 0; padding: 8px 16px 24px 0; font: 14px/20px var(--letra), "Cascadia Mono", Consolas, monospace; tab-size: 4; counter-reset: linha; }
+.codigo { margin: 0; padding: 8px 16px 24px 0; font: var(--peso) 14px/20px var(--letra), "Cascadia Mono", Consolas, monospace; tab-size: 4; counter-reset: linha; }
 .codigo div { position: relative; min-height: 20px; padding-left: calc(var(--casas) * 1ch + 32px); white-space: pre-wrap; overflow-wrap: anywhere; counter-increment: linha; }
 .codigo div::before { content: counter(linha); position: absolute; left: 0; width: calc(var(--casas) * 1ch + 16px); text-align: right; color: var(--soft); }
 .codigo .aqui { background: var(--raised); }

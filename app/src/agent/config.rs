@@ -32,15 +32,17 @@ pub struct Paths {
     pub sessions: PathBuf,
     /// As pastas em que o usuário confia; veja `trust`.
     pub trust: PathBuf,
-    /// Skills e plugins do SharkAgent; veja `collection`.
-    pub library: PathBuf,
+    /// De onde vieram as skills instaladas pelo app; veja `skills`.
+    pub skills: PathBuf,
+    /// Onde uma skill espera o usuário conferi-la.
+    pub incoming: PathBuf,
     /// Pasta de configuração do Claude Code.
     pub claude: PathBuf,
+    /// O arquivo em que ele guarda os servidores MCP, com as chaves deles.
+    pub state: PathBuf,
     /// As cópias separadas dos projetos; veja `git`.
     pub copies: PathBuf,
     pub github: GitHub,
-    /// Servidores MCP do usuário, com as chaves deles; veja `servers`.
-    pub servers: PathBuf,
     /// A ponte com o Claude Code e o SDK dela; veja `bridge`.
     pub bridge: PathBuf,
     /// O programa do Claude Code; sem isto, ele é procurado.
@@ -59,21 +61,26 @@ impl Paths {
     pub fn from_env() -> Self {
         let var = |name| std::env::var_os(name).map(PathBuf::from);
         let app_data = || var("APPDATA").unwrap_or_else(|| home().join(".config"));
-        Self::new(
+        let mut paths = Self::new(
             var("SHARKAGENT_CONFIG").unwrap_or_else(|| app_data().join("SharkAgent").join("providers.json")),
             var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home().join(".claude")),
-        )
+        );
+        if var("CLAUDE_CONFIG_DIR").is_none() {
+            // Na pasta de sempre, este arquivo fica ao lado dela, e não dentro.
+            paths.state = home().join(".claude.json");
+        }
+        paths
     }
 
     pub fn new(providers: PathBuf, claude: PathBuf) -> Self {
-        let library = providers.with_file_name("library");
         Self {
-            servers: servers_file(&providers),
+            state: claude.join(".claude.json"),
+            skills: providers.with_file_name("skills.json"),
+            incoming: providers.with_file_name("incoming"),
             bridge: providers.with_file_name("bridge"),
             program: None,
             window: false,
             copies: providers.with_file_name("copies"),
-            library,
             conversations: providers.with_file_name("conversations"),
             sessions: providers.with_file_name("sessions.json"),
             trust: providers.with_file_name("trust.json"),
@@ -84,6 +91,7 @@ impl Paths {
     }
 }
 
+/// Os servidores MCP das versões 1.x, com as chaves deles.
 pub fn servers_file(providers: &Path) -> PathBuf {
     providers.with_file_name("mcp.json")
 }

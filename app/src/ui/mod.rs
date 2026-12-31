@@ -6,6 +6,7 @@ mod answer;
 mod changes;
 mod chat;
 mod decision;
+mod extensions;
 mod files;
 mod header;
 mod library;
@@ -19,9 +20,9 @@ mod viewer;
 mod work;
 
 use crate::agent::config::{self, Paths};
-use crate::agent::servers;
+use crate::agent::servers::{self, ServerForm};
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event, LibraryChange, Mode, PageTrouble, ServerChange};
+use crate::protocol::{Command, Event, Extension, Mode, PageTrouble};
 use crate::settings::{ProjectMark, Settings, Theme};
 use crate::state::{Commands, Dialog, Dictation, Driver, Errand, Link, Page, PageTask, State, Viewer};
 use crate::update;
@@ -199,23 +200,27 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::Context => return state.compact(),
         Dialog::Key(key) => config::save_key(&path, Some(&key)),
         Dialog::RemoveKey => config::save_key(&path, None),
-        Dialog::Import(form) => return state.change_library(form.change()),
-        Dialog::RemoveSkill(name) => return state.change_library(LibraryChange::RemoveSkill(name)),
-        Dialog::RemovePlugin { id, .. } => return state.change_library(LibraryChange::RemovePlugin(id)),
-        Dialog::RemoveServer(name) => return state.change_servers(ServerChange::Remove(name)),
+        Dialog::Remove { change, .. } => return state.extend(change),
+        Dialog::Plugin { plugin, .. } => return state.set_plugin(&plugin.id, plugin.scope, true),
+        Dialog::Store(source) => return state.extend(Extension::AddStore(source)),
+        // Leva tempo: veja `Message::DialogClosed`.
         Dialog::Server(form) => {
-            return match servers::save(&Paths::from_env().servers, &form) {
-                Ok(()) => state.server_saved(form.old, form.name.trim().to_owned()),
-                Err(error) => {
-                    state.error = Some(format!("{error:#}"));
-                    Vec::new()
-                }
-            };
+            state.extensions.saving = Some(form);
+            return Vec::new();
         }
     };
     let commands = state.check_account();
     state.error = saved.err().map(|error| format!("{error:#}"));
     commands
+}
+
+/// Grava o servidor no Claude Code e diz por que não deu certo.
+fn save_server(form: &ServerForm) -> Option<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let save = |runtime: tokio::runtime::Runtime| runtime.block_on(servers::save(&Paths::from_env(), form));
+    let saved = runtime.map_err(Into::into).and_then(save);
+    let problem = saved.err().map(|error| format!("{error:#}"))?;
+    Some(crate::agent::redact(&problem))
 }
 
 impl Component for Chat {
@@ -438,8 +443,18 @@ impl Component for Chat {
             Message::Export(session_id, file) => vec![Command::ExportConversation { session_id, file }],
             Message::Trust(trusted) => state.trust(trusted),
             Message::ChangeProject(folder, change) => state.change_project(folder, change),
-            Message::SetPlugin(plugin, on) => state.set_plugin(plugin, on),
-            Message::SetServer(name, on) => state.set_server(name, on),
+            Message::SetSkill(id, source, usage) => state.set_skill(&id, source, usage),
+            Message::SetPlugin(id, scope, on) => state.set_plugin(&id, scope, on),
+            Message::SetServer(name, on) => state.set_server(&name, on),
+            Message::ServerSaved(problem) => state.server_saved(problem),
+            Message::StopLogin(name) => state.stop_login(&name),
+            Message::SearchStore(query) if query == state.extensions.shop.query => Vec::new(),
+            Message::SearchStore(query) => state.search_store(query),
+            Message::Extend(change) => state.extend(change),
+            Message::DraftAgent => {
+                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
+                state.draft_agent()
+            }
             Message::Select(model) => state.select(model),
             Message::ViewLimits => state.view_limits(),
             Message::ViewChanges => state.view_changes(),
@@ -458,9 +473,6 @@ impl Component for Chat {
                 self.change_settings(|settings| settings.effort = effort);
                 commands
             }
-            Message::CheckServer(name) => state.check_server(name),
-            Message::Library(change) => state.change_library(change),
-            Message::FindImports => vec![Command::ListImports],
             Message::Add(step) => state.add(step),
             Message::Refresh => state.check_account(),
             Message::HoldPage(held) => state.hold_page(held),
@@ -475,7 +487,14 @@ impl Component for Chat {
                 }]
             }
             Message::DialogClosed(result) => match state.dialog.take() {
-                Some(dialog) if result == ContentDialogResult::Primary => accept(state, dialog),
+                Some(dialog) if result == ContentDialogResult::Primary => {
+                    let commands = accept(state, dialog);
+                    if let Some(form) = state.extensions.saving.clone() {
+                        // As chaves vão direto ao Claude Code, sem passar pelos canais de mensagens.
+                        _ = context.spawn_background(move |_| Message::ServerSaved(save_server(&form)));
+                    }
+                    commands
+                }
                 _ => Vec::new(),
             },
             other => {
@@ -646,9 +665,11 @@ impl Component for Chat {
             },
             Page::Search => library::search(state, self.search_box(context), palette, context),
             Page::Projects => library::projects(state, palette, context),
-            Page::Skills => library::skills(state, palette, context),
-            Page::Plugins => library::plugins(state, palette, context),
-            Page::Servers => library::servers(state, palette, context),
+            Page::Skills => extensions::skills(state, palette, context),
+            Page::Plugins => extensions::plugins(state, palette, context),
+            Page::Agents => extensions::agents(state, palette, context),
+            Page::Servers => extensions::servers(state, palette, context),
+            Page::Store => extensions::store(state, palette, context),
             Page::Add => match &state.adding {
                 Some(adding) => adding::view(adding, palette, context),
                 None => Grid::new(),
@@ -665,7 +686,7 @@ impl Component for Chat {
             Page::Account => settings::account(state, palette, context),
         };
         let sections = state.page.is_section();
-        let sections = sections.then(|| keyed("sections", settings::sections(&state.page, context)));
+        let sections = sections.then(|| settings::sections(&state.page, available, context));
         let content = Grid::new()
             .rows([
                 GridLength::Auto,

@@ -90,8 +90,12 @@ app/src/agent/
 ├── host.rs               conversas abertas e única saída de eventos (fica)
 ├── bridge.rs             novo: abre e religa a ponte; pedidos e respostas
 ├── claude.rs             refeito: SDKMessage → Event
-├── cli.rs                novo: comandos plugin, mcp e auth
-├── rules.rs              novo: regras e skills nos settings.json do Claude Code
+├── cli.rs                novo: comandos plugin e mcp
+├── extensions.rs         novo: skills, plugins, agentes e servidores, fora da fila
+├── skills.rs             novo: skills e agentes, e o skillOverrides
+├── plugins.rs, runs.rs   novos: plugins, lojas e o que eles podem executar
+├── servers.rs            refeito: servidores do Claude Code e o formulário
+├── rules.rs              novo: regras nos settings.json do Claude Code
 ├── sessions.rs           novo: sessões do Claude Code + marcas do app
 ├── trust.rs              novo: confiança na pasta
 ├── terminal.rs           novo: conversas abertas em um terminal
@@ -100,7 +104,7 @@ app/src/agent/
 └── attach, disk, log, paths, secrets, shell, tree   (ficam)
 ```
 
-**Saem:** `generic.rs`, `models.rs`, `tools.rs`, `kit.rs`, `mcp.rs`, `providers.rs`, `servers.rs`, `source.rs`, `incoming.rs`, `collection.rs`, `library.rs`, `ui/adding.rs`, `adding.rs`. A leitura da biblioteca e do `mcp.json` antigos vai para `migration.rs`.
+**Saem:** `generic.rs`, `models.rs`, `tools.rs`, `kit.rs`, `mcp.rs`, `providers.rs`, `collection.rs`, `library.rs`. `source.rs`, `incoming.rs` e `adding.rs` ficam, só para as skills avulsas. A leitura da biblioteca e do `mcp.json` antigos vai para `migration.rs`.
 
 **Dividem-se**, porque vão crescer: `state.rs` (2.777 linhas) em `state/` com um arquivo por assunto (conversa, sessões, permissões, extensões, voz); `ui/mod.rs` do mesmo modo.
 
@@ -114,7 +118,7 @@ app/src/agent/
 
 ## Regras que mudam
 
-- **Antes:** o app nunca altera `~/.claude`. **Agora:** altera só a pedido do usuário, na tela, e pelo próprio Claude Code (SDK ou `claude …`). Há duas exceções, gravadas por `disk::replace`: os `CLAUDE.md` e, nos `settings.json`, as regras de permissão e as skills desligadas.
+- **Antes:** o app nunca altera `~/.claude`. **Agora:** altera só a pedido do usuário, na tela, e pelo próprio Claude Code (SDK ou `claude …`). As exceções são os `CLAUDE.md`, as regras de permissão e o `skillOverrides` nos `settings.json`, gravados por `disk::replace`, e as pastas de skills e arquivos de agentes que ele instala ou apaga.
 - **Antes:** só as skills da pasta pediam confiança. **Agora:** a confiança vale para tudo o que vem na pasta. Os tipos do SDK avisam que os hooks do projeto rodam sem perguntar, então a pasta sem confiança abre só com `settingSources: ['user']`.
 
 ## Segurança
@@ -175,7 +179,7 @@ app/src/agent/
 - `resume` funciona de outra pasta e mantém o identificador. "Mover para projeto" é uma marca do app (`work_dir`); no terminal, a conversa continua na pasta original.
 - Uma conversa criada no app **não aparece** na lista do `/resume` do terminal, que só mostra as que nasceram nele. `claude --resume <id>` a abre, e é o que "Abrir no terminal" faz.
 - O Claude Code anota cada processo aberto em `~/.claude/sessions/<pid>.json`. Isso não tem documentação: se mudar, o app só deixa de ver os terminais que não abriu.
-- `permissions.ask` não aceita uma skill só: enquanto houver na biblioteca uma skill não liberada, o Claude Code pergunta por todas. Acaba na etapa 8, com a biblioteca.
+- `permissions.ask` não aceita uma skill só: enquanto houver na biblioteca uma skill não liberada, o Claude Code pergunta por todas. Acabou na etapa 8, com a biblioteca.
 
 ## Descobertas para o Visor (30/12/2026)
 
@@ -242,3 +246,12 @@ Na construção:
 | O app estragar um `settings.json` do Claude Code | Ler de novo antes de gravar, manter campos desconhecidos, recusar arquivo inválido e guardar uma cópia da versão anterior |
 | Windows 10 sem o WebView2 | O Visor diz o que falta, e os arquivos abrem pelo programa do Windows. A máquina windows-2022 do teste confere |
 | Reforma longa sem versão utilizável | Cada etapa do `6-plano.md` termina com o app funcionando |
+
+## Descobertas da etapa 8 (31/12/2026)
+
+- `claude plugin list --available --json` traz a loja inteira da Anthropic, com mais de 8 mil plugins, em menos de um segundo e já na ordem de uso. Os instalados saem dessa lista.
+- Pedir o que já está feito (ligar um plugin ligado) responde `outcome: "failed"` com `alreadyInGoalState`. O app trata como sucesso.
+- `skillOverrides` usa o nome da pasta da skill, e não o do cabeçalho.
+- `mcpServerStatus` responde em cerca de 0,4 s, com os servidores ainda em `pending`; o app pergunta de novo até eles se ligarem. Os de plugin se chamam `plugin:<plugin>:<nome>`.
+- `toggleMcpServer` grava em `disabledMcpServers`, só da pasta. Não há comando para mudar um servidor: o app o retira e põe o novo; se o novo for recusado, o de antes volta.
+- `claude mcp add-json <nome> -` lê a configuração pela entrada. Dentro de uma sessão do Claude Code ele a recusa, e por isso esse passo só foi testado com um Claude Code de mentira.

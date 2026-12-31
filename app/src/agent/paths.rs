@@ -7,8 +7,11 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-/// Os arquivos com chaves: o providers.json e o mcp.json, ao lado dele, e a cópia que existe
-/// enquanto cada um é gravado.
+/// O começo do nome dos arquivos do Claude Code com chaves, onde estiverem: há cópias deles.
+const CLAUDE: [&str; 2] = [".claude.json", ".credentials.json"];
+
+/// Os arquivos com chaves: o providers.json e o mcp.json das versões 1.x, ao lado dele, a cópia que
+/// existe enquanto cada um é gravado, e os do Claude Code.
 pub struct Protected([String; 4]);
 
 impl Protected {
@@ -25,6 +28,10 @@ impl Protected {
     /// `path` precisa vir de `canonical`.
     pub fn has(&self, path: &Path) -> bool {
         let target = key(path);
+        let name = target.rsplit(['\\', '/']).next().unwrap_or_default();
+        if CLAUDE.iter().any(|start| name.starts_with(start)) {
+            return true;
+        }
         // Pela rede, o mesmo arquivo tem outro começo, ex.: `\\localhost\C$\...`.
         let tail = |file: &str| {
             let start = file.rmatch_indices(['\\', '/']).nth(1);
@@ -65,7 +72,7 @@ fn absolute(work_dir: &Path, input: &str) -> Result<PathBuf> {
 pub fn resolve(work_dir: &Path, input: &str, providers: &Path) -> Result<PathBuf> {
     let path = canonical(&absolute(work_dir, input)?)?;
     if Protected::new(providers)?.has(&path) {
-        bail!("o arquivo de configuração do SharkAgent contém chaves e não pode ser acessado");
+        bail!("este arquivo de configuração contém chaves e não pode ser aberto aqui");
     }
     Ok(path)
 }
@@ -203,6 +210,8 @@ mod tests {
             r"C:\Dados\sharkagent\PROVIDERS.json",
             r"C:\dados\SharkAgent\mcp.json",
             r"C:\dados\SharkAgent\mcp.json.tmp",
+            r"C:\Users\a\.claude.json",
+            r"C:\Users\a\.claude\backups\.claude.json.backup.1",
             r"\\localhost\C$\dados\SharkAgent\providers.json",
         ] {
             assert!(protected.has(Path::new(path)), "{path}");

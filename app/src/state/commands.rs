@@ -20,6 +20,7 @@ pub enum Own {
     Account,
     Skills,
     Plugins,
+    Agents,
     Servers,
     Changes,
     Back,
@@ -27,7 +28,7 @@ pub enum Own {
 }
 
 /// Os nomes, com o principal em primeiro, e o que o menu diz de cada um.
-const OWN: [(&[&str], Own, &str); 17] = [
+const OWN: [(&[&str], Own, &str); 18] = [
     (
         &["clear", "new", "reset"],
         Own::New,
@@ -69,6 +70,7 @@ const OWN: [(&[&str], Own, &str); 17] = [
     ),
     (&["skills"], Own::Skills, "Mostra as skills"),
     (&["plugin", "plugins"], Own::Plugins, "Mostra os plugins"),
+    (&["agents"], Own::Agents, "Mostra os agentes"),
     (&["mcp"], Own::Servers, "Mostra os servidores MCP"),
     (&["diff"], Own::Changes, "Mostra o que mudou nos arquivos"),
     (
@@ -84,7 +86,7 @@ const OWN: [(&[&str], Own, &str); 17] = [
 ];
 
 /// O que o menu diz dos comandos do próprio Claude Code, que os descreve em inglês.
-const DESCRIPTIONS: [(&str, &str); 39] = [
+const DESCRIPTIONS: [(&str, &str); 38] = [
     ("compact", "Resume a conversa para liberar contexto"),
     (
         "goal",
@@ -151,7 +153,6 @@ const DESCRIPTIONS: [(&str, &str); 39] = [
         "Escreve um guia para o time a partir do seu uso",
     ),
     ("list-agents", "Mostra os agentes com que o Claude pode falar"),
-    ("agents", "Explica como criar e mudar agentes"),
     ("import", "Traz ajustes do Codex, do Gemini CLI ou do Cursor"),
     ("advisor", "Liga ou desliga a consulta a um segundo modelo"),
     ("usage-credits", "Abre os créditos de uso no navegador"),
@@ -291,8 +292,6 @@ fn origin(origin: &Origin) -> &str {
         Origin::User => "Pessoal",
         Origin::Project => "Projeto",
         Origin::Account => "Sua conta",
-        // As da biblioteca do app chegam como um plugin.
-        Origin::Plugin(name) if name == "shark" => "SharkAgent",
         Origin::Plugin(name) => name,
     }
 }
@@ -492,6 +491,7 @@ impl State {
             Own::Account => Page::Account,
             Own::Skills => Page::Skills,
             Own::Plugins => Page::Plugins,
+            Own::Agents => Page::Agents,
             Own::Servers => Page::Servers,
             _ => Page::Settings,
         };

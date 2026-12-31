@@ -1,8 +1,8 @@
-//! Adição e atualização de skills e plugins, do ponto de vista da tela: escolher o lugar,
+//! Adição e atualização de skills, do ponto de vista da tela: escolher o lugar,
 //! marcar o que interessa, conferir os arquivos e só então instalar.
 
 use crate::diff::{Block, Kind, diff};
-use crate::protocol::{Command, Event, Offer, Pick, ReviewFile, ReviewItem, Source};
+use crate::protocol::{Command, Event, Offer, ReviewFile, ReviewItem, Source};
 use crate::state::{Commands, Page, State};
 use std::collections::BTreeMap;
 
@@ -20,8 +20,6 @@ pub enum Busy {
 pub struct Adding {
     /// Liga as respostas do agente a esta adição.
     ticket: u64,
-    /// Página de onde o usuário veio.
-    back: Page,
     pub address: String,
     /// Nome do que está sendo atualizado, quando não é algo novo.
     pub updating: Option<String>,
@@ -44,9 +42,8 @@ pub struct Adding {
 #[derive(Debug, Clone)]
 pub enum Step {
     Start,
-    /// Procura uma versão nova: se é plugin, o id ou o nome da skill e o nome a mostrar.
+    /// Procura uma versão nova, por `Skill::id`, com o nome a mostrar.
     Update {
-        plugin: bool,
         id: String,
         name: String,
     },
@@ -64,10 +61,9 @@ pub enum Step {
 }
 
 impl Adding {
-    fn new(ticket: u64, back: Page) -> Self {
+    fn new(ticket: u64) -> Self {
         Self {
             ticket,
-            back,
             address: String::new(),
             updating: None,
             place: String::new(),
@@ -81,13 +77,9 @@ impl Adding {
         }
     }
 
-    pub fn picks(&self) -> Vec<Pick> {
+    pub fn picks(&self) -> Vec<String> {
         let chosen = self.offers.iter().filter(|(_, chosen)| *chosen);
-        let picks = chosen.map(|(offer, _)| Pick {
-            plugin: offer.plugin,
-            path: offer.path.clone(),
-        });
-        picks.collect()
+        chosen.map(|(offer, _)| offer.path.clone()).collect()
     }
 
     /// As que combinam com o filtro, com a posição de cada uma.
@@ -152,19 +144,15 @@ fn shorten(blocks: Vec<Block>) -> Vec<Block> {
 impl State {
     fn next_adding(&mut self) -> &mut Adding {
         self.tickets += 1;
-        let back = match &self.page {
-            Page::Plugins => Page::Plugins,
-            _ => Page::Skills,
-        };
-        self.adding.insert(Adding::new(self.tickets, back))
+        self.adding.insert(Adding::new(self.tickets))
     }
 
     /// Sai da página, descartando o que foi baixado.
     fn cancel_adding(&mut self) -> Commands {
-        let back = self.adding.take().map_or(Page::Skills, |adding| adding.back);
+        self.adding = None;
         let mut commands = vec![Command::CancelAdding];
         if self.page == Page::Add {
-            commands.extend(self.show(back));
+            commands.extend(self.show(Page::Skills));
         }
         commands
     }
@@ -190,14 +178,14 @@ impl State {
                 }
                 return self.show(Page::Add);
             }
-            Step::Update { plugin, id, name } => {
+            Step::Update { id, name } => {
                 let installing = |adding: &Adding| adding.busy == Some(Busy::Installing);
                 if !self.adding.as_ref().is_some_and(installing) {
                     let adding = self.next_adding();
                     (adding.updating, adding.busy) = (Some(name), Some(Busy::Searching));
                     let ticket = adding.ticket;
                     let mut commands = self.show(Page::Add);
-                    commands.push(Command::PrepareUpdate { ticket, plugin, id });
+                    commands.push(Command::PrepareUpdate { ticket, id });
                     return commands;
                 }
                 return self.show(Page::Add);
@@ -288,9 +276,13 @@ impl State {
             Event::AddFailed { message, .. } => adding.problem = Some(message),
             Event::Installed { problem, .. } => {
                 let shown = self.page == Page::Add;
-                let back = adding.back.clone();
                 self.adding = None;
-                let commands = if shown { self.show(back) } else { Vec::new() };
+                self.catalogs_changed();
+                let commands = if shown {
+                    self.show(Page::Skills)
+                } else {
+                    Vec::new()
+                };
                 if problem.is_some() {
                     self.error = problem;
                 }
@@ -309,7 +301,7 @@ mod tests {
     fn state() -> State {
         let mut state = State::new(r"C:\projeto".into());
         state.event(Event::Ready);
-        state.show(Page::Plugins);
+        state.show(Page::Skills);
         state
     }
 
@@ -368,10 +360,7 @@ mod tests {
             "a que já existe não pode ser marcada"
         );
         state.add(Step::Choose(0, true));
-        let picks = vec![Pick {
-            plugin: false,
-            path: "skills/uma".into(),
-        }];
+        let picks = vec!["skills/uma".to_owned()];
         assert_eq!(state.add(Step::Review), [Command::Prepare { ticket, picks }]);
 
         let items = vec![ReviewItem {
@@ -391,7 +380,7 @@ mod tests {
             ticket,
             problem: None,
         });
-        assert_eq!(state.page, Page::Plugins, "volta para onde estava");
+        assert_eq!(state.page, Page::Skills, "volta para onde estava");
         assert!(state.adding.is_none());
     }
 
@@ -416,7 +405,7 @@ mod tests {
             ticket,
             items: vec![ReviewItem::default()],
         });
-        state.show(Page::Skills);
+        state.show(Page::Settings);
         state.add(Step::Start);
         assert_eq!(
             state.adding.as_ref().unwrap().review.len(),
@@ -429,14 +418,13 @@ mod tests {
         assert!(state.adding.as_ref().unwrap().offers.is_empty());
         let commands = state.add(Step::Back);
         assert_eq!(commands[0], Command::CancelAdding);
-        assert_eq!(state.page, Page::Plugins);
+        assert_eq!(state.page, Page::Skills);
     }
 
     #[test]
     fn an_update_shows_only_what_changes() {
         let mut state = state();
         let update = Step::Update {
-            plugin: true,
             id: "kit".into(),
             name: "Kit".into(),
         };

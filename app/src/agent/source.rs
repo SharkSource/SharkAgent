@@ -1,11 +1,9 @@
-//! De onde vêm skills e plugins novos: uma pasta do computador ou um repositório público
+//! De onde vêm as skills novas: uma pasta do computador ou um repositório público
 //! do GitHub. Do GitHub vem primeiro só a lista de arquivos, e depois os escolhidos.
 
-use super::collection::SKIPPED;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +11,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// Para não percorrer um disco inteiro quando a pasta escolhida é a errada.
 const MAX_LISTED: usize = 20_000;
 const MAX_FILE: u64 = 30_000_000;
-const MARKETPLACE: &str = ".claude-plugin/marketplace.json";
+/// Pastas que não fazem parte de uma skill.
+const SKIPPED: [&str; 2] = [".git", ".in_use"];
 /// O GitHub recusa pedidos sem identificação; esta não diz nada sobre o usuário.
 const AGENT: &str = "desktop-client";
 
@@ -173,8 +172,6 @@ pub struct Tree {
     pub files: Vec<Entry>,
     /// Arquivos cujo nome não pode ser gravado aqui.
     pub invalid: Vec<String>,
-    /// Plugins que o `marketplace.json` descreve, pela pasta.
-    pub market: BTreeMap<String, Value>,
     root: Root,
 }
 
@@ -235,33 +232,12 @@ impl Tree {
             }
         };
         let (files, invalid): (Vec<_>, Vec<_>) = found.into_iter().partition(|file| is_safe(&file.path));
-        let mut tree = Self {
+        Ok(Self {
             place,
             files,
             invalid: invalid.into_iter().map(|file| file.path).collect(),
-            market: BTreeMap::new(),
             root,
-        };
-        tree.market = tree.read_market().await;
-        Ok(tree)
-    }
-
-    async fn read_market(&self) -> BTreeMap<String, Value> {
-        if !self.files.iter().any(|file| file.path == MARKETPLACE) {
-            return BTreeMap::new();
-        }
-        let text = self.read(MARKETPLACE).await.unwrap_or_default();
-        let market: Value = serde_json::from_slice(&text).unwrap_or_default();
-        let plugins = market["plugins"].as_array().into_iter().flatten();
-        // Só os que estão neste repositório. Uma entrada que aponta para a raiz costuma
-        // ser um grupo de skills, e elas já aparecem uma a uma.
-        let here = plugins.filter_map(|plugin| {
-            let folder = plugin["source"].as_str()?;
-            let folder = folder.trim_start_matches("./").trim_matches('/');
-            (!folder.is_empty() && is_safe(folder)).then(|| (folder.to_owned(), plugin.clone()))
-        });
-        here.filter(|(folder, _)| self.inside(folder).next().is_some())
-            .collect()
+        })
     }
 
     /// Arquivos de uma pasta, com o caminho a partir dela. Vazia é a raiz.

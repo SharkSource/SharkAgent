@@ -3,8 +3,9 @@
 use super::*;
 use crate::action::Stage;
 use crate::protocol::{
-    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, LibraryChange, ModelItem,
-    Origin, PLAN, Place, QUESTIONS, ServerChange, Task, TaskStage, Terms, Tune,
+    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, Extension, ModelItem, Origin,
+    PLAN, Place, QUESTIONS, Scope, Server, ServerStage, Skill, SkillSource, SkillUse, StoreItem, Task,
+    TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -513,15 +514,9 @@ fn searches_titles_and_folders() {
 }
 
 fn with_skills(mut state: State) -> State {
-    let skill = |name: &str| Skill {
-        name: name.into(),
-        ..Skill::default()
-    };
-    state.event(Event::Library {
-        skills: ["kit:revisar", "medir", "revisar"].map(skill).into(),
-        plugins: Vec::new(),
-        servers: Vec::new(),
-    });
+    let work_dir = state.work_dir.clone();
+    let skills = ["kit:revisar", "medir", "revisar"].map(|name| skill(name, None));
+    state.event(extensions(&work_dir, skills.into(), Vec::new()));
     state
 }
 
@@ -547,7 +542,7 @@ fn with_catalog(mut state: State) -> State {
             command("clear", Origin::ClaudeCode),
             command("cotar", Origin::User),
             command("kit:compor", Origin::Plugin("kit".into())),
-            command("shark:minha", Origin::Plugin("shark".into())),
+            command("kit:minha", Origin::Plugin("kit".into())),
         ],
         agents: vec![agent],
         styles: ["default", "Concise", "Pirata"].map(str::to_owned).into(),
@@ -584,7 +579,7 @@ fn a_slash_at_the_start_lists_the_commands() {
         "/clear",
         "/cotar",
         "/kit:compor",
-        "/shark:minha",
+        "/kit:minha",
         "/model",
     ] {
         assert_eq!(all.iter().filter(|title| **title == name).count(), 1, "{name}");
@@ -795,7 +790,8 @@ fn the_list_opens_when_the_answer_arrives() {
     state = with_catalog(state);
     assert_eq!(choices(&state), ["/cotar"]);
 
-    state = with_skills(state);
+    state.set_skill("cotar", SkillSource::User, SkillUse::Off);
+    assert_eq!(state.event(done("skill:cotar", None)), std::slice::from_ref(&ask));
     assert!(state.catalog().is_none(), "as skills mudaram");
     state.event(Event::Catalog {
         work_dir: r"C:\proj".into(),
@@ -804,81 +800,194 @@ fn the_list_opens_when_the_answer_arrives() {
     assert_eq!(state.set_draft("/".into()), [ask], "tenta outra vez");
 }
 
-fn plugin(name: &str, on: bool) -> Plugin {
-    Plugin {
+fn skill(name: &str, plugin: Option<&str>) -> Skill {
+    let source = plugin.map_or(SkillSource::User, |_| SkillSource::Plugin);
+    Skill {
         id: name.into(),
         name: name.into(),
-        description: String::new(),
-        version: String::new(),
+        plugin: plugin.map(str::to_owned),
+        source,
+        ..Skill::default()
+    }
+}
+
+fn plugin(name: &str, on: bool) -> Plugin {
+    Plugin {
+        id: format!("{name}@loja"),
+        name: name.into(),
         on,
-        skills: 1,
-        agents: 0,
-        servers: 0,
-        origin: String::new(),
+        ..Plugin::default()
+    }
+}
+
+fn extensions(work_dir: &str, skills: Vec<Skill>, plugins: Vec<Plugin>) -> Event {
+    Event::Extensions {
+        work_dir: work_dir.into(),
+        skills,
+        plugins,
+        agents: Vec::new(),
+        problem: None,
+    }
+}
+
+fn done(item: &str, problem: Option<&str>) -> Event {
+    Event::Extended {
+        item: item.into(),
+        problem: problem.map(str::to_owned),
+        news: None,
     }
 }
 
 #[test]
-fn one_switch_turns_a_plugin_on_everywhere() {
+fn a_switch_asks_once_and_shows_what_went_wrong() {
     let mut state = ready();
-    let skill = |name: &str, plugin: Option<&str>| Skill {
-        name: name.into(),
-        plugin: plugin.map(str::to_owned),
-        ..Skill::default()
-    };
-    state.event(Event::Library {
-        skills: vec![skill("kit:medir", Some("kit")), skill("minha", None)],
-        plugins: vec![plugin("kit", true)],
-        servers: Vec::new(),
-    });
+    let work_dir = state.work_dir.clone();
+    state.show(Page::Plugins);
+    let skills = vec![skill("kit:medir", Some("kit")), skill("minha", None)];
+    state.event(extensions(&work_dir, skills, vec![plugin("kit", true)]));
     let groups = state.skill_groups().into_iter();
     let groups: Vec<_> = groups.map(|(name, skills)| (name, skills.len())).collect();
-    assert_eq!(groups, [("Suas", 1), ("kit", 1)]);
-    let off = LibraryChange::Plugin {
-        id: "kit".into(),
+    assert_eq!(groups, [("kit", 1), ("Suas", 1)]);
+
+    let change = Extension::Plugin {
+        id: "kit@loja".into(),
+        scope: Scope::User,
         on: false,
     };
-    let off = state.change_library(off);
-    assert_eq!(state.set_plugin("kit".into(), false), off);
+    let off = |state: &mut State| state.set_plugin("kit@loja", Scope::User, false);
+    let asked = Command::Extend {
+        change,
+        work_dir: work_dir.clone(),
+    };
+    assert_eq!(off(&mut state), [asked]);
     assert!(
-        state.set_plugin("kit".into(), false).is_empty(),
+        off(&mut state).is_empty(),
         "o aviso do próprio botão não repete o pedido"
     );
+    let item = "plugin:kit@loja";
+    assert!(state.extensions.working(item).is_some());
+    // O agente manda a lista antes de dizer que não deu certo.
+    state.event(extensions(&work_dir, Vec::new(), vec![plugin("kit", true)]));
+    state.event(done(item, Some("sem espaço")));
+    assert!(state.extensions.working(item).is_none() && state.extensions.plugins[0].on);
+    assert_eq!(state.extensions.trouble(item), Some("sem espaço"));
+    assert_eq!(off(&mut state).len(), 1);
+    assert_eq!(state.extensions.trouble(item), None, "outra tentativa");
 }
 
 #[test]
-fn servers_are_checked_when_saved() {
+fn lists_of_another_folder_are_ignored() {
     let mut state = ready();
-    let list = |on| Event::Library {
-        skills: Vec::new(),
-        plugins: Vec::new(),
-        servers: vec![Server {
-            name: "conta".into(),
-            plugin: None,
-            on,
-            address: "npx conta".into(),
+    state.event(extensions(r"E:\outra", vec![skill("medir", None)], Vec::new()));
+    assert!(state.extensions.skills.is_empty());
+}
+
+#[test]
+fn a_new_plugin_shows_what_it_brings_while_off() {
+    let mut state = ready();
+    let work_dir = state.work_dir.clone();
+    state.show(Page::Store);
+    let found = |query: &str| Event::Store {
+        query: query.into(),
+        items: vec![StoreItem {
+            id: "kit@loja".into(),
+            ..StoreItem::default()
         }],
+        total: 1,
+        stores: Vec::new(),
+        problem: None,
     };
-    state.event(list(true));
-    assert_eq!(state.set_server("conta".into(), false).len(), 1);
+    state.search_store("ki".into());
+    state.search_store("kit".into());
+    state.event(found("ki"));
+    assert!(state.extensions.shop.items.is_empty(), "a busca já é outra");
+    state.event(found("kit"));
+    let install = || Extension::InstallPlugin("kit@loja".into());
+    assert_eq!(state.extend(install()).len(), 1);
+    assert!(state.extend(install()).is_empty(), "um clique a mais não repete");
+    state.event(extensions(&work_dir, Vec::new(), vec![plugin("kit", false)]));
+    state.event(done("plugin:kit@loja", None));
+    assert!(state.extensions.shop.items[0].installed);
+    let Some(Dialog::Plugin {
+        plugin: shown,
+        arrived,
+    }) = &state.dialog
+    else {
+        panic!("sem o que ele traz");
+    };
+    assert!(*arrived && !shown.on);
+
+    // Em outra página, só um aviso.
+    state.dialog = None;
+    state.extend(install());
+    state.show(Page::New);
+    state.event(done("plugin:kit@loja", None));
+    assert!(state.dialog.is_none() && state.done.as_ref().unwrap().contains("está desligado"));
+}
+
+#[test]
+fn a_server_form_comes_back_when_refused() {
+    let mut state = ready();
+    let work_dir = state.work_dir.clone();
+    state.show(Page::Servers);
+    let list = |stage| Event::Servers {
+        work_dir: work_dir.clone(),
+        servers: vec![
+            Server {
+                name: "conta".into(),
+                stage,
+                ..Server::default()
+            },
+            Server {
+                name: "plugin:kit:base".into(),
+                scope: Scope::Other,
+                ..Server::default()
+            },
+        ],
+        problem: None,
+    };
+    state.event(list(ServerStage::Connected));
+    assert_eq!(state.set_server("conta", false).len(), 1);
     assert!(
-        state.set_server("conta".into(), false).is_empty(),
+        state.set_server("conta", false).is_empty(),
         "o aviso do próprio botão não repete o pedido"
     );
-    state.checks.insert("antigo".into(), Check::Works(1));
-    let commands = state.server_saved(Some("antigo".into()), "conta".into());
-    assert!(matches!(
-        &commands[..],
-        [Command::ChangeServers { change: ServerChange::Saved, .. }, Command::CheckServer { name, .. }] if name == "conta"
-    ));
-    assert_eq!(state.checks, HashMap::from([("conta".into(), Check::Running)]));
-    state.event(Event::ServerChecked {
+    let again = Command::ListServers {
+        work_dir: work_dir.clone(),
+    };
+    assert!(
+        state
+            .event(done("server:conta", Some("não deu")))
+            .contains(&again)
+    );
+    state.event(list(ServerStage::Connected));
+    assert_eq!(state.extensions.servers[0].stage, ServerStage::Connected);
+
+    state.new_server();
+    let Some(Dialog::Server(mut form)) = state.dialog.take() else {
+        panic!("sem o formulário");
+    };
+    assert_eq!(form.taken, ["conta"], "o de um plugin tem outro nome");
+    form.name = "nova".into();
+    state.extensions.saving = Some(form.clone());
+    assert!(state.server_saved(Some("recusado".into())).is_empty());
+    assert_eq!(state.error.as_deref(), Some("recusado"));
+    assert!(matches!(&state.dialog, Some(Dialog::Server(back)) if *back == form));
+    state.extensions.saving = Some(form);
+    let saved = Command::Extend {
+        change: Extension::ServerSaved("nova".into()),
+        work_dir: work_dir.clone(),
+    };
+    assert_eq!(state.server_saved(None), [saved]);
+    assert!(state.event(done("server:nova", None)).contains(&again));
+
+    let gone = Extension::RemoveServer {
         name: "conta".into(),
-        result: Ok(2),
-    });
-    assert_eq!(state.checks["conta"], Check::Works(2));
-    state.change_servers(ServerChange::Remove("conta".into()));
-    assert!(state.checks.is_empty());
+        scope: Scope::User,
+    };
+    state.extend(gone);
+    state.event(done("server:conta", None));
+    assert_eq!(state.extensions.servers.len(), 1);
 }
 
 #[test]
@@ -902,18 +1011,12 @@ fn each_folder_waits_for_its_own_answer() {
         trusted: true,
     };
     assert_eq!(state.trust(true), [answer]);
-    let list = Command::ListLibrary {
-        work_dir: here.clone(),
-    };
     assert_eq!(
         state.event(trust(&here, Some(true))),
-        [
-            Command::ListCatalog {
-                work_dir: here.clone()
-            },
-            list
-        ],
-        "as skills dela aparecem"
+        [Command::ListCatalog {
+            work_dir: here.clone()
+        },],
+        "o que ela oferece aparece"
     );
     assert_eq!(waiting(&state), None);
 
@@ -996,39 +1099,6 @@ fn what_programs_did_is_only_in_the_search() {
 }
 
 #[test]
-fn import_takes_only_what_is_checked() {
-    let mut state = ready();
-    let found = || Event::Imports {
-        skills: vec![Skill {
-            name: "unslop".into(),
-            ..Skill::default()
-        }],
-        plugins: vec![plugin("ligado", true), plugin("parado", false)],
-    };
-    state.event(found());
-    assert!(state.dialog.is_none(), "só a página que pediu mostra a lista");
-    state.show(Page::Skills);
-    state.event(found());
-    let Some(Dialog::Import(form)) = &mut state.dialog else {
-        panic!("sem a lista");
-    };
-    let expected = LibraryChange::Import {
-        skills: vec!["unslop".into()],
-        plugins: vec!["ligado".into()],
-    };
-    assert_eq!(form.change(), expected);
-    (form.skills[0].1, form.plugins[0].1) = (false, false);
-    assert!(!form.has_choice());
-}
-
-#[test]
-fn size_is_shown_in_thousands() {
-    assert_eq!(size_label(600), "menos de mil tokens");
-    assert_eq!(size_label(4000), "cerca de mil tokens");
-    assert_eq!(size_label(32_295), "cerca de 8 mil tokens");
-}
-
-#[test]
 fn skill_page_starts_a_message() {
     let mut state = with_skills(ready());
     state.set_draft("os testes".into());
@@ -1036,7 +1106,7 @@ fn skill_page_starts_a_message() {
     state.use_skill("medir");
     assert_eq!(
         (state.page.clone(), state.draft.text.as_str()),
-        (Page::New, "/shark:medir os testes")
+        (Page::New, "/medir os testes")
     );
 }
 
@@ -1092,9 +1162,6 @@ fn deleting_goes_back_to_a_new_conversation_in_the_same_folder() {
     assert_eq!(
         state.delete("s".into()),
         [
-            Command::ListLibrary {
-                work_dir: r"D:\outro".into()
-            },
             Command::CheckFolder {
                 work_dir: r"D:\outro".into()
             },

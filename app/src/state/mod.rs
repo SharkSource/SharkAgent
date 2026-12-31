@@ -18,8 +18,8 @@ mod viewer;
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Account, Catalog, Command, ConversationItem, Event, FolderTrust, HistoryEntry, ItemChange, Limit, Mode,
-    Plugin, Server, Skill, Status, replaces,
+    Account, Catalog, Command, ConversationItem, Event, Extension, FolderTrust, HistoryEntry, ItemChange,
+    Limit, Mode, Plugin, Status, replaces,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +35,7 @@ use conversation::{INTERRUPTED, shown};
 pub use decision::{Form, Kind, MODES, Permission, Reply, Row, place_name};
 use draft::{Cited, append, cited, title};
 pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
-pub use extensions::{Check, ImportForm, size_label};
+pub use extensions::Extensions;
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use speech::{Dictation, Reading, Talk};
 pub use viewer::{Driver, Errand, Task as PageTask, Viewer};
@@ -49,9 +49,13 @@ pub enum Page {
     Projects,
     Skills,
     Plugins,
+    /// Subagentes.
+    Agents,
     /// Servidores MCP.
     Servers,
-    /// Adicionar à biblioteca; veja `crate::adding`.
+    /// Procurar plugins para instalar.
+    Store,
+    /// Adicionar skills; veja `crate::adding`.
     Add,
     /// A seção geral dos ajustes.
     Settings,
@@ -61,11 +65,12 @@ pub enum Page {
 
 impl Page {
     /// As seções dos ajustes, na ordem em que aparecem.
-    pub const SECTIONS: [(Self, &'static str); 5] = [
+    pub const SECTIONS: [(Self, &'static str); 6] = [
         (Self::Settings, "Geral"),
         (Self::Account, "Conta"),
         (Self::Skills, "Skills"),
         (Self::Plugins, "Plugins"),
+        (Self::Agents, "Agentes"),
         (Self::Servers, "MCP"),
     ];
 
@@ -108,14 +113,20 @@ pub enum Dialog {
     /// Chave de API recém-digitada. Por causa dela, este tipo não tem `Debug`.
     Key(String),
     RemoveKey,
-    Import(ImportForm),
-    RemoveSkill(String),
-    RemovePlugin {
-        id: String,
+    /// Apaga uma skill ou um agente, ou remove um plugin, uma loja ou um servidor, com o nome a
+    /// mostrar.
+    Remove {
+        change: Extension,
         name: String,
     },
+    /// O que um plugin traz; `arrived` se ele acabou de ser instalado.
+    Plugin {
+        plugin: Plugin,
+        arrived: bool,
+    },
+    /// Endereço de uma loja nova.
+    Store(String),
     Server(ServerForm),
-    RemoveServer(String),
     Back(Back),
     /// O que ocupa o contexto e os limites do plano.
     Context,
@@ -128,14 +139,13 @@ impl Dialog {
             Self::Delete { .. }
             | Self::DeleteProject { .. }
             | Self::RemoveKey
-            | Self::RemoveSkill(_)
-            | Self::RemovePlugin { .. }
-            | Self::RemoveServer(_)
+            | Self::Remove { .. }
             | Self::Back(_) => true,
             Self::Rename { .. }
             | Self::Section { .. }
             | Self::Key(_)
-            | Self::Import(_)
+            | Self::Plugin { .. }
+            | Self::Store(_)
             | Self::Server(_)
             | Self::Context => false,
         }
@@ -152,11 +162,7 @@ pub struct State {
     /// Escolhas do usuário para os projetos, salvas nas preferências.
     pub marks: Vec<ProjectMark>,
     pub open: HashMap<String, Conversation>,
-    pub skills: Vec<Skill>,
-    pub plugins: Vec<Plugin>,
-    pub servers: Vec<Server>,
-    /// Último teste de cada servidor, pelo nome.
-    pub checks: HashMap<String, Check>,
+    pub extensions: Extensions,
     /// O que cada pasta traz e se o usuário confia nela, por `folder_key`.
     trusts: HashMap<String, FolderTrust>,
     /// O que o Claude Code oferece em cada pasta, por `folder_key`; vazio enquanto ele não responde.
@@ -244,10 +250,7 @@ impl State {
             list: Vec::new(),
             marks: Vec::new(),
             open: HashMap::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
-            servers: Vec::new(),
-            checks: HashMap::new(),
+            extensions: Extensions::default(),
             trusts: HashMap::new(),
             catalogs: HashMap::new(),
             files: None,
@@ -367,9 +370,9 @@ impl State {
                 }
                 commands
             }
-            Page::Skills | Page::Plugins | Page::Servers => vec![Command::ListLibrary {
-                work_dir: self.work_dir.clone(),
-            }],
+            Page::Skills | Page::Plugins | Page::Agents | Page::Servers | Page::Store => {
+                self.list_extensions()
+            }
             Page::Account => self.check_account(),
             Page::New => {
                 let mut commands = self.check_limits();
@@ -387,15 +390,12 @@ impl State {
     pub fn new_conversation(&mut self, work_dir: Option<String>) -> Commands {
         let current = self.current().map(|c| c.item.project().to_owned());
         let work_dir = work_dir.or(current).unwrap_or_else(|| self.work_dir.clone());
-        let mut commands = if same_folder(&work_dir, &self.work_dir) {
-            Vec::new()
-        } else {
+        if !same_folder(&work_dir, &self.work_dir) {
+            self.leave_folder();
             // `show` pergunta pela confiança nela.
-            self.work_dir.clone_from(&work_dir);
-            vec![Command::ListLibrary { work_dir }]
-        };
-        commands.extend(self.show(Page::New));
-        commands
+            self.work_dir = work_dir;
+        }
+        self.show(Page::New)
     }
 
     /// A conversa foi arquivada ou excluída: se estava na tela, dá lugar a uma nova.
@@ -419,9 +419,6 @@ impl State {
                 return vec![
                     Command::CheckAccount,
                     Command::ListConversations,
-                    Command::ListLibrary {
-                        work_dir: self.work_dir.clone(),
-                    },
                     Command::CheckFolder {
                         work_dir: self.work_dir.clone(),
                     },
@@ -449,20 +446,10 @@ impl State {
                 self.list = items;
                 return commands;
             }
-            Event::Library {
-                skills,
-                plugins,
-                servers,
-            } => {
-                let changed = (&self.skills, &self.plugins) != (&skills, &plugins);
-                (self.skills, self.plugins) = (skills, plugins);
-                self.servers = servers;
-                if changed && !self.catalogs.is_empty() {
-                    // As skills que o app entrega fazem parte dos comandos.
-                    self.catalogs.clear();
-                    return self.check_catalog();
-                }
-            }
+            event @ (Event::Extensions { .. }
+            | Event::Servers { .. }
+            | Event::Store { .. }
+            | Event::Extended { .. }) => return self.extensions_event(event),
             Event::Catalog { work_dir, catalog } => self.set_catalog(&work_dir, catalog),
             Event::Files { work_dir, files } => {
                 self.files = Some((work_dir, cited(files)));
@@ -508,21 +495,6 @@ impl State {
                 ));
             }
             Event::Exported { file } => self.done = Some(format!("Conversa salva em {file}")),
-            Event::ServerChecked { name, result } => {
-                let check = result.map_or_else(Check::Failed, Check::Works);
-                self.checks.insert(name, check);
-            }
-            // Quem já saiu da página não quer mais a resposta.
-            Event::Imports { skills, plugins } if matches!(self.page, Page::Skills | Page::Plugins) => {
-                self.dialog = Some(Dialog::Import(ImportForm {
-                    skills: skills.into_iter().map(|skill| (skill, true)).collect(),
-                    plugins: plugins
-                        .into_iter()
-                        .map(|plugin| (plugin.clone(), plugin.on))
-                        .collect(),
-                }));
-            }
-            Event::Imports { .. } => {}
             event @ (Event::Offers { .. }
             | Event::Review { .. }
             | Event::AddFailed { .. }

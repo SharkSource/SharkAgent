@@ -1,7 +1,6 @@
 //! Claude pelo Claude Code instalado na máquina: ferramentas, sessões, permissões e
 //! configurações são as dele, com o CLAUDE.md, os hooks, as skills, os plugins e os servidores
-//! do usuário. A biblioteca do SharkAgent se soma a isso. O que vem na pasta de trabalho só é
-//! usado se o usuário confia nela; veja `trust`.
+//! do usuário. O que vem na pasta de trabalho só é usado se o usuário confia nela; veja `trust`.
 //!
 //! Quem fala com ele é o Agent SDK, do outro lado da ponte; veja `bridge`. Aqui as
 //! mensagens do SDK viram eventos.
@@ -12,13 +11,12 @@ use super::bridge::{Chat, Incoming, Link};
 use super::browser::{self, Act, Browser};
 use super::config::{Account, Paths};
 use super::events::{AgentEvent, Emit, PermissionGate, Request, now};
-use super::library::{self, Delivery, Shelf};
 use super::log::log;
 use super::sessions::{COMPACTED, is_interrupted, output};
-use super::trust;
+use super::{servers, trust};
 use crate::protocol::{
     self, AgentItem, Answer, BackFiles, Call, Catalog, CommandItem, Context as Usage, HistoryEntry, Limit,
-    Mode, ModelItem, Origin, PageReply, Place, RETRYING, Status, Task, TaskStage, Tune,
+    Mode, ModelItem, Origin, PageReply, Place, RETRYING, Server, ServerStage, Status, Task, TaskStage, Tune,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -35,12 +33,15 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Quanto esperar o fim de uma resposta interrompida, que costuma ser imediato.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSULT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Um servidor pode baixar um programa na primeira vez.
+const SERVERS_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVERS_PAUSE: Duration = Duration::from_millis(400);
 /// Como o Claude Code chama o modelo padrão da conta.
 pub const DEFAULT_MODEL: &str = "default";
 /// O "modelo" do que o próprio Claude Code escreve, e o que ele escreve quando não há resposta.
 pub const MADE_UP: &str = "<synthetic>";
 pub const NOTHING: &str = "No response requested.";
-/// A primeira versão que aceita os plugins sem ser pela linha de comando.
+/// A mais antiga com que o app foi feito para funcionar.
 const OLDEST: [u32; 3] = [2, 1, 261];
 const SIGNED_OUT: &str =
     "o Claude Code está sem uma conta; abra um terminal, rode \"claude auth login\" e tente de novo";
@@ -75,10 +76,10 @@ pub struct Claude {
     /// De cada ação que um subagente pediu, qual é ele.
     helpers: Mutex<HashMap<String, String>>,
     ended: watch::Receiver<bool>,
-    shelf: Shelf,
     paths: Paths,
-    /// Skills que o Claude pode usar sem perguntar.
-    free: Vec<String>,
+    work_dir: PathBuf,
+    /// O usuário confiava na pasta quando a conversa abriu.
+    trusted: bool,
     /// O processo foi aberto podendo passar para "Sem perguntas".
     can_unask: bool,
     state: Mutex<State>,
@@ -103,8 +104,6 @@ struct State {
     finished: Vec<String>,
     /// O usuário fechou a conversa; o fim dela não é um erro.
     leaving: bool,
-    /// Skills que o usuário chamou nas mensagens desta resposta.
-    called: Vec<String>,
     status: Status,
     /// Nome de cada modelo e se aceita esforço, pelo identificador.
     models: HashMap<String, (String, bool)>,
@@ -157,19 +156,14 @@ fn options(program: Option<&PathBuf>, work_dir: &Path) -> Result<Value> {
     }))
 }
 
-/// O mesmo, com o que o usuário já aceitou nesta pasta e o que vem da biblioteca. Vale só para o
-/// processo; as configurações do Claude Code não mudam.
-fn folder_options(paths: &Paths, shelf: &Shelf, delivery: &Delivery) -> Result<Value> {
-    let folders = delivery.folders.iter();
-    let plugins: Vec<_> = folders
-        .map(|folder| json!({ "type": "local", "path": folder }))
-        .collect();
-    let mut options = options(paths.program.as_ref(), &shelf.work_dir)?;
-    if shelf.trusted {
+/// O mesmo, com o que a pasta traz, se o usuário confia nela.
+fn folder_options(paths: &Paths, work_dir: &Path, trusted: bool) -> Result<Value> {
+    let mut options = options(paths.program.as_ref(), work_dir)?;
+    if trusted {
         options["settingSources"] = json!(["user", "project", "local"]);
     }
-    options["settings"] = delivery.settings.clone();
-    options["plugins"] = plugins.into();
+    // O usuário já viu os servidores da pasta ao dizer que confia nela.
+    options["settings"] = json!({ "enableAllProjectMcpServers": trusted });
     Ok(options)
 }
 
@@ -192,9 +186,8 @@ fn check(started: &Value, has_key: bool) -> Result<()> {
 impl Claude {
     /// Abre a conversa e emite `Session`.
     pub async fn start(config: SessionConfig, link: &Link, emit: Emit) -> Result<Arc<Self>> {
-        let shelf = Shelf::new(&config.paths, &config.work_dir);
-        let delivery = library::delivery(&shelf);
-        let mut options = folder_options(&config.paths, &shelf, &delivery)?;
+        let trusted = trust::is_trusted(&config.paths, &config.work_dir);
+        let mut options = folder_options(&config.paths, &config.work_dir, trusted)?;
         options["includePartialMessages"] = true.into();
         // Sem isto, o raciocínio viria vazio; quem o desligou continua sem ele.
         options["settings"]["showThinkingSummaries"] = true.into();
@@ -213,14 +206,7 @@ impl Claude {
         }
         // Guarda os arquivos como estavam antes de cada mensagem, para dar para voltar.
         options["enableFileCheckpointing"] = true.into();
-        options["systemPrompt"] = json!({
-            "type": "preset",
-            "preset": "claude_code",
-            "append": library::guide(&shelf),
-            // Senão, a conversa retomada repetiria as instruções da primeira mensagem, e
-            // ativar uma skill no projeto só valeria nas conversas novas.
-            "snapshot": false,
-        });
+        options["systemPrompt"] = json!({ "type": "preset", "preset": "claude_code" });
         if !config.model.is_empty() && config.model != DEFAULT_MODEL {
             options["model"] = config.model.as_str().into();
         }
@@ -232,10 +218,6 @@ impl Claude {
         }
         if config.status.fast {
             options["settings"]["fastMode"] = true.into();
-        }
-        if let Some(servers) = delivery.servers {
-            // O arquivo, e não o conteúdo: é o Claude Code que troca as `${VARIAVEIS}` dele.
-            options["extraArgs"] = json!({ "mcp-config": servers });
         }
 
         let tools = config.paths.window.then(browser::tools);
@@ -254,9 +236,9 @@ impl Claude {
             emit,
             chat,
             ended,
-            shelf,
             paths: config.paths,
-            free: delivery.free,
+            work_dir: config.work_dir,
+            trusted,
             can_unask,
             state: Mutex::new(State {
                 begun: config.resume,
@@ -270,7 +252,6 @@ impl Claude {
                 tasks: Vec::new(),
                 finished: Vec::new(),
                 leaving: false,
-                called: Vec::new(),
                 status: config.status,
                 models: names(&started),
                 catalog: read_catalog(&started),
@@ -336,7 +317,7 @@ impl Claude {
     /// A regra que vai ser gravada na pasta passa a ser algo que ela traz. Se o usuário já confia
     /// no que há ali agora, isso não é motivo para perguntar.
     fn keep_trust(&self) {
-        let folder = &self.shelf.work_dir;
+        let folder = &self.work_dir;
         if trust::is_trusted(&self.paths, folder)
             && let Err(error) = trust::answer(&self.paths, folder, true)
         {
@@ -780,13 +761,9 @@ impl Claude {
             return self.chat.answer(&id, allowed);
         }
         let this = Arc::clone(self);
-        // Uma skill que o usuário liberou ou acabou de chamar não precisa de outra resposta.
-        let skill = input["skill"].as_str().filter(|_| tool == "Skill");
-        let known = |names: &[String]| skill.is_some_and(|skill| names.iter().any(|name| name == skill));
-        let free = known(&self.free) || known(&self.state().called);
-        let terms = asks::terms(&details, self.shelf.trusted);
+        let terms = asks::terms(&details, self.trusted);
         // Registrado antes de a próxima mensagem, que pode ser a desistência, ser lida.
-        let asked = (!free).then(|| {
+        let asked = {
             let request = Request {
                 id: id.clone(),
                 call: text(&details["toolUseID"]),
@@ -796,12 +773,9 @@ impl Claude {
             };
             let helper = details["agentID"].as_str().map(str::to_owned);
             self.permissions.ask(request, helper)
-        });
+        };
         tokio::spawn(async move {
-            let answer = match asked {
-                Some(reply) => this.permissions.wait(id.clone(), reply).await,
-                None => Answer::Allow,
-            };
+            let answer = this.permissions.wait(id.clone(), asked).await;
             let saves = terms
                 .always
                 .as_ref()
@@ -992,10 +966,21 @@ async fn consult<T>(
     link: &Link,
     questions: impl AsyncFnOnce(&Chat, Value) -> Result<T>,
 ) -> Result<T> {
-    options["persistSession"] = false.into();
-    // Para uma pergunta, nem os hooks nem os servidores do usuário precisam rodar.
-    options["settings"]["disableAllHooks"] = true.into();
+    // Para uma pergunta, os servidores do usuário não precisam rodar.
     options["strictMcpConfig"] = true.into();
+    consult_for(CONSULT_TIMEOUT, account, options, link, questions).await
+}
+
+async fn consult_for<T>(
+    limit: Duration,
+    account: &Account,
+    mut options: Value,
+    link: &Link,
+    questions: impl AsyncFnOnce(&Chat, Value) -> Result<T>,
+) -> Result<T> {
+    options["persistSession"] = false.into();
+    // Nem os hooks.
+    options["settings"]["disableAllHooks"] = true.into();
     let key = account.api_key.as_deref();
     let consulting = async {
         // Fica até o fim: sem quem as receba, as mensagens se perderiam com um aviso.
@@ -1003,8 +988,41 @@ async fn consult<T>(
         check(&started, key.is_some())?;
         questions(&chat, started).await
     };
-    let answer = tokio::time::timeout(CONSULT_TIMEOUT, consulting).await;
+    let answer = tokio::time::timeout(limit, consulting).await;
     answer.context("o Claude Code não respondeu")?
+}
+
+/// O mesmo, com os servidores MCP que valem na pasta.
+pub async fn with_servers<T>(
+    account: &Account,
+    paths: &Paths,
+    work_dir: &Path,
+    link: &Link,
+    questions: impl AsyncFnOnce(&Chat) -> Result<T>,
+) -> Result<T> {
+    let options = folder_options(paths, work_dir, trust::is_trusted(paths, work_dir))?;
+    let limit = CONSULT_TIMEOUT + SERVERS_TIMEOUT;
+    consult_for(limit, account, options, link, async |chat: &Chat, _| {
+        questions(chat).await
+    })
+    .await
+}
+
+/// Olha os servidores até todos terem se ligado ou falhado.
+pub async fn watch_servers(chat: &Chat, mut show: impl FnMut(Vec<Server>)) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let answer = chat.call("servers", json!([])).await?;
+        let servers = answer.as_array().into_iter().flatten();
+        let servers: Vec<_> = servers.filter_map(servers::describe).collect();
+        let mut stages = servers.iter().map(|server| server.stage);
+        let waiting = stages.any(|stage| stage == ServerStage::Connecting);
+        show(servers);
+        if !waiting || start.elapsed() > SERVERS_TIMEOUT {
+            return Ok(());
+        }
+        tokio::time::sleep(SERVERS_PAUSE).await;
+    }
 }
 
 /// Quanto do plano foi usado.
@@ -1017,8 +1035,7 @@ pub async fn limits(account: &Account, paths: &Paths, link: &Link) -> Result<Vec
 /// O que há para usar em uma pasta, antes de haver uma conversa nela.
 pub async fn catalog(account: &Account, paths: &Paths, work_dir: &Path, link: &Link) -> Result<Catalog> {
     ensure!(work_dir.is_dir(), "a pasta não existe");
-    let shelf = Shelf::new(paths, work_dir);
-    let options = folder_options(paths, &shelf, &library::delivery(&shelf))?;
+    let options = folder_options(paths, work_dir, trust::is_trusted(paths, work_dir))?;
     let questions = async |_: &Chat, started: Value| Ok(read_catalog(&started));
     consult(account, options, link, questions).await
 }
@@ -1146,7 +1163,6 @@ impl Claude {
     /// um `Reading` ou em um `Withdrawn`, e toda resposta, em exatamente um `TurnEnd`, inclusive em
     /// erro ou interrupção.
     pub fn send(self: &Arc<Self>, id: String, text: String, attachments: Attachments) {
-        let (text, called) = library::command(&text, &self.shelf);
         let text = [text, attachments.text].join("\n\n");
         let text = text.trim();
         let content = if attachments.images.is_empty() {
@@ -1164,9 +1180,6 @@ impl Claude {
             let queued = state.busy || !state.waiting.is_empty();
             if queued {
                 state.waiting.push(id.clone());
-                state.called.extend(called);
-            } else {
-                state.called = called;
             }
             queued
         };

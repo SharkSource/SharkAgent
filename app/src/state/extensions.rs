@@ -1,133 +1,355 @@
-//! Skills, plugins e servidores MCP.
+//! Skills, plugins, agentes e servidores MCP: o que os Ajustes mostram do Claude Code e o que o
+//! usuário muda ali.
 
 use super::draft::Cited;
 use super::places::folder_key;
-use super::{Commands, Page, State, same_folder};
+use super::{Commands, Dialog, Page, State, same_folder};
+use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Catalog, Command, FolderTrust, LibraryChange, Plugin, ServerChange, Skill, SkillSource,
+    AgentFile, AgentItem, Catalog, Command, Event, Extension, FolderTrust, Plugin, Scope, Server,
+    ServerStage, Skill, SkillSource, SkillUse, Store, StoreItem,
 };
+use std::collections::HashMap;
 
-/// O que importar do Claude Code: cada item e se está marcado.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportForm {
-    pub skills: Vec<(Skill, bool)>,
-    pub plugins: Vec<(Plugin, bool)>,
+/// Onde se procuram plugins para instalar.
+#[derive(Default)]
+pub struct Shop {
+    pub query: String,
+    pub items: Vec<StoreItem>,
+    pub total: usize,
+    pub stores: Vec<Store>,
+    /// Esperando a resposta.
+    pub searching: bool,
+    pub problem: Option<String>,
 }
 
-impl ImportForm {
-    pub fn is_empty(&self) -> bool {
-        self.skills.is_empty() && self.plugins.is_empty()
+#[derive(Default)]
+pub struct Extensions {
+    pub skills: Vec<Skill>,
+    pub plugins: Vec<Plugin>,
+    pub agents: Vec<AgentFile>,
+    /// A primeira lista ainda não chegou.
+    pub listing: bool,
+    /// Por que faltam os plugins.
+    pub problem: Option<String>,
+    pub servers: Vec<Server>,
+    pub linking: bool,
+    pub servers_problem: Option<String>,
+    pub shop: Shop,
+    /// Mudanças em andamento, pelo item (`Extension::item`).
+    working: HashMap<String, Extension>,
+    /// A última que não deu certo em cada item.
+    troubles: HashMap<String, String>,
+    /// O servidor que está sendo gravado. Pode ter uma chave.
+    pub saving: Option<ServerForm>,
+}
+
+impl Extensions {
+    pub fn working(&self, item: &str) -> Option<&Extension> {
+        self.working.get(item)
     }
 
-    pub fn change(&self) -> LibraryChange {
-        let skills = self.skills.iter().filter(|(_, chosen)| *chosen);
-        let plugins = self.plugins.iter().filter(|(_, chosen)| *chosen);
-        LibraryChange::Import {
-            skills: skills.map(|(skill, _)| skill.name.clone()).collect(),
-            plugins: plugins.map(|(plugin, _)| plugin.id.clone()).collect(),
+    pub fn trouble(&self, item: &str) -> Option<&str> {
+        self.troubles.get(item).map(String::as_str)
+    }
+}
+
+/// Grupos de uma lista, pela origem: os do usuário, os do projeto e os de cada plugin, com o nome
+/// dele.
+fn groups<'a, T>(
+    items: &'a [T],
+    own: &'a str,
+    origin: impl Fn(&'a T) -> (SkillSource, Option<&'a str>),
+) -> Vec<(&'a str, Vec<&'a T>)> {
+    let mut groups: Vec<(&str, Vec<&T>)> = Vec::new();
+    for item in items {
+        let name = match origin(item) {
+            (SkillSource::User, _) => own,
+            (SkillSource::Project, _) => "Do projeto",
+            (SkillSource::Plugin, plugin) => plugin.unwrap_or("De um plugin"),
+        };
+        match groups.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, group)) => group.push(item),
+            None => groups.push((name, vec![item])),
         }
     }
-
-    pub fn has_choice(&self) -> bool {
-        self.skills.iter().any(|(_, chosen)| *chosen) || self.plugins.iter().any(|(_, chosen)| *chosen)
-    }
-}
-
-/// Teste de um servidor MCP.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Check {
-    Running,
-    /// Ligou e tem estas ferramentas.
-    Works(usize),
-    Failed(String),
-}
-
-/// Custo aproximado de manter as instruções na conversa, a quatro bytes por token.
-pub fn size_label(bytes: usize) -> String {
-    match (bytes / 4 + 500) / 1000 {
-        0 => "menos de mil tokens".to_owned(),
-        1 => "cerca de mil tokens".to_owned(),
-        thousands => format!("cerca de {thousands} mil tokens"),
-    }
+    groups
 }
 
 impl State {
-    /// As skills, por origem: as do usuário, as do projeto e as de cada
-    /// plugin, com o nome dele.
     pub fn skill_groups(&self) -> Vec<(&str, Vec<&Skill>)> {
-        let mut groups: Vec<(&str, Vec<&Skill>)> = vec![("Suas", Vec::new()), ("Do projeto", Vec::new())];
-        for skill in &self.skills {
-            let plugin = skill.plugin.as_ref();
-            let plugin = plugin.and_then(|id| self.plugins.iter().find(|plugin| plugin.id == *id));
-            let index = match (plugin, skill.source) {
-                (Some(plugin), _) => {
-                    let found = groups[2..].iter().position(|(name, _)| *name == plugin.name);
-                    found.map_or(groups.len(), |index| index + 2)
-                }
-                (None, SkillSource::Project) => 1,
-                (None, _) => 0,
-            };
-            if index == groups.len() {
-                groups.push((plugin.map_or("", |plugin| plugin.name.as_str()), Vec::new()));
-            }
-            groups[index].1.push(skill);
-        }
-        groups.retain(|(_, skills)| !skills.is_empty());
-        groups
+        groups(&self.extensions.skills, "Suas", |skill| {
+            (skill.source, skill.plugin.as_deref())
+        })
     }
 
-    pub fn change_library(&self, change: LibraryChange) -> Commands {
-        vec![Command::ChangeLibrary {
+    pub fn agent_groups(&self) -> Vec<(&str, Vec<&AgentFile>)> {
+        groups(&self.extensions.agents, "Seus", |agent| {
+            (agent.source, agent.plugin.as_deref())
+        })
+    }
+
+    /// Os que já vêm com o Claude Code e não têm um arquivo.
+    pub fn builtin_agents(&self) -> Vec<&AgentItem> {
+        let catalog = self.catalogs.get(&folder_key(&self.work_dir));
+        let all = catalog
+            .and_then(Option::as_ref)
+            .map_or(&[][..], |catalog| &catalog.agents);
+        let known = |name: &str| self.extensions.agents.iter().any(|agent| agent.name == name);
+        // Os de um plugin têm o nome dele antes.
+        let own = |agent: &&AgentItem| !agent.name.contains(':') && !known(&agent.name);
+        all.iter().filter(own).collect()
+    }
+
+    /// O que uma página dos Ajustes pede ao aparecer.
+    pub(super) fn list_extensions(&mut self) -> Commands {
+        self.extensions.troubles.clear();
+        let work_dir = self.work_dir.clone();
+        match self.page {
+            Page::Servers => {
+                self.extensions.linking = true;
+                vec![Command::ListServers { work_dir }]
+            }
+            Page::Store => self.search_store(self.extensions.shop.query.clone()),
+            _ => {
+                self.extensions.listing = true;
+                vec![Command::ListExtensions { work_dir }]
+            }
+        }
+    }
+
+    /// O que valia na pasta de antes não vale na próxima.
+    pub(super) fn leave_folder(&mut self) {
+        let extensions = &mut self.extensions;
+        extensions.skills.clear();
+        extensions.agents.clear();
+        extensions.servers.clear();
+    }
+
+    pub fn search_store(&mut self, query: String) -> Commands {
+        let shop = &mut self.extensions.shop;
+        shop.query.clone_from(&query);
+        shop.searching = true;
+        vec![Command::SearchStore { query }]
+    }
+
+    pub fn extend(&mut self, change: Extension) -> Commands {
+        let item = change.item();
+        // Um clique a mais não repete.
+        if self.extensions.working.contains_key(&item) {
+            return Vec::new();
+        }
+        self.extensions.troubles.remove(&item);
+        self.extensions.working.insert(item, change.clone());
+        vec![Command::Extend {
             change,
             work_dir: self.work_dir.clone(),
         }]
     }
 
-    pub fn set_plugin(&mut self, id: String, on: bool) -> Commands {
-        let plugin = self.plugins.iter_mut().find(|plugin| plugin.id == id);
-        // O botão também avisa quando foi o app que mudou o valor dele.
-        let Some(plugin) = plugin.filter(|plugin| plugin.on != on) else {
+    pub fn set_skill(&mut self, id: &str, source: SkillSource, usage: SkillUse) -> Commands {
+        let id = id.to_owned();
+        self.extend(Extension::Skill { id, source, usage })
+    }
+
+    /// O botão também avisa quando foi o app que mudou o valor dele: só vale o que é diferente.
+    pub fn set_plugin(&mut self, id: &str, scope: Scope, on: bool) -> Commands {
+        let mut plugins = self.extensions.plugins.iter_mut();
+        let found = plugins.find(|plugin| plugin.id == id && plugin.scope == scope && plugin.on != on);
+        let Some(plugin) = found else {
             return Vec::new();
         };
         plugin.on = on;
-        self.change_library(LibraryChange::Plugin { id, on })
+        let id = id.to_owned();
+        self.extend(Extension::Plugin { id, scope, on })
     }
 
-    pub fn change_servers(&mut self, change: ServerChange) -> Commands {
-        if let ServerChange::Remove(name) = &change {
-            self.checks.remove(name);
-        }
-        vec![Command::ChangeServers {
-            change,
-            work_dir: self.work_dir.clone(),
-        }]
-    }
-
-    pub fn set_server(&mut self, name: String, on: bool) -> Commands {
-        let server = self.servers.iter_mut().find(|server| server.name == name);
-        // Como em `set_plugin`, o botão avisa também das mudanças do app.
-        let Some(server) = server.filter(|server| server.on != on) else {
+    pub fn set_server(&mut self, name: &str, on: bool) -> Commands {
+        let mut servers = self.extensions.servers.iter_mut();
+        let found = servers.find(|server| server.name == name && (server.stage != ServerStage::Off) != on);
+        let Some(server) = found else {
             return Vec::new();
         };
-        server.on = on;
-        self.change_servers(ServerChange::Switch { name, on })
+        server.stage = if on {
+            ServerStage::Connecting
+        } else {
+            ServerStage::Off
+        };
+        let name = name.to_owned();
+        self.extend(Extension::Server { name, on })
     }
 
-    pub fn check_server(&mut self, name: String) -> Commands {
-        self.checks.insert(name.clone(), Check::Running);
-        vec![Command::CheckServer {
-            name,
-            work_dir: self.work_dir.clone(),
-        }]
+    /// Desiste de esperar o login.
+    pub fn stop_login(&mut self, name: &str) -> Commands {
+        let item = Extension::Login(name.to_owned()).item();
+        vec![Command::StopExtending { item }]
     }
 
-    /// Depois de gravar um servidor: atualiza a lista e mostra se ele funciona.
-    pub fn server_saved(&mut self, old: Option<String>, name: String) -> Commands {
-        if let Some(old) = old {
-            self.checks.remove(&old);
+    /// Mostra o que um plugin traz.
+    pub fn view_plugin(&mut self, id: &str, scope: Scope) {
+        let mut plugins = self.extensions.plugins.iter();
+        if let Some(plugin) = plugins.find(|plugin| plugin.id == id && plugin.scope == scope) {
+            self.dialog = Some(Dialog::Plugin {
+                plugin: plugin.clone(),
+                arrived: false,
+            });
         }
-        let mut commands = self.change_servers(ServerChange::Saved);
-        commands.extend(self.check_server(name));
+    }
+
+    /// Formulário de um servidor novo.
+    pub fn new_server(&mut self) {
+        self.dialog = Some(Dialog::Server(ServerForm::new(
+            &self.work_dir,
+            self.server_names(None),
+        )));
+    }
+
+    /// Os que o usuário adicionou, menos o que ele está mudando.
+    pub fn server_names(&self, except: Option<&str>) -> Vec<String> {
+        let servers = self.extensions.servers.iter();
+        let own = servers.filter(|server| matches!(server.scope, Scope::User | Scope::Local));
+        let names = own.map(|server| server.name.clone());
+        names.filter(|name| Some(name.as_str()) != except).collect()
+    }
+
+    /// O usuário confia na pasta das próximas conversas, e dá para guardar algo só para ela.
+    pub fn trusts_work_dir(&self) -> bool {
+        let trust = self.trusts.get(&folder_key(&self.work_dir));
+        !self.work_dir.is_empty() && trust.is_some_and(|trust| trust.trusted == Some(true))
+    }
+
+    /// Depois de gravar um servidor. Se não deu certo, o formulário volta como estava.
+    pub fn server_saved(&mut self, problem: Option<String>) -> Commands {
+        let Some(form) = self.extensions.saving.take() else {
+            return Vec::new();
+        };
+        if problem.is_some() {
+            self.error = problem;
+            self.dialog = Some(Dialog::Server(form));
+            return Vec::new();
+        }
+        self.extend(Extension::ServerSaved(form.name.trim().to_owned()))
+    }
+
+    /// Os comandos e os agentes que cada pasta oferece já são outros.
+    pub fn catalogs_changed(&mut self) {
+        self.catalogs.clear();
+    }
+
+    pub(super) fn extensions_event(&mut self, event: Event) -> Commands {
+        let extensions = &mut self.extensions;
+        match event {
+            Event::Extensions {
+                work_dir,
+                skills,
+                plugins,
+                agents,
+                problem,
+            } if same_folder(&work_dir, &self.work_dir) => {
+                extensions.listing = false;
+                extensions.skills = skills;
+                extensions.agents = agents;
+                if problem.is_none() {
+                    extensions.plugins = plugins;
+                }
+                extensions.problem = problem;
+            }
+            Event::Servers {
+                work_dir,
+                servers,
+                problem,
+            } if same_folder(&work_dir, &self.work_dir) => {
+                extensions.linking = false;
+                if problem.is_none() {
+                    extensions.servers = servers;
+                }
+                extensions.servers_problem = problem;
+            }
+            Event::Store {
+                query,
+                items,
+                total,
+                stores,
+                problem,
+            } if query == extensions.shop.query => {
+                extensions.shop = Shop {
+                    query,
+                    items,
+                    total,
+                    stores,
+                    searching: false,
+                    problem,
+                };
+            }
+            Event::Extended { item, problem, news } => return self.extended(&item, problem, news),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn extended(&mut self, item: &str, problem: Option<String>, news: Option<String>) -> Commands {
+        let Some(change) = self.extensions.working.remove(item) else {
+            return Vec::new();
+        };
+        let about_servers = item.starts_with("server:");
+        if let Some(problem) = problem {
+            self.extensions.troubles.insert(item.to_owned(), problem);
+            // O botão já mostrava o que se pediu.
+            return if about_servers && self.page == Page::Servers {
+                vec![Command::ListServers {
+                    work_dir: self.work_dir.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        if let Some(news) = news {
+            self.done = Some(news);
+        }
+        if !item.starts_with("store:") {
+            self.catalogs_changed();
+        }
+        match change {
+            Extension::InstallPlugin(id) => {
+                let mut items = self.extensions.shop.items.iter_mut();
+                if let Some(item) = items.find(|item| item.id == id) {
+                    item.installed = true;
+                }
+                let mut plugins = self.extensions.plugins.iter();
+                let plugin = plugins.find(|plugin| plugin.id == id && plugin.scope == Scope::User);
+                let shown = matches!(self.page, Page::Store | Page::Plugins) && self.dialog.is_none();
+                match plugin.cloned() {
+                    Some(plugin) if shown => {
+                        self.dialog = Some(Dialog::Plugin {
+                            plugin,
+                            arrived: true,
+                        });
+                    }
+                    _ => {
+                        let name = id.split('@').next().unwrap_or(&id);
+                        self.done = Some(format!("O plugin {name} foi instalado e está desligado"));
+                    }
+                }
+            }
+            Extension::RemovePlugin { id, .. } => {
+                let mut items = self.extensions.shop.items.iter_mut();
+                if let Some(item) = items.find(|item| item.id == id) {
+                    item.installed = false;
+                }
+            }
+            Extension::RemoveServer { name, scope } => {
+                let servers = &mut self.extensions.servers;
+                servers.retain(|server| server.name != name || server.scope != scope);
+            }
+            _ => {}
+        }
+        let asks = match self.page {
+            Page::Servers => about_servers,
+            Page::Store => item.starts_with("store:"),
+            _ => false,
+        };
+        let mut commands = if asks { self.list_extensions() } else { Vec::new() };
+        commands.extend(self.check_catalog());
         commands
     }
 
@@ -138,7 +360,7 @@ impl State {
                 let item = &self.current()?.item;
                 (!item.old && !item.outside).then_some(&item.work_dir)?
             }
-            Page::New | Page::Skills => &self.work_dir,
+            Page::New | Page::Skills | Page::Plugins | Page::Agents | Page::Servers => &self.work_dir,
             _ => return None,
         };
         self.trusts.get(&folder_key(folder))
@@ -158,9 +380,12 @@ impl State {
             self.catalogs.remove(&folder_key(&trust.folder));
         }
         let mut commands = self.check_catalog();
-        if changed && same_folder(&trust.folder, &self.work_dir) {
-            let work_dir = self.work_dir.clone();
-            commands.push(Command::ListLibrary { work_dir });
+        let lists = matches!(
+            self.page,
+            Page::Skills | Page::Plugins | Page::Agents | Page::Servers
+        );
+        if changed && lists && same_folder(&trust.folder, &self.work_dir) {
+            commands.extend(self.list_extensions());
         }
         commands
     }

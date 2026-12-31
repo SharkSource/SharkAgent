@@ -2,7 +2,8 @@
 
 use super::chat::Refs;
 use super::theme::{
-    BODY, CAPTION, MARGIN, Palette, code_family, glyph, icon, icon_button, line, named_button, prose, text,
+    BODY, CAPTION, MARGIN, Palette, code_family, glyph, icon, icon_button, is_heavy, line, named_button,
+    prose, text,
 };
 use super::{Chat, Message};
 use super::{changes, files, tabs};
@@ -195,6 +196,7 @@ fn content(
             look: Look {
                 dark,
                 code_font: code_family(),
+                code_weight: if is_heavy(code_family()) { 350 } else { 400 },
             },
             on_event: context.callback(move |happening| Message::Viewer(serial, happening)),
         }),

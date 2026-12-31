@@ -1,0 +1,217 @@
+//! O que o Claude Code tem além dele mesmo: skills, plugins, lojas, agentes e servidores MCP.
+
+use super::Brought;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSource {
+    /// Da pasta do usuário, e vale em todo lugar.
+    #[default]
+    User,
+    Project,
+    Plugin,
+}
+
+/// Quando uma skill é usada.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum SkillUse {
+    /// Também quando o Claude achar que ajuda.
+    #[default]
+    On,
+    /// Só quando o usuário a chama.
+    Asked,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Skill {
+    /// O nome da pasta dela, que é como o Claude Code guarda se está ligada.
+    pub id: String,
+    /// O que se escreve depois da "/".
+    pub name: String,
+    pub description: String,
+    pub source: SkillSource,
+    /// Nome do plugin que a traz.
+    pub plugin: Option<String>,
+    pub usage: SkillUse,
+    /// De onde veio; vazia se não dá para buscar uma versão nova.
+    pub origin: String,
+    /// O caminho do `SKILL.md`.
+    pub file: String,
+}
+
+/// Um subagente escrito em um arquivo.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentFile {
+    pub name: String,
+    pub description: String,
+    /// Vazio: o da conversa.
+    pub model: Option<String>,
+    pub source: SkillSource,
+    pub plugin: Option<String>,
+    pub file: String,
+}
+
+/// Onde o Claude Code guardou um plugin ou um servidor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Para o usuário, em todas as pastas.
+    #[default]
+    User,
+    /// Para o usuário, só em uma pasta.
+    Local,
+    /// Nos arquivos do projeto, e vale para quem os tiver.
+    Project,
+    /// De um plugin, da conta ou da empresa: aqui não dá para mudar.
+    #[serde(other)]
+    Other,
+}
+
+impl Scope {
+    /// Como o Claude Code o chama; nada, se não dá para mudar o que há nele.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::User => Some("user"),
+            Self::Local => Some("local"),
+            Self::Project => Some("project"),
+            Self::Other => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plugin {
+    /// "nome@loja".
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub on: bool,
+    pub scope: Scope,
+    /// Já vem com o Claude Code.
+    pub builtin: bool,
+    /// O usuário o desligou, mas o projeto o liga.
+    pub forced: bool,
+    pub brings: Vec<Brought>,
+    /// Tudo o que ele pode executar, uma frase para cada.
+    pub runs: Vec<String>,
+    /// Onde estão os arquivos dele; vazia nos que vêm com o Claude Code.
+    pub folder: String,
+}
+
+/// De onde vêm os plugins.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Store {
+    pub name: String,
+    /// Repositório, endereço ou pasta.
+    pub place: String,
+    pub plugins: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoreItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub store: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum ServerStage {
+    #[default]
+    Connecting,
+    Connected,
+    Failed,
+    /// Pede uma conta, e o usuário ainda não entrou.
+    NeedsLogin,
+    /// Desligado nesta pasta.
+    Off,
+}
+
+/// Um servidor MCP.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Server {
+    /// Como o Claude Code o chama.
+    pub name: String,
+    /// Nome do plugin que o traz.
+    pub plugin: Option<String>,
+    pub scope: Scope,
+    /// Endereço ou programa, sem o que possa ter uma chave.
+    pub address: String,
+    /// Fica em um endereço, e não neste computador.
+    pub remote: bool,
+    pub stage: ServerStage,
+    pub tools: usize,
+    /// Por que não ligou.
+    pub problem: Option<String>,
+}
+
+/// Algo que o usuário pediu para mudar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Extension {
+    Skill {
+        id: String,
+        source: SkillSource,
+        usage: SkillUse,
+    },
+    RemoveSkill(String),
+    /// Pelo caminho do arquivo.
+    RemoveAgent(String),
+    Plugin {
+        id: String,
+        scope: Scope,
+        on: bool,
+    },
+    InstallPlugin(String),
+    UpdatePlugin {
+        id: String,
+        scope: Scope,
+    },
+    RemovePlugin {
+        id: String,
+        scope: Scope,
+    },
+    /// Repositório, endereço ou pasta.
+    AddStore(String),
+    UpdateStore(String),
+    RemoveStore(String),
+    /// Vale só na pasta.
+    Server {
+        name: String,
+        on: bool,
+    },
+    RemoveServer {
+        name: String,
+        scope: Scope,
+    },
+    /// A janela gravou um servidor, por `agent::servers`: as chaves não passam por aqui.
+    ServerSaved(String),
+    /// Liga de novo um servidor que falhou, também nas conversas abertas.
+    Reconnect(String),
+    /// Abre o navegador para o usuário entrar.
+    Login(String),
+}
+
+impl Extension {
+    /// O item da tela a que ela diz respeito, onde aparecem o andamento e o erro.
+    pub fn item(&self) -> String {
+        match self {
+            Self::Skill { id, .. } | Self::RemoveSkill(id) => format!("skill:{id}"),
+            Self::RemoveAgent(file) => format!("agent:{file}"),
+            Self::Plugin { id, .. }
+            | Self::InstallPlugin(id)
+            | Self::UpdatePlugin { id, .. }
+            | Self::RemovePlugin { id, .. } => format!("plugin:{id}"),
+            Self::AddStore(_) => "store:".to_owned(),
+            Self::UpdateStore(name) | Self::RemoveStore(name) => format!("store:{name}"),
+            Self::Server { name, .. }
+            | Self::RemoveServer { name, .. }
+            | Self::ServerSaved(name)
+            | Self::Reconnect(name)
+            | Self::Login(name) => format!("server:{name}"),
+        }
+    }
+}

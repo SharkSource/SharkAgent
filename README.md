@@ -48,11 +48,14 @@ app/src/
 │   ├── trust.rs      confiança em uma pasta (trust.json)
 │   ├── export.rs     conversa em Markdown
 │   ├── store.rs      conversas das versões 1.x, só para ler
-│   ├── library.rs    skills e plugins: leitura e entrega ao Claude
-│   ├── collection.rs biblioteca em disco: importar, remover e escolhas
+│   ├── extensions.rs o que os Ajustes mostram e mudam no Claude Code
+│   ├── cli.rs        os comandos `claude plugin` e `claude mcp`
+│   ├── skills.rs     skills e agentes: leitura, ligar, desligar e apagar
+│   ├── plugins.rs    plugins e lojas
+│   ├── servers.rs    servidores MCP: o que mostrar e o formulário
+│   ├── runs.rs       o que uma skill ou um plugin pode executar
 │   ├── source.rs     o que há em uma pasta ou em um repositório do GitHub
-│   ├── incoming.rs   baixar, mostrar e só então instalar ou atualizar
-│   ├── mcp.rs        teste dos servidores MCP
+│   ├── incoming.rs   baixar uma skill, mostrar e só então instalar ou atualizar
 │   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
 │   ├── files.rs      arquivos da pasta, para citar com @
@@ -139,7 +142,7 @@ com ela, o uso é cobrado pela chave, e não pelo plano.
 
 Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, voz e
 últimas escolhas), `sessions.json` (conversas fixadas, seções e outras marcas), `trust.json` (as pastas em
-que você confia), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `providers.json` (a chave
+que você confia), `skills.json` (de onde veio cada skill instalada pelo app) e `providers.json` (a chave
 de API). O último tem este formato, para quem quiser editar:
 
 ```json
@@ -288,7 +291,7 @@ conversa:
 Uma imagem copiada, como uma captura de tela, é gravada em `%APPDATA%\SharkAgent\pasted`, reduzida se passar do
 limite. As que têm mais de 30 dias são apagadas quando você cola outra.
 
-O `providers.json` e o `mcp.json` são recusados, porque contêm chaves.
+O `providers.json`, o `mcp.json` das versões 1.x e o `.claude.json` são recusados, porque podem ter chaves.
 
 ## Ver o conteúdo
 
@@ -370,61 +373,55 @@ Permissões, perguntas e planos são avisados em voz alta, mas só se respondem 
 microfone também ouve outras pessoas. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
 fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e de ditado.
 
-## Skills e plugins
+## Skills, plugins e agentes
 
-Valem nas conversas as skills e os plugins do seu Claude Code. O SharkAgent soma a eles uma biblioteca
-própria, em `%APPDATA%\SharkAgent\library`. Há duas formas de trazer itens, nas seções Skills e
-Plugins dos **Ajustes**:
+São os do seu Claude Code: o que você muda em **Ajustes** vale também no terminal, e o contrário também.
 
-- **Importar do Claude Code** copia o que você marcar; o original não muda, e cada plugin chega
-  ligado ou desligado como está lá.
-- **Adicionar** procura em um repositório público do GitHub (`dono/repositório` ou o endereço da
-  página, inclusive o de uma pasta dentro dele) ou em uma pasta do computador. Você marca o que quer,
-  confere os arquivos e o que eles podem executar, e só então instala. Tudo chega desligado.
+**Skills** são instruções para uma tarefa. Digite `/` no início da mensagem e escolha uma. No menu de cada uma:
 
-Nenhuma skill ou plugin se atualiza sozinho. No menu do item, **Procurar atualização** traz a versão nova da mesma origem
-e mostra o que muda antes de trocar; suas escolhas continuam. O que você alterou à mão nos arquivos da
-biblioteca aparece como diferença e se perde se você confirmar.
+- **Ligada:** o Claude também a usa quando achar que ajuda.
+- **Só quando você chamar:** o Claude não a usa sozinho.
+- **Desligada:** ninguém a usa. Uma skill do projeto é desligada só para você.
+
+**Adicionar** procura skills em um repositório público do GitHub (`dono/repositório` ou o endereço da página,
+inclusive o de uma pasta dentro dele) ou em uma pasta do computador. Você marca o que quer, confere os arquivos
+e o que eles podem executar, e só então instala. Ela vai para `~/.claude/skills` e chega desligada. **Procurar
+atualização** busca a versão nova na mesma origem e mostra o que muda antes de trocar. O que você alterou à mão
+aparece como diferença e se perde se você confirmar.
+
+**Plugins** são pacotes de skills, agentes, hooks e servidores MCP. **Adicionar** abre as lojas do Claude Code;
+**Adicionar loja** aceita um repositório, um endereço ou uma pasta. Um plugin chega desligado, e o app mostra o
+que ele traz e o que pode executar, para você decidir se liga. Um plugin que se instala rodando um comando só
+pode ser instalado pelo terminal, com `/plugin`.
+
+**Agentes** são ajudantes a quem o Claude passa uma parte do trabalho. A lista mostra os seus, os do projeto e os
+do Claude Code. Dá para ler e apagar; para criar um, **Criar com o Claude** começa o pedido.
 
 A lista do que pode ser executado ajuda a decidir, mas não é garantia: instruções em texto também
-podem pedir que o agente rode comandos. Instale só de quem você confia.
-
-**Skills** são instruções para uma tarefa. Cada uma pode ser usada de quatro formas:
-
-- **Chamada por você:** digite `/` no início da mensagem e escolha. As desta biblioteca começam com `/shark:`.
-- **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega. Enquanto houver na
-  biblioteca uma skill assim, ele também pergunta pelas do Claude Code.
-- **Automática:** no menu da skill, "Deixar o Claude usar sozinho" dispensa a pergunta.
-- **Sempre, em um projeto:** no mesmo menu, "Usar sempre em" põe as instruções em toda conversa
-  daquela pasta. Elas ocupam a memória do modelo; o menu mostra quanto.
-
-**Plugins** são pacotes de skills, agentes e servidores MCP, que o Claude Code usa por inteiro, inclusive as
-automações (hooks) e o suporte a linguagens (LSP). Um botão liga cada um.
-
-> A biblioteca própria sai na 2.0: ficarão só as skills e os plugins do Claude Code.
+podem pedir que o Claude rode comandos. Instale só de quem você confia.
 
 ## Servidores MCP
 
-Um servidor MCP dá ferramentas novas ao agente, como acesso a um banco de dados. Em **Ajustes**, na
-seção **MCP**, **Adicionar** aceita dois tipos:
+Um servidor MCP dá ferramentas novas ao Claude, como acesso a um banco de dados. Em **Ajustes**, na
+seção **MCP**, aparecem todos os do Claude Code, com a situação de cada um. **Adicionar** aceita dois tipos:
 
 - **Programa neste computador:** o comando que o inicia, como
   `npx -y @modelcontextprotocol/server-memory`, e as variáveis de ambiente de que ele precisa.
-- **Endereço na internet:** o endereço e os cabeçalhos, como `Authorization: Bearer sua-chave`. Aqui não há
-  login pelo navegador (OAuth), e o teste não aceita o formato antigo, SSE.
+- **Endereço na internet:** o endereço e os cabeçalhos, como `Authorization: Bearer sua-chave`.
 
-Ao salvar, o app liga o servidor uma vez, conta as ferramentas dele e mostra o motivo se não der certo;
-**Testar**, no menu, repete isso. Cada servidor tem um botão. A seção
-lista também os servidores dos plugins ligados, que ligam e desligam com o plugin.
+**Onde vale** escolhe entre todas as pastas e só a atual. Quem grava é o Claude Code, no `.claude.json` dele,
+e as chaves ficam lá em texto puro.
 
-O `mcp.json` usa o formato do Claude Code (`mcpServers`), com os desligados em `disabledMcpServers`. Os
-valores aceitam `${VARIAVEL}`, trocada pela variável de ambiente do Windows.
+- O botão de cada servidor liga e desliga **só na pasta atual**.
+- **Entrar** aparece quando o servidor pede uma conta e abre o navegador.
+- **Religar** tenta de novo um servidor que não conectou.
+- Os servidores que vêm em um plugin ligam e desligam aqui, mas só saem com ele.
 
 ## Configurações do Claude Code
 
 O Claude trabalha no app como no terminal: com os seus plugins, skills, agentes, hooks, permissões, servidores
-MCP e o seu `CLAUDE.md`. Os servidores e a biblioteca do app somam-se a isso. O app não muda essas
-configurações, a não ser pela regra que você manda gravar em **Permitir sempre**.
+MCP e o seu `CLAUDE.md`. O app só muda essas configurações quando você pede: nos **Ajustes** e em
+**Permitir sempre**.
 
 O que vem **dentro de uma pasta** pede antes a sua confiança, porque pode rodar programas: hooks, servidores,
 comandos, permissões, skills e o `CLAUDE.md` dela. Na primeira vez, um cartão mostra o que ela traz, com
@@ -457,8 +454,8 @@ O modo fica embaixo da caixa, ao lado da pasta, e `Shift+Tab` passa ao próximo:
 ## Segurança
 
 - Valem as suas regras do Claude Code e, nas pastas em que você confia, as da pasta.
-- **Servidores MCP:** um servidor local é um programa e roda com os seus privilégios. As chaves dos que
-  vêm em plugins saem das variáveis de ambiente; as dos seus ficam no `mcp.json`.
+- **Servidores MCP:** um servidor local é um programa e roda com os seus privilégios. As chaves dos
+  que você adiciona ficam no `.claude.json` do Claude Code, em texto puro.
 - Um comando autorizado roda com os seus privilégios, sem sandbox.
 - As chaves são trocadas por `[REDACTED]` nos eventos, nos logs e nas conversas salvas.
 

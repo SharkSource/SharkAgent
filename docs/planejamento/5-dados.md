@@ -70,6 +70,8 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 
 | Caminho | Uso |
 |---|---|
+| `skills.json` | De onde veio cada skill que o app instalou (GitHub ou pasta), para buscar a versão nova |
+| `incoming\` | Skills baixadas que esperam a confirmação. Esvaziada ao abrir o app |
 | `bridge\` | O código da ponte, que o app grava, e o SDK baixado em `sdk-<versão>\`, conferido pela soma |
 | `voice\`, `dictation\`, `update\` | Continuam iguais |
 | `viewer\` | Dados do Visor: `web` (cache e cookies dos sites abertos nele), `claude` (os dos sites que o Claude usa), `local` (perfil sem rede, do conteúdo do computador) e `images` (imagens da internet que o usuário carregou). Separado do Edge; Ajustes › Geral tem "Limpar dados do Visor" |
@@ -89,13 +91,13 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | Dado | Tela que usa | Ler | Alterar |
 |---|---|---|---|
 | Sessões e mensagens | Conversa, Procurar, Projetos | SDK | SDK: nome, ramificar, arquivar, apagar |
-| Comandos, modelos, agentes | Início, Conversa, Ajustes › Agentes | SDK | Agentes: arquivo aberto no editor |
+| Comandos, modelos, agentes | Início, Conversa, Ajustes › Agentes | SDK | Agentes: abrir e apagar o arquivo |
 | Contexto e uso | Contexto, Limites | SDK | Não se altera |
 | Tarefas | Tarefas | Eventos da conversa | SDK: parar |
 | Alterações | Alterações | Git e ações da conversa | SDK: voltar a um ponto |
 | Plugins e lojas | Ajustes › Plugins | `claude plugin list` | `claude plugin …` |
-| Skills | Ajustes › Skills | SDK | Campo `skillOverrides` do `settings.json` |
-| Servidores MCP | Ajustes › MCP | SDK e `claude mcp list` | `claude mcp …` |
+| Skills | Ajustes › Skills | Pastas `skills` | Campo `skillOverrides` do `settings.json` |
+| Servidores MCP | Ajustes › MCP | SDK (`mcpServerStatus`) | `claude mcp …`; ligar e desligar, SDK |
 | Regras e hooks | Ajustes › Permissões | SDK (`resolveSettings`) | Campo `permissions` do `settings.json`; hooks no editor |
 | `CLAUDE.md` | Ajustes › Memória | Arquivo | Arquivo, por `disk::replace` |
 | Conta | Primeiro uso, Ajustes › Conta | SDK (`accountInfo`) | `claude auth …` |

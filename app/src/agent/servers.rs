@@ -1,64 +1,89 @@
-//! Servidores MCP que o usuário adicionou, no `mcp.json`, ao lado do providers.json. O
-//! formato é o do Claude Code, que lê este mesmo arquivo; os desligados ficam em um campo
-//! que ele ignora. Como a chave de API, a janela grava por aqui, sem passar as chaves pelos
-//! canais de mensagens, e os erros nunca citam o conteúdo.
+//! Os servidores MCP do Claude Code: o que ele diz de cada um, e o formulário para adicionar ou
+//! mudar um. Como a chave de API, a janela grava por aqui, sem passar as chaves pelos canais de
+//! mensagens, e os erros nunca citam o conteúdo.
 
-use super::config::is_valid_url;
-use super::{disk, secrets};
-use crate::protocol::ServerChange;
+use super::cli::Cli;
+use super::config::{Paths, is_valid_url};
+use super::runs::read_json;
+use super::{paths, secrets, trust};
+use crate::protocol::{Scope, Server, ServerStage};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use std::io::ErrorKind;
 use std::path::Path;
 
-const ON: &str = "mcpServers";
-const OFF: &str = "disabledMcpServers";
-const MISSING: &str = "este servidor não está mais em mcp.json";
-
-type File = Map<String, Value>;
-
-pub struct Entry {
-    pub name: String,
-    pub on: bool,
-    pub config: Value,
+/// O que o Claude Code diz de um servidor, sem nada que possa ser uma chave.
+pub fn describe(status: &Value) -> Option<Server> {
+    let full = status["name"].as_str()?;
+    let config = &status["config"];
+    hide_secrets(config);
+    let source = status["source"].as_str().or(status["scope"].as_str());
+    // Os de um plugin se chamam "plugin:nome do plugin:nome".
+    let plugin = full.strip_prefix("plugin:").filter(|_| source == Some("plugin"));
+    let plugin = plugin.and_then(|rest| rest.split_once(':'));
+    Some(Server {
+        name: full.to_owned(),
+        plugin: plugin.map(|(plugin, _)| plugin.to_owned()),
+        scope: serde_json::from_value(json!(source)).unwrap_or(Scope::Other),
+        address: address(config),
+        remote: config["url"].is_string(),
+        stage: match status["status"].as_str() {
+            Some("connected") => ServerStage::Connected,
+            Some("failed") => ServerStage::Failed,
+            Some("needs-auth") => ServerStage::NeedsLogin,
+            Some("disabled") => ServerStage::Off,
+            _ => ServerStage::Connecting,
+        },
+        tools: status["tools"].as_array().map_or(0, Vec::len),
+        problem: status["error"].as_str().map(str::to_owned),
+    })
 }
 
-fn load(path: &Path) -> Result<File> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(File::new()),
-        Err(error) => return Err(error).context("não foi possível ler mcp.json"),
-    };
-    let valid = |file: &File| {
-        let mut fields = [ON, OFF].into_iter();
-        fields.all(|field| file.get(field).is_none_or(Value::is_object))
-    };
-    match serde_json::from_str(text.trim_start_matches('\u{FEFF}')) {
-        Ok(Value::Object(file)) if valid(&file) => Ok(file),
-        _ => bail!("mcp.json não é um arquivo válido ({})", path.display()),
-    }
-}
-
-fn store(path: &Path, file: File) -> Result<()> {
-    disk::replace(path, format!("{:#}\n", Value::Object(file))).context("não foi possível salvar mcp.json")
-}
-
-/// Os servidores, inclusive os desligados. As chaves deles passam a ser escondidas.
-pub fn read(path: &Path) -> Result<Vec<Entry>> {
-    let file = load(path)?;
-    let mut entries = Vec::new();
-    for (field, on) in [(ON, true), (OFF, false)] {
-        for (name, config) in file.get(field).and_then(Value::as_object).into_iter().flatten() {
-            hide_secrets(config);
-            entries.push(Entry {
-                name: name.clone(),
-                on,
-                config: config.clone(),
-            });
+/// Onde um servidor foi guardado e com que configuração. As chaves passam a ser escondidas.
+fn find(paths: &Paths, work_dir: &Path, name: &str, scope: Scope) -> Option<Value> {
+    let servers = match scope {
+        Scope::User => read_json(&paths.state)["mcpServers"].take(),
+        Scope::Local => {
+            let mut projects = read_json(&paths.state)["projects"].take();
+            // O Claude Code guarda pela raiz do repositório, com as barras ao contrário.
+            let above: Vec<_> = work_dir.ancestors().map(paths::key).collect();
+            let projects = projects.as_object_mut()?.iter_mut();
+            let mut ours: Vec<_> = projects
+                .filter_map(|(folder, project)| {
+                    let folder = paths::key(&std::path::absolute(folder).ok()?);
+                    let far = above.iter().position(|above| *above == folder)?;
+                    Some((far, project["mcpServers"].take()))
+                })
+                .collect();
+            ours.sort_by_key(|(far, _)| *far);
+            let mut ours = ours.into_iter().map(|(_, servers)| servers);
+            ours.find(|servers| !servers[name].is_null())?
         }
-    }
-    entries.sort_by_key(|entry| entry.name.to_lowercase());
-    Ok(entries)
+        Scope::Project => {
+            let files = work_dir.ancestors().map(|folder| folder.join(".mcp.json"));
+            let mut servers = files.map(|file| read_json(&file)["mcpServers"].take());
+            servers.find(|servers| !servers[name].is_null())?
+        }
+        Scope::Other => return None,
+    };
+    let config = servers.get(name)?.clone();
+    hide_secrets(&config);
+    Some(config)
+}
+
+pub async fn remove(cli: &Cli, name: &str, scope: Scope) -> Result<()> {
+    let scope = scope
+        .word()
+        .context("este servidor não foi adicionado por você")?;
+    cli.run(&["mcp", "remove", "-s", scope, "--", name], None).await?;
+    Ok(())
+}
+
+async fn add(cli: &Cli, name: &str, scope: Scope, config: &Value) -> Result<()> {
+    let scope = scope.word().context("não dá para guardar um servidor aqui")?;
+    // Pela entrada: na linha de comando, as chaves ficariam à vista de outros programas.
+    let args = ["mcp", "add-json", "-s", scope, "--", name, "-"];
+    cli.run(&args, Some(&config.to_string())).await?;
+    Ok(())
 }
 
 fn arguments(config: &Value) -> impl Iterator<Item = &str> {
@@ -136,6 +161,9 @@ pub struct ServerForm {
     /// Nome atual; `None` em um servidor novo.
     pub old: Option<String>,
     pub name: String,
+    /// Em todas as pastas ou só na de trabalho.
+    pub scope: Scope,
+    pub work_dir: String,
     /// Responde em um endereço, em vez de ser um programa deste computador.
     pub remote: bool,
     /// Endereço ou linha de comando.
@@ -146,27 +174,34 @@ pub struct ServerForm {
     /// Nomes dos que já têm valor salvo.
     saved: Vec<String>,
     /// Nomes dos outros servidores.
-    taken: Vec<String>,
+    pub taken: Vec<String>,
 }
 
 impl ServerForm {
-    /// Formulário para um servidor novo ou, com o nome, para um que já existe.
-    pub fn open(path: &Path, name: Option<&str>) -> Result<Self> {
-        let entries = read(path)?;
-        let others = entries.iter().filter(|entry| Some(entry.name.as_str()) != name);
+    /// Formulário de um servidor novo.
+    pub fn new(work_dir: &str, taken: Vec<String>) -> Self {
+        Self {
+            work_dir: work_dir.to_owned(),
+            taken,
+            ..Self::default()
+        }
+    }
+
+    /// Formulário para mudar um servidor que já existe.
+    pub fn open(paths: &Paths, work_dir: &str, name: &str, scope: Scope) -> Result<Self> {
+        let config = find(paths, Path::new(work_dir), name, scope);
+        let config = config.context("este servidor não está mais no Claude Code")?;
         let mut form = Self {
-            taken: others.map(|entry| entry.name.clone()).collect(),
+            old: Some(name.to_owned()),
+            name: name.to_owned(),
+            scope,
+            work_dir: work_dir.to_owned(),
+            remote: config["url"].is_string(),
             ..Self::default()
         };
-        let Some(name) = name else { return Ok(form) };
-        let entry = entries.iter().find(|entry| entry.name == name);
-        let config = &entry.context(MISSING)?.config;
-        form.old = Some(name.to_owned());
-        form.name = name.to_owned();
-        form.remote = config["url"].is_string();
         form.target = match config["url"].as_str() {
             Some(url) => url.to_owned(),
-            None => command_line(config),
+            None => command_line(&config),
         };
         let saved = config[form.field()].as_object().into_iter().flatten();
         form.saved = saved.map(|(name, _)| name.clone()).collect();
@@ -236,6 +271,7 @@ impl ServerForm {
                 config["type"] = "http".into();
             }
         } else if target != command_line(config) {
+            config["type"] = "stdio".into();
             let mut words = split(target).unwrap_or_default().into_iter();
             config["command"] = words.next().unwrap_or_default().into();
             config["args"] = words.collect();
@@ -256,51 +292,45 @@ impl ServerForm {
     }
 }
 
-/// Tira o servidor do arquivo e diz em que campo ele estava.
-fn take(file: &mut File, name: &str) -> Result<(&'static str, Value)> {
-    let found = [ON, OFF].into_iter().find_map(|field| {
-        let servers = file.get_mut(field)?.as_object_mut()?;
-        Some((field, servers.remove(name)?))
-    });
-    found.context(MISSING)
-}
-
-fn put(file: &mut File, field: &str, name: &str, config: Value) {
-    let servers = file.entry(field).or_insert_with(|| json!({}));
-    servers[name] = config;
-}
-
-pub fn save(path: &Path, form: &ServerForm) -> Result<()> {
+/// Entrega o servidor ao Claude Code. Ele não tem um comando para mudar um: o de antes é retirado e,
+/// se o novo for recusado, volta.
+pub async fn save(paths: &Paths, form: &ServerForm) -> Result<()> {
     if let Some(problem) = form.problem() {
         bail!(problem);
     }
-    let mut file = load(path)?;
-    let (field, mut config) = match &form.old {
-        Some(old) => take(&mut file, old)?,
-        None => (ON, json!({})),
+    let work_dir = Path::new(&form.work_dir);
+    let cli = if form.scope == Scope::User {
+        Cli::outside(paths)?
+    } else {
+        ensure!(!form.work_dir.is_empty(), "escolha antes uma pasta");
+        ensure!(
+            trust::is_trusted(paths, work_dir),
+            "você ainda não confia nesta pasta"
+        );
+        Cli::new(paths, work_dir)?
     };
+    let before = match &form.old {
+        Some(old) => {
+            let config = find(paths, work_dir, old, form.scope);
+            Some((old, config.context("este servidor não está mais no Claude Code")?))
+        }
+        None => None,
+    };
+    let mut config = before
+        .as_ref()
+        .map_or_else(|| json!({}), |(_, config)| config.clone());
     form.apply(&mut config)?;
     hide_secrets(&config);
-    let name = form.name.trim();
-    // O arquivo pode ter mudado com o formulário aberto.
-    let exists = take(&mut file, name).is_ok();
-    ensure!(!exists, "já existe um servidor chamado {name}");
-    put(&mut file, field, name, config);
-    store(path, file)
-}
-
-pub fn change(path: &Path, change: ServerChange) -> Result<()> {
-    let mut file = load(path)?;
-    match change {
-        // Já gravado por `save`.
-        ServerChange::Saved => return Ok(()),
-        ServerChange::Switch { name, on } => {
-            let (_, config) = take(&mut file, &name)?;
-            put(&mut file, if on { ON } else { OFF }, &name, config);
-        }
-        ServerChange::Remove(name) => _ = take(&mut file, &name)?,
+    if let Some((old, _)) = &before {
+        remove(&cli, old, form.scope).await?;
     }
-    store(path, file)
+    let added = add(&cli, form.name.trim(), form.scope, &config).await;
+    if let (Err(_), Some((old, config))) = (&added, &before) {
+        add(&cli, old, form.scope, config)
+            .await
+            .context("o servidor de antes também não pôde ser posto de volta")?;
+    }
+    added
 }
 
 /// Separa uma linha de comando. A barra invertida é só uma letra, por causa dos caminhos do

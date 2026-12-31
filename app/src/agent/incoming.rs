@@ -1,24 +1,25 @@
-//! Instalação e atualização do que vem de fora. Os arquivos vão primeiro para uma pasta de
-//! espera, são mostrados ao usuário e só com o sim dele entram na biblioteca: o que se
-//! instala é exatamente o que foi mostrado.
+//! Instalação e atualização das skills que vêm de fora. Os arquivos vão primeiro para uma pasta de
+//! espera, são mostrados ao usuário e só com o sim dele entram na pasta de skills do Claude Code: o
+//! que se instala é exatamente o que foi mostrado.
 
-use super::collection::{self, Choices, Origin};
 use super::config::Paths;
 use super::events::uuid;
-use super::library::{self, Package, SkillFile};
-use super::source::{Place, Tree, is_safe};
-use crate::protocol::{Offer, Pick, ReviewFile, ReviewItem, Source};
+use super::runs;
+use super::skills::{self, Origin, Origins, SkillFile};
+use super::source::{Place, Tree};
+use crate::protocol::{Offer, ReviewFile, ReviewItem, SkillSource, SkillUse, Source};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-const MANIFEST: &str = ".claude-plugin/plugin.json";
 const SKILL: &str = "SKILL.md";
+/// Quem tem um destes é uma loja ou um plugin.
+const PLUGIN: [&str; 2] = [".claude-plugin/marketplace.json", ".claude-plugin/plugin.json"];
 /// Quantos arquivos baixar ao mesmo tempo.
 const PARALLEL: usize = 12;
 const MAX_FILES: usize = 3000;
@@ -26,11 +27,6 @@ const MAX_SIZE: u64 = 100_000_000;
 /// Acima disto, o texto de um arquivo não vai para a tela; nem o que passar da soma.
 const MAX_TEXT: u64 = 200_000;
 const MAX_TEXTS: usize = 4_000_000;
-/// Extensões do que pode ser executado.
-const SCRIPTS: [&str; 16] = [
-    "sh", "bash", "ps1", "psm1", "bat", "cmd", "exe", "dll", "com", "vbs", "py", "js", "mjs", "cjs", "ts",
-    "rb",
-];
 
 /// Uma adição em andamento.
 pub struct Adding {
@@ -46,31 +42,33 @@ pub struct Staged {
 }
 
 struct StagedItem {
-    plugin: bool,
     from: PathBuf,
-    /// Nome da pasta na biblioteca.
+    /// Nome da pasta no Claude Code.
     target: String,
     name: String,
     origin: Origin,
     update: bool,
 }
 
-fn waiting_room(paths: &Paths) -> PathBuf {
-    paths.library.join("staging")
-}
-
 /// Joga fora o que ficou de uma adição abandonada.
 pub fn clean(paths: &Paths) {
-    _ = std::fs::remove_dir_all(waiting_room(paths));
+    _ = std::fs::remove_dir_all(&paths.incoming);
 }
 
-/// Pastas que terminam no arquivo dado.
-fn roots(tree: &Tree, file: &str) -> Vec<String> {
+/// As pastas que são uma skill.
+fn roots(tree: &Tree) -> Vec<String> {
     let found = tree.files.iter().filter_map(|entry| {
-        let folder = entry.path.strip_suffix(file)?;
+        let folder = entry.path.strip_suffix(SKILL)?;
         (folder.is_empty() || folder.ends_with('/')).then(|| folder.trim_end_matches('/').to_owned())
     });
     found.collect()
+}
+
+/// As skills do usuário, pela pasta e pelo nome, em minúsculas.
+fn installed(paths: &Paths) -> HashSet<String> {
+    let all = skills::skills(paths, Path::new(""), &[]).into_iter();
+    all.flat_map(|skill| [skill.id.to_lowercase(), skill.name.to_lowercase()])
+        .collect()
 }
 
 /// O que há para instalar em um lugar.
@@ -80,90 +78,60 @@ pub async fn browse(paths: &Paths, client: &Client, source: Source) -> Result<(A
         Source::Folder(folder) => Place::Folder(folder.into()),
     };
     let tree = Arc::new(Tree::open(place, client, &paths.github).await?);
-    let mut plugins = roots(&tree, MANIFEST);
-    plugins.extend(tree.market.keys().cloned());
-    plugins.sort();
-    plugins.dedup();
-    let mut skills = roots(&tree, SKILL);
-    // O que está dentro de um plugin ou de outra skill vem com ele. Quando o repositório
-    // inteiro é um plugin, dá para pegar só algumas.
-    let whole: Vec<_> = plugins
-        .iter()
-        .chain(&skills)
-        .filter(|folder| !folder.is_empty())
-        .map(|folder| format!("{folder}/"))
-        .collect();
+    let mut skills = roots(&tree);
+    // O que está dentro de outra skill vem com ela.
+    let whole = skills.iter().filter(|folder| !folder.is_empty());
+    let whole: Vec<_> = whole.map(|folder| format!("{folder}/")).collect();
     skills.retain(|folder| !whole.iter().any(|outer| folder.starts_with(outer)));
     // A mesma skill pode aparecer traduzida ou copiada para outros programas; vale a que
     // está mais perto da raiz.
     skills.sort_by_key(|folder| (folder.split('/').count(), folder.clone()));
     let mut seen = HashSet::new();
     skills.retain(|folder| seen.insert(tree.name(folder).to_lowercase()));
+    let is_plugin = tree.files.iter().any(|file| PLUGIN.contains(&file.path.as_str()));
+    ensure!(
+        !skills.is_empty() || !is_plugin,
+        "aqui há plugins, e não skills soltas; em Plugins, use Adicionar e depois Adicionar loja"
+    );
+    ensure!(
+        !skills.is_empty(),
+        "não há skills aqui; uma skill é uma pasta com um arquivo SKILL.md"
+    );
 
-    let picks = plugins.into_iter().map(|path| (true, path));
-    let picks = picks.chain(skills.into_iter().map(|path| (false, path)));
     let (mut reading, gate) = (JoinSet::new(), Arc::new(Semaphore::new(PARALLEL)));
-    for (order, (plugin, path)) in picks.enumerate() {
+    for path in skills {
         let (tree, gate) = (Arc::clone(&tree), Arc::clone(&gate));
         reading.spawn(async move {
             let _turn = gate.acquire().await;
-            (order, offer(&tree, plugin, path).await)
+            offer(&tree, path).await
         });
     }
     let mut offers = reading.join_all().await;
-    offers.sort_by_key(|(order, _)| *order);
-    let choices = Choices::read(&paths.library).unwrap_or_default();
-    let own: HashSet<_> = library::own_skills(&paths.library, &choices)
-        .into_iter()
-        .map(|found| found.skill.name.to_lowercase())
-        .collect();
-    let offers = offers.into_iter().map(|(_, mut offer)| {
-        offer.present = if offer.plugin {
-            collection::folder(paths, true, &offer.name).exists()
-        } else {
-            own.contains(&offer.name.to_lowercase())
-        };
-        offer
-    });
-    let mut offers: Vec<_> = offers.collect();
-    offers.sort_by_key(|offer| (!offer.plugin, offer.name.to_lowercase()));
-    ensure!(
-        !offers.is_empty(),
-        "não há skills nem plugins aqui; uma skill é uma pasta com um arquivo SKILL.md"
-    );
+    let own = installed(paths);
+    for offer in &mut offers {
+        let folder = tree.name(&offer.path).to_lowercase();
+        offer.present = own.contains(&offer.name.to_lowercase()) || own.contains(&folder);
+    }
+    offers.sort_by_key(|offer| offer.name.to_lowercase());
     Ok((tree, offers))
 }
 
-async fn offer(tree: &Tree, plugin: bool, path: String) -> Offer {
+async fn offer(tree: &Tree, path: String) -> Offer {
     let (mut files, mut size) = (0, 0);
     for (_, entry) in tree.inside(&path) {
         files += 1;
         size += entry.size;
     }
-    let inner = |name: &str| {
-        if path.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{path}/{name}")
-        }
+    let file = if path.is_empty() {
+        SKILL.to_owned()
+    } else {
+        format!("{path}/{SKILL}")
     };
-    let (mut name, mut description) = (None, None);
-    if plugin {
-        let manifest = tree.read(&inner(MANIFEST)).await.unwrap_or_default();
-        let mut manifest: Value = serde_json::from_slice(&manifest).unwrap_or_default();
-        if manifest["name"].as_str().is_none_or(str::is_empty) {
-            manifest = tree.market.get(&path).cloned().unwrap_or_default();
-        }
-        name = manifest["name"].as_str().map(str::to_owned);
-        description = manifest["description"].as_str().map(str::to_owned);
-    } else if let Ok(text) = tree.read(&inner(SKILL)).await {
-        let skill = SkillFile::parse(&String::from_utf8_lossy(&text));
-        (name, description) = (skill.name, Some(skill.description));
-    }
+    let text = tree.read(&file).await.unwrap_or_default();
+    let skill = SkillFile::parse(&String::from_utf8_lossy(&text));
     Offer {
-        name: name.unwrap_or_else(|| tree.name(&path)),
-        description: description.unwrap_or_default(),
-        plugin,
+        name: skill.name.unwrap_or_else(|| tree.name(&path)),
+        description: skill.description,
         files,
         size,
         present: false,
@@ -172,56 +140,45 @@ async fn offer(tree: &Tree, plugin: bool, path: String) -> Offer {
 }
 
 /// Baixa o que foi escolhido para a pasta de espera e descreve o que chegou.
-pub async fn prepare(paths: &Paths, tree: &Arc<Tree>, picks: Vec<Pick>) -> Result<(Staged, Vec<ReviewItem>)> {
-    let items: Vec<_> = picks
-        .into_iter()
-        .map(|pick| (pick.plugin, pick.path, None))
-        .collect();
+pub async fn prepare(
+    paths: &Paths,
+    tree: &Arc<Tree>,
+    picks: Vec<String>,
+) -> Result<(Staged, Vec<ReviewItem>)> {
+    let items = picks.into_iter().map(|path| (path, None)).collect();
     stage(paths, tree, items).await
 }
 
 /// Busca de novo na origem. Sem nada de diferente, a lista vem vazia.
-pub async fn prepare_update(
-    paths: &Paths,
-    client: &Client,
-    plugin: bool,
-    id: &str,
-) -> Result<(Staged, Vec<ReviewItem>)> {
-    let choices = Choices::read(&paths.library)?;
-    let (folder, origin) = collection::origin_of(paths, &choices, plugin, id)?;
-    let tree = Tree::open(origin.place(paths, plugin)?, client, &paths.github).await?;
+pub async fn prepare_update(paths: &Paths, client: &Client, id: &str) -> Result<(Staged, Vec<ReviewItem>)> {
+    let origin = Origins::read(paths)?.0.remove(id);
+    let origin = origin.context("não se sabe de onde esta skill veio")?;
+    let tree = Tree::open(origin.clone().into(), client, &paths.github).await?;
     ensure!(
         !tree.files.is_empty(),
         "não existe mais em {}",
         tree.place.label()
     );
-    let (staged, mut review) = stage(
-        paths,
-        &Arc::new(tree),
-        vec![(plugin, String::new(), Some((folder, origin)))],
-    )
-    .await?;
+    let wanted = vec![(String::new(), Some((id.to_owned(), origin)))];
+    let (staged, mut review) = stage(paths, &Arc::new(tree), wanted).await?;
     review.retain(|item| !item.files.is_empty());
     Ok((staged, review))
 }
 
-/// Se é plugin, a pasta na origem e, em uma atualização, a pasta na biblioteca e a origem.
-type Wanted = (bool, String, Option<(String, Origin)>);
+/// A pasta na origem e, em uma atualização, a pasta no Claude Code e a origem.
+type Wanted = (String, Option<(String, Origin)>);
 
 async fn stage(paths: &Paths, tree: &Arc<Tree>, wanted: Vec<Wanted>) -> Result<(Staged, Vec<ReviewItem>)> {
     ensure!(!wanted.is_empty(), "nada foi escolhido");
     let (mut files, mut size) = (0, 0);
-    for (_, path, _) in &wanted {
+    for (path, _) in &wanted {
         for (_, entry) in tree.inside(path) {
             files += 1;
             size += entry.size;
         }
         let prefix = format!("{path}/");
-        let bad = tree.invalid.iter();
-        if let Some(bad) = bad
-            .clone()
-            .find(|bad| path.is_empty() || bad.starts_with(&prefix))
-        {
+        let mut bad = tree.invalid.iter();
+        if let Some(bad) = bad.find(|bad| path.is_empty() || bad.starts_with(&prefix)) {
             bail!("o arquivo \"{bad}\" tem um nome que não pode ser gravado aqui");
         }
     }
@@ -231,7 +188,7 @@ async fn stage(paths: &Paths, tree: &Arc<Tree>, wanted: Vec<Wanted>) -> Result<(
         size / 1_000_000
     );
     clean(paths);
-    let folder = waiting_room(paths).join(uuid());
+    let folder = paths.incoming.join(uuid());
     let staged = Staged {
         folder: folder.clone(),
         items: Vec::new(),
@@ -250,7 +207,7 @@ async fn fill(
     mut staged: Staged,
 ) -> Result<(Staged, Vec<ReviewItem>)> {
     let (mut copying, gate) = (JoinSet::new(), Arc::new(Semaphore::new(PARALLEL)));
-    for (index, (_, path, _)) in wanted.iter().enumerate() {
+    for (index, (path, _)) in wanted.iter().enumerate() {
         let folder = staged.folder.join(index.to_string());
         std::fs::create_dir_all(&folder)?;
         for (inner, entry) in tree.inside(path) {
@@ -268,64 +225,47 @@ async fn fill(
         copied??; // o primeiro erro cancela os demais
     }
 
-    let choices = Choices::read(&paths.library)?;
-    let own = library::own_skills(&paths.library, &choices);
+    let own = installed(paths);
     let (mut review, mut taken) = (Vec::new(), HashSet::new());
-    for (index, (plugin, path, update)) in wanted.into_iter().enumerate() {
+    for (index, (path, update)) in wanted.into_iter().enumerate() {
         let from = staged.folder.join(index.to_string());
-        let old = update
-            .as_ref()
-            .map(|(target, _)| collection::folder(paths, plugin, target));
-        if plugin {
-            add_manifest(&from, tree.market.get(&path), old.as_deref())?;
-        }
         let name_in = |folder: &Path, otherwise: &str| {
-            if plugin {
-                return Ok(Package::read(folder, otherwise.to_owned()).name().to_owned());
-            }
             let skill = SkillFile::read(folder).context("a skill não tem um SKILL.md legível")?;
             anyhow::Ok(skill.name.unwrap_or_else(|| otherwise.to_owned()))
         };
-        let (target, origin, name) = match update {
-            // As permissões valem pelo nome: outro nome poderia herdar as de outra skill.
+        let (target, origin, name, old) = match update {
+            // As regras de permissão valem pelo nome: outro poderia herdar as de outra skill.
             Some((target, origin)) => {
-                let name = name_in(&from, &target)?;
-                let current = name_in(&collection::folder(paths, plugin, &target), &target)?;
+                let old = skills::folder(paths, &target);
+                let (name, current) = (name_in(&from, &target)?, name_in(&old, &target)?);
                 ensure!(
                     name == current,
-                    "{current} passou a se chamar {name}; remova e instale de novo"
+                    "{current} passou a se chamar {name}; apague e instale de novo"
                 );
-                (target, origin, name)
+                (target, origin, name, Some(old))
             }
             None => {
-                let folder = tree.name(&path);
-                let name = name_in(&from, &folder)?;
-                let target = if plugin { name.clone() } else { folder };
-                let same = |other: &str| other.eq_ignore_ascii_case(&name);
+                let target = tree.name(&path);
+                let name = name_in(&from, &target)?;
+                let present = [&name, &target]
+                    .iter()
+                    .any(|name| own.contains(&name.to_lowercase()));
                 ensure!(
-                    plugin || !own.iter().any(|found| same(&found.skill.name)),
-                    "a skill {name} já está na biblioteca"
+                    !present && !skills::folder(paths, &target).exists(),
+                    "você já tem a skill {name}"
                 );
-                (target, Origin::from(tree.place.join(&path)), name)
+                (target, Origin::from(tree.place.join(&path)), name, None)
             }
         };
-        collection::check_name(plugin, &target)?;
+        skills::check_name(&target)?;
         // "plugin:nome" é como se chamam as skills de um plugin.
+        ensure!(!name.contains(':'), "uma skill não pode se chamar \"{name}\"");
         ensure!(
-            plugin || !name.contains(':'),
-            "uma skill não pode se chamar \"{name}\""
+            taken.insert(name.to_lowercase()) & taken.insert(format!("/{}", target.to_lowercase())),
+            "há duas skills chamadas {name}; escolha só uma delas"
         );
-        ensure!(
-            old.is_some() || !collection::folder(paths, plugin, &target).exists(),
-            "{target} já está na biblioteca"
-        );
-        ensure!(
-            taken.insert((plugin, name.to_lowercase())),
-            "há dois itens chamados {name}; escolha só um deles"
-        );
-        review.push(describe(&name, plugin, &from, old.as_deref())?);
+        review.push(describe(&name, &from, old.as_deref())?);
         staged.items.push(StagedItem {
-            plugin,
             from,
             target,
             name,
@@ -336,43 +276,6 @@ async fn fill(
     Ok((staged, review))
 }
 
-/// Um plugin pode ser descrito só no `marketplace.json`; aqui ele precisa do manifesto.
-fn add_manifest(folder: &Path, market: Option<&Value>, old: Option<&Path>) -> Result<()> {
-    let file = folder.join(".claude-plugin").join("plugin.json");
-    if file.exists() {
-        return Ok(());
-    }
-    let old = old.and_then(|old| std::fs::read(old.join(".claude-plugin").join("plugin.json")).ok());
-    let text = match (market, old) {
-        (Some(entry), _) => {
-            let mut entry = entry.clone();
-            if let Some(fields) = entry.as_object_mut() {
-                for field in ["source", "strict", "category", "tags"] {
-                    fields.remove(field);
-                }
-            }
-            serde_json::to_vec_pretty(&entry)?
-        }
-        (None, Some(old)) => old,
-        (None, None) => return Ok(()),
-    };
-    std::fs::create_dir_all(folder.join(".claude-plugin"))?;
-    std::fs::write(file, text).context("não foi possível gravar o manifesto")
-}
-
-fn list(folder: &Path, prefix: &str, files: &mut BTreeMap<String, PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let path = format!("{prefix}{}", entry.file_name().to_string_lossy());
-        if entry.file_type()?.is_dir() {
-            list(&entry.path(), &format!("{path}/"), files)?;
-        } else {
-            files.insert(path, entry.path());
-        }
-    }
-    Ok(())
-}
-
 /// O conteúdo do arquivo, se for texto e couber na tela.
 fn text(file: &Path) -> Option<String> {
     let size = std::fs::metadata(file).ok()?.len();
@@ -380,25 +283,22 @@ fn text(file: &Path) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
 }
 
-/// Primeiro o que executa algo, depois o que instrui o agente, depois o resto.
+/// Primeiro as instruções, depois os outros textos e o resto.
 fn rank(path: &str) -> u8 {
-    let instructs = ["skills/", "agents/", "commands/"];
-    if path == SKILL || path.ends_with(".json") && (path.starts_with('.') || path.starts_with("hooks/")) {
+    if path == SKILL {
         0
-    } else if path.ends_with(SKILL) || instructs.iter().any(|start| path.starts_with(start)) {
-        1
     } else if path.ends_with(".md") {
-        2
+        1
     } else {
-        3
+        2
     }
 }
 
-fn describe(name: &str, plugin: bool, new: &Path, old: Option<&Path>) -> Result<ReviewItem> {
+fn describe(name: &str, new: &Path, old: Option<&Path>) -> Result<ReviewItem> {
     let (mut after, mut before) = (BTreeMap::new(), BTreeMap::new());
-    list(new, "", &mut after)?;
+    runs::list(new, "", &mut after)?;
     if let Some(old) = old {
-        list(old, "", &mut before)?;
+        runs::list(old, "", &mut before)?;
     }
     let mut names: Vec<_> = after.keys().chain(before.keys()).cloned().collect();
     names.sort_by_key(|path| (rank(path), path.clone()));
@@ -427,185 +327,35 @@ fn describe(name: &str, plugin: bool, new: &Path, old: Option<&Path>) -> Result<
             path,
         });
     }
-    let description = if plugin {
-        Package::read(new, name.to_owned()).describe().description
-    } else {
-        SkillFile::read(new).map_or_else(String::new, |skill| skill.description)
-    };
     Ok(ReviewItem {
         name: name.to_owned(),
-        plugin,
-        description,
+        description: SkillFile::read(new).map_or_else(String::new, |skill| skill.description),
         total: after.len(),
-        runs: runs(plugin, new, &after),
+        runs: runs::runs(false, new, &after),
         files,
     })
 }
 
-fn read_json(file: &Path) -> Value {
-    let text = std::fs::read(file).unwrap_or_default();
-    serde_json::from_slice(&text).unwrap_or_default()
-}
-
-/// Onde um plugin declara o que executa: o campo do manifesto, o arquivo usado quando não
-/// há campo e como chamar isso na tela.
-const RUNNERS: [(&str, &str, &str); 4] = [
-    ("mcpServers", ".mcp.json", "Servidor MCP"),
-    ("hooks", "hooks/hooks.json", "Automação"),
-    ("lspServers", ".lsp.json", "Suporte a linguagem"),
-    ("monitors", "monitors/monitors.json", "Monitor"),
-];
-
-/// Tudo o que o item pode executar, em uma frase cada. Serve para decidir, não para
-/// garantir: um texto também pode pedir que o agente rode algo.
-fn runs(plugin: bool, folder: &Path, files: &BTreeMap<String, PathBuf>) -> Vec<String> {
-    let mut found = Vec::new();
-    if plugin {
-        declared(folder, &mut found);
-    }
-    let mut scripts = Vec::new();
-    for (path, file) in files {
-        let end = Path::new(path).extension().unwrap_or_default();
-        let end = end.to_string_lossy().to_lowercase();
-        if SCRIPTS.contains(&end.as_str()) || path.starts_with("bin/") {
-            scripts.push(path.as_str());
-        }
-        if end == "md" || end == "json" {
-            let text = std::fs::read(file).unwrap_or_default();
-            let text = String::from_utf8_lossy(&text);
-            if text.contains(is_hidden) {
-                found.push(format!(
-                    "{path} tem caracteres invisíveis, que podem esconder instruções"
-                ));
-            }
-            if end == "md" {
-                written(path, &text, &mut found);
-            }
-        }
-    }
-    found.sort();
-    found.dedup();
-    match scripts[..] {
-        [] => {}
-        [one] => found.push(format!("Programa que o Claude pode rodar: {one}")),
-        _ => found.push(format!(
-            "{} programas que o Claude pode rodar, como {}",
-            scripts.len(),
-            scripts[0]
-        )),
-    }
-    found
-}
-
-/// O que o plugin declara no manifesto e nos arquivos de configuração.
-fn declared(folder: &Path, found: &mut Vec<String>) {
-    let manifest = read_json(&folder.join(".claude-plugin").join("plugin.json"));
-    for (field, default, label) in RUNNERS {
-        let mut sources = vec![Value::from(default)];
-        for value in [&manifest[field], &manifest["experimental"][field]] {
-            match value {
-                Value::Null => {}
-                Value::Array(many) => sources.extend(many.iter().cloned()),
-                one => sources.push(one.clone()),
-            }
-        }
-        for source in sources {
-            let config = match source.as_str().map(|path| path.trim_start_matches("./")) {
-                Some(path) if !is_safe(path) => {
-                    found.push(format!("{label} definido fora do pacote: {path}"));
-                    continue;
-                }
-                Some(path) => read_json(&folder.join(path)),
-                None => source,
-            };
-            match config.get(field).unwrap_or(&config) {
-                Value::Object(entries) => {
-                    for (name, entry) in entries {
-                        commands_in(entry, &format!("{label} {name}"), found);
-                    }
-                }
-                other => commands_in(other, label, found),
-            }
-        }
-    }
-    commands_in(&read_json(&folder.join("settings.json")), "Configuração", found);
-}
-
-/// Comandos, endereços e pedidos a um modelo dentro de uma configuração.
-fn commands_in(value: &Value, label: &str, found: &mut Vec<String>) {
-    match value {
-        Value::Array(items) => items.iter().for_each(|item| commands_in(item, label, found)),
-        Value::Object(fields) => {
-            let field = |name: &str| fields.get(name)?.as_str();
-            if let Some(command) = field("command") {
-                let args = fields.get("args").and_then(Value::as_array);
-                let args = args.into_iter().flatten().filter_map(Value::as_str);
-                let words: Vec<_> = [command].into_iter().chain(args).collect();
-                found.push(format!("{label}: {}", words.join(" ")));
-            } else if let Some(target) = field("url").or_else(|| field("prompt")) {
-                found.push(format!("{label}: {target}"));
-            }
-            for inner in fields.values() {
-                commands_in(inner, label, found);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// O que o texto de uma skill, comando ou agente faz o Claude Code rodar ou liberar.
-fn written(path: &str, text: &str, found: &mut Vec<String>) {
-    let header = library::header(text);
-    if header.contains_key("hooks") {
-        found.push(format!("Automações declaradas em {path}"));
-    }
-    if let Some(tools) = header.get("allowed-tools").filter(|tools| !tools.is_empty()) {
-        found.push(format!(
-            "{path} libera ferramentas no Claude sem perguntar: {tools}"
-        ));
-    }
-    // Ao carregar a skill, ele roda o que está entre !` e ` e os blocos ```!.
-    let inline = text
-        .split("!`")
-        .skip(1)
-        .filter_map(|rest| Some(rest.split_once('`')?.0));
-    let blocks = text
-        .split("```!")
-        .skip(1)
-        .filter_map(|rest| Some(rest.split_once("```")?.0));
-    for command in inline.filter(|command| !command.contains('\n')).chain(blocks) {
-        let command = command.trim().replace('\n', "; ");
-        if !command.is_empty() {
-            found.push(format!("Ao usar {path}, o Claude roda: {command}"));
-        }
-    }
-}
-
-/// Caracteres que não aparecem na tela mas chegam ao modelo, ou que trocam a ordem do texto.
-fn is_hidden(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}')
-}
-
-/// Põe na biblioteca o que o usuário viu e aceitou. O que é novo chega desligado.
+/// Entrega ao Claude Code o que o usuário viu e aceitou. O que é novo chega desligado.
 pub fn install(paths: &Paths, staged: &Staged) -> Result<()> {
-    let mut choices = Choices::read(&paths.library)?;
+    let mut origins = Origins::read(paths)?;
     let mut problem = None;
     for (index, item) in staged.items.iter().enumerate() {
-        let to = collection::folder(paths, item.plugin, &item.target);
+        let to = skills::folder(paths, &item.target);
         let aside = staged.folder.join(format!("old-{index}"));
-        if let Err(error) = swap(item, &to, &aside) {
+        // Desligada antes de existir: não há um instante em que ela valha sem o usuário querer.
+        let set = |usage| match item.update {
+            true => Ok(()),
+            false => skills::set_use(paths, Path::new(""), &item.target, SkillSource::User, usage),
+        };
+        if let Err(error) = set(SkillUse::Off).and_then(|()| swap(item, &to, &aside)) {
+            _ = set(SkillUse::On);
             problem = Some(error.context(format!("não foi possível instalar {}", item.name)));
             break;
         }
-        choices.installed(
-            item.plugin,
-            &item.target,
-            &item.name,
-            item.origin.clone(),
-            item.update,
-        );
+        origins.0.insert(item.target.clone(), item.origin.clone());
     }
-    choices.save(&paths.library)?;
+    origins.save(paths)?;
     clean(paths);
     problem.map_or(Ok(()), Err)
 }
@@ -613,11 +363,38 @@ pub fn install(paths: &Paths, staged: &Staged) -> Result<()> {
 fn swap(item: &StagedItem, to: &Path, aside: &Path) -> Result<()> {
     std::fs::create_dir_all(to.parent().context("pasta inválida")?)?;
     if !item.update {
-        ensure!(!to.exists(), "já está na biblioteca");
-        return std::fs::rename(&item.from, to).context("não foi possível gravar");
+        ensure!(!to.exists(), "já existe uma pasta com este nome");
+        return place(&item.from, to).context("não foi possível gravar");
     }
-    std::fs::rename(to, aside).context("a versão atual está em uso; feche as conversas que a usam")?;
-    std::fs::rename(&item.from, to)
-        .inspect_err(|_| _ = std::fs::rename(aside, to)) // a versão de antes volta
+    place(to, aside).context("a versão atual está em uso; feche as conversas que a usam")?;
+    place(&item.from, to)
+        .inspect_err(|_| _ = place(aside, to)) // a versão de antes volta
         .context("não foi possível gravar")
+}
+
+/// Muda uma pasta de lugar. Em outro disco, ela é copiada para o lado do destino e só então ganha o
+/// nome: uma cópia pela metade nunca aparece.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        // Só aí: uma pasta em uso seria apagada pela metade.
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
+        other => return other,
+    }
+    let beside = to.with_file_name(format!(".sharkagent-{}", uuid()));
+    copy(from, &beside)
+        .and_then(|()| std::fs::rename(&beside, to))
+        .inspect_err(|_| _ = std::fs::remove_dir_all(&beside))?;
+    std::fs::remove_dir_all(from)
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let mut files = BTreeMap::new();
+    runs::list(from, "", &mut files)?;
+    for (path, file) in files {
+        let to = to.join(path);
+        std::fs::create_dir_all(to.parent().unwrap_or(&to))?;
+        std::fs::copy(file, to)?;
+    }
+    Ok(())
 }

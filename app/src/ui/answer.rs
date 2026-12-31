@@ -3,8 +3,8 @@
 use super::files::{self, gallery};
 use super::sidebar::ago;
 use super::theme::{
-    BODY, CAPTION, Palette, SUBTITLE, card, code_family, glyph, icon, icon_button, labeled, line, mono,
-    prose, quiet_button, text, with_fallback,
+    BODY, CAPTION, Palette, SUBTITLE, card, code_family, code_weight, glyph, icon, icon_button, labeled,
+    line, mono, prose, quiet_button, text, with_fallback,
 };
 use crate::action::{Action, Icon, Stage};
 use crate::content::{self, Found, Kind};
@@ -735,7 +735,9 @@ pub fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
 
 /// O que a ação leu, mudou ou executou. Um arquivo abre no Visor com um clique.
 fn target(action: &Action, stage: Stage, palette: &Palette) -> View {
-    let name = line(&action.target, CAPTION, palette.secondary).font_family(with_fallback(code_family()));
+    let name = line(&action.target, CAPTION, palette.secondary)
+        .font_family(with_fallback(code_family()))
+        .font_weight(code_weight(code_family()));
     match &action.file {
         Some(file) if stage == Stage::Done => {
             let address = links::file(file, None);
