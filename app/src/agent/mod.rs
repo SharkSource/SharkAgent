@@ -4,6 +4,7 @@
 mod asks;
 pub mod attach;
 mod bridge;
+pub mod browser;
 mod claude;
 mod collection;
 pub mod config;

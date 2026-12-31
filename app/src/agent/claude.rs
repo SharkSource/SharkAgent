@@ -9,6 +9,7 @@
 use super::asks;
 use super::attach::Attachments;
 use super::bridge::{Chat, Incoming, Link};
+use super::browser::{self, Act, Browser};
 use super::config::{Account, Paths};
 use super::events::{AgentEvent, Emit, PermissionGate, Request, now};
 use super::library::{self, Delivery, Shelf};
@@ -16,8 +17,8 @@ use super::log::log;
 use super::sessions::{COMPACTED, is_interrupted, output};
 use super::trust;
 use crate::protocol::{
-    self, AgentItem, Answer, Call, Catalog, CommandItem, HistoryEntry, Limit, Mode, ModelItem, Origin, Place,
-    RETRYING, Status, Task, TaskStage, Tune,
+    self, AgentItem, Answer, Call, Catalog, CommandItem, HistoryEntry, Limit, Mode, ModelItem, Origin,
+    PageReply, Place, RETRYING, Status, Task, TaskStage, Tune,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// O SDK dá uns dois segundos para o Claude Code sair sozinho, e depois o encerra.
@@ -42,6 +44,10 @@ pub const NOTHING: &str = "No response requested.";
 const OLDEST: [u32; 3] = [2, 1, 261];
 const SIGNED_OUT: &str =
     "o Claude Code está sem uma conta; abra um terminal, rode \"claude auth login\" e tente de novo";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub struct SessionConfig {
     pub account: Account,
@@ -61,6 +67,11 @@ pub struct Claude {
     emit: Emit,
     permissions: PermissionGate,
     chat: Chat,
+    browser: Browser,
+    /// As ações do navegador em andamento, pelo pedido da ponte, e o subagente de cada uma.
+    browsing: Mutex<HashMap<String, (AbortHandle, Option<String>)>>,
+    /// De cada ação que um subagente pediu, qual é ele.
+    helpers: Mutex<HashMap<String, String>>,
     ended: watch::Receiver<bool>,
     shelf: Shelf,
     paths: Paths,
@@ -220,7 +231,8 @@ impl Claude {
             options["extraArgs"] = json!({ "mcp-config": servers });
         }
 
-        let opening = link.open(options, config.account.api_key.as_deref());
+        let tools = config.paths.window.then(browser::tools);
+        let opening = link.open(options, config.account.api_key.as_deref(), tools);
         let (chat, incoming, started) = tokio::time::timeout(START_TIMEOUT, opening)
             .await
             .context("o Claude Code não respondeu ao iniciar")?
@@ -229,6 +241,9 @@ impl Claude {
         let (end, ended) = watch::channel(false);
         let this = Arc::new(Self {
             permissions: PermissionGate::new(Arc::clone(&emit)),
+            browser: Browser::new(Arc::clone(&emit)),
+            browsing: Mutex::default(),
+            helpers: Mutex::default(),
             emit,
             chat,
             ended,
@@ -362,6 +377,13 @@ impl Claude {
                 } => self.decide(id, tool, input, details),
                 // O Claude desistiu do pedido, por exemplo porque um hook respondeu antes.
                 Incoming::AskClosed(id) => self.permissions.withdraw(&id),
+                Incoming::Use {
+                    id,
+                    name,
+                    input,
+                    action,
+                } => self.browse(id, name, input, action),
+                Incoming::UseClosed(id) => self.stop_browsing(|other, _| other == id),
                 Incoming::Closed(why) => {
                     reason = why;
                     break;
@@ -369,6 +391,7 @@ impl Claude {
             }
         }
         end.send_replace(true);
+        self.stop_browsing(|_, _| true);
         self.permissions.deny_all();
         let (busy, leaving, unread, tasks) = {
             let mut state = self.state();
@@ -684,8 +707,57 @@ impl Claude {
         (self.emit)(AgentEvent::Notice(notice));
     }
 
+    /// Faz uma ação do navegador.
+    fn browse(self: &Arc<Self>, id: String, name: String, input: Value, call: String) {
+        let helper = lock(&self.helpers).remove(&call);
+        let mut browsing = lock(&self.browsing);
+        browsing.retain(|_, (task, _)| !task.is_finished());
+        let (this, use_id, asker) = (Arc::clone(self), id.clone(), helper.clone());
+        let task = tokio::spawn(async move {
+            let act = Act {
+                gate: &this.permissions,
+                name: &name,
+                input: &input,
+                call: &call,
+                helper: asker,
+                planning: this.state().status.mode == Mode::Plan,
+            };
+            let result = this.browser.run(act).await;
+            this.chat.finish(&use_id, result);
+        });
+        browsing.insert(id, (task.abort_handle(), helper));
+    }
+
+    /// Para na hora as ações do navegador que atendem à condição.
+    fn stop_browsing(&self, which: impl Fn(&str, Option<&String>) -> bool) {
+        lock(&self.browsing).retain(|id, (task, helper)| {
+            let stops = which(id, helper.as_ref());
+            if stops {
+                task.abort();
+            }
+            !stops
+        });
+    }
+
+    pub fn page_reply(&self, id: u64, reply: PageReply) {
+        self.browser.reply(id, reply);
+    }
+
+    pub fn hold_page(&self, held: bool) {
+        self.browser.hold(held);
+    }
+
     /// Responde a um pedido do Claude, perguntando ao usuário quando for preciso.
     fn decide(self: &Arc<Self>, id: String, tool: String, input: Value, details: Value) {
+        if browser::is_own(&tool) {
+            // O navegador pergunta por conta própria, e só quando é preciso.
+            if let Some(helper) = details["agentID"].as_str() {
+                let call = text(&details["toolUseID"]);
+                lock(&self.helpers).insert(call, helper.to_owned());
+            }
+            let allowed = json!({ "behavior": "allow", "updatedInput": input });
+            return self.chat.answer(&id, allowed);
+        }
         let this = Arc::clone(self);
         // Uma skill que o usuário liberou ou acabou de chamar não precisa de outra resposta.
         let skill = input["skill"].as_str().filter(|_| tool == "Skill");
@@ -856,7 +928,7 @@ async fn consult<T>(
     let key = account.api_key.as_deref();
     let consulting = async {
         // Fica até o fim: sem quem as receba, as mensagens se perderiam com um aviso.
-        let (chat, _incoming, started) = link.open(options, key).await?;
+        let (chat, _incoming, started) = link.open(options, key, None).await?;
         check(&started, key.is_some())?;
         questions(&chat, started).await
     };
@@ -1113,6 +1185,7 @@ impl Claude {
             let background: Vec<_> = background.map(|task| task.id.clone()).collect();
             (state.turn, background)
         };
+        self.stop_browsing(|_, helper| !helper.is_some_and(|helper| background.contains(helper)));
         self.permissions.deny_awaited(&background);
         self.chat.tell("interrupt", json!([{ "cancelQueued": true }]));
         let this = Arc::clone(self);

@@ -120,7 +120,7 @@ pub fn decision(answer: Answer, tool: &str, mut input: Value, details: &Value, t
 }
 
 /// O que o Claude lê quando o usuário diz não.
-fn denial(tool: &str, note: &str) -> String {
+pub fn denial(tool: &str, note: &str) -> String {
     match (tool, note) {
         (QUESTIONS, _) => format!("{UNANSWERED} Siga com o que já sabe ou pergunte de outro modo."),
         (PLAN, "") => format!("{PLAN_DENIED} Pergunte o que mudar."),

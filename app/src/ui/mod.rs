@@ -20,10 +20,11 @@ mod work;
 use crate::agent::config::{self, Paths};
 use crate::agent::servers;
 use crate::dictation::{Control, Heard, Listener};
-use crate::protocol::{Command, Event, LibraryChange, Mode, ServerChange};
+use crate::protocol::{Command, Event, LibraryChange, Mode, PageTrouble, ServerChange};
 use crate::settings::{ProjectMark, Settings, Theme};
-use crate::state::{Commands, Dialog, Dictation, Link, Page, State};
+use crate::state::{Commands, Dialog, Dictation, Driver, Errand, Link, Page, PageTask, State};
 use crate::update;
+use crate::viewer::web;
 use crate::voice::script::Part;
 use crate::voice::{Narrator, Speaker};
 use message::Message;
@@ -40,6 +41,7 @@ const SIZE: (f64, f64) = (1240.0, 820.0);
 /// desligados.
 const SPEAKERS_PACE: Duration = Duration::from_secs(2);
 const LAYOUT_DELAY: Duration = Duration::from_millis(50);
+const RESIZE_DELAY: Duration = Duration::from_millis(250);
 const MINUTE: Duration = Duration::from_secs(60);
 /// Uma repetição costuma bastar; o limite só impede que os pedidos continuem para sempre.
 const TAB_TRIES: u8 = 20;
@@ -455,6 +457,17 @@ impl Component for Chat {
             Message::FindImports => vec![Command::ListImports],
             Message::Add(step) => state.add(step),
             Message::Refresh => state.check_account(),
+            Message::HoldPage(held) => state.hold_page(held),
+            Message::PageDone(session_id, id, reply) => {
+                if let Some(address) = web::address() {
+                    state.page_moved(address);
+                }
+                vec![Command::PageReply {
+                    session_id,
+                    id,
+                    reply: reply.map_err(PageTrouble::Failed),
+                }]
+            }
             Message::DialogClosed(result) => match state.dialog.take() {
                 Some(dialog) if result == ContentDialogResult::Primary => accept(state, dialog),
                 _ => Vec::new(),
@@ -464,6 +477,27 @@ impl Component for Chat {
                 Vec::new()
             }
         };
+        for errand in std::mem::take(&mut self.state.errands) {
+            let Errand {
+                session_id,
+                id,
+                sites,
+                task,
+            } = errand;
+            web::allow(sites);
+            match task {
+                PageTask::Allow => {}
+                PageTask::Go(address) => web::go(&address),
+                PageTask::Call { method, params } => {
+                    let sender = context.sender();
+                    web::call(&method, &params, move |reply| {
+                        _ = sender.send(Message::PageDone(session_id, id, reply));
+                    });
+                }
+            }
+        }
+        let driver = self.state.viewer.as_ref().map(|viewer| viewer.driver);
+        web::drive(driver == Some(Driver::Claude));
         for command in commands {
             _ = self.bridge.tx.send(command);
         }
@@ -489,7 +523,7 @@ impl Component for Chat {
             crate::media::fill_screen(!whole_screen);
         }
         if viewing.is_some() && self.state.viewer.is_none() {
-            crate::viewer::web::forget();
+            web::forget();
             if self.state.has_box() {
                 self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
             }
@@ -543,7 +577,10 @@ impl Component for Chat {
         }
         if scroll || self.shown() != shown {
             // Só há para onde rolar depois que o conteúdo novo for medido.
-            self.scroll_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ScrollToEnd));
+            // Com a conversa volta a página do Claude, que lhe tira um pedaço.
+            let again = self.state.shown_viewer().is_some();
+            let next = Message::ScrollToEnd(again);
+            self.scroll_timer = Some(context.set_timeout(LAYOUT_DELAY, next));
         }
     }
 
@@ -658,7 +695,7 @@ impl Component for Chat {
             |key, message| KeyAccelerator::new(key, AcceleratorModifiers::Control, context.message(message));
         let sender = context.sender();
         // Quem usa o Esc primeiro é o que está mais perto do usuário.
-        let can_close = state.viewer.is_some()
+        let can_close = state.shown_viewer().is_some()
             && state.mention.is_none()
             && state.dictation == Dictation::Off
             && state.talk.is_none()
@@ -696,9 +733,15 @@ impl Component for Chat {
                 )
                 .content(content),
             );
-        let viewer = state.viewer.as_ref().zip(beside);
-        let viewer = viewer.map(|(viewer, width)| {
-            viewer::view(viewer, width, self.scheme != ColorScheme::Light, palette, context)
+        let viewer = state.viewer.as_ref();
+        let viewer = viewer.map(|viewer| {
+            viewer::view(
+                viewer,
+                beside,
+                self.scheme != ColorScheme::Light,
+                palette,
+                context,
+            )
         });
         Grid::new()
             .key_accelerators(KeyAccelerators::new([

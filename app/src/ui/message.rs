@@ -1,6 +1,6 @@
 //! O que acontece na janela e as mudanças que não pedem nada ao agente.
 
-use super::{Chat, LAYOUT_DELAY, NARROW, SPEAKERS_PACE, files, settings, tabs, theme};
+use super::{Chat, LAYOUT_DELAY, NARROW, RESIZE_DELAY, SPEAKERS_PACE, files, settings, tabs, theme};
 use crate::adding::Step;
 use crate::agent::attach;
 use crate::agent::config::Paths;
@@ -16,6 +16,7 @@ use crate::update;
 use crate::viewer::Shown;
 use crate::viewer::web::{self, Happening};
 use crate::voice::{Speaker, speakers};
+use serde_json::Value;
 use windows_reactor::*;
 
 #[derive(Clone)]
@@ -205,7 +206,8 @@ pub(super) enum Message {
     /// Marca ou desmarca um item a importar: se é plugin, a posição e a escolha.
     ChooseImport(bool, usize, bool),
     Refresh,
-    ScrollToEnd,
+    /// Leva a conversa ao fim. `true`: de novo daqui a pouco, porque a largura dela ainda muda.
+    ScrollToEnd(bool),
     /// Um link, um arquivo ou um trecho clicado na conversa.
     Follow(Target),
     /// O arquivo que se queria ver foi achado, ou não.
@@ -215,6 +217,10 @@ pub(super) enum Message {
     WidenViewer,
     ReloadViewer,
     CloseViewer,
+    /// Assume a página que o Claude usa, ou a devolve.
+    HoldPage(bool),
+    /// O que a página respondeu ao Claude: a conversa, o pedido e a resposta.
+    PageDone(String, u64, Result<Value, String>),
     /// Abre o endereço no navegador do Windows.
     Browse(String),
     /// Abre o arquivo no programa do Windows.
@@ -256,7 +262,13 @@ impl Chat {
             // Um clique fora fecha a lateral que está por cima da página.
             Message::PaneOpen(open) => self.peeking &= open,
             Message::ComposerFocus(focused) => self.composer_focused = focused,
-            Message::ScrollToEnd => self.scroll_to_end(),
+            Message::ScrollToEnd(again) => {
+                self.scroll_to_end();
+                if again {
+                    let next = Message::ScrollToEnd(false);
+                    self.scroll_timer = Some(context.set_timeout(RESIZE_DELAY, next));
+                }
+            }
             Message::Mark => self.marked = true,
             Message::HoverItem(id, true) => self.hovered_item = Some(id),
             Message::HoverItem(id, false) => {

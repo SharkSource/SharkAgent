@@ -175,3 +175,25 @@ test('a mensagem espera na fila e pode ser retirada', limit, async () => {
   await state('um', 'cancelled');
   await bridge.leave();
 });
+
+test('as ferramentas do app são feitas pelo app', limit, async () => {
+  const bridge = new Bridge();
+  const tools = { name: 'sharkagent', instructions: 'x', tools: [{ name: 'browser_read', inputSchema: {} }] };
+  await bridge.request({ type: 'start', chat: 'a', options: { sessionId: 'a' }, tools });
+  bridge.tell({ type: 'send', chat: 'a', content: 'usa browser_read {"part":2}' });
+  const ask = await bridge.next((m) => m.type === 'ask');
+  bridge.tell({ type: 'answer', chat: 'a', ask: ask.ask, result: { behavior: 'allow', updatedInput: ask.input } });
+  const use = await bridge.next((m) => m.type === 'use');
+  assert.deepEqual([use.name, use.input, use.action], ['browser_read', { part: 2 }, ask.details.toolUseID]);
+  bridge.tell({ type: 'finish', chat: 'a', use: use.use, result: { content: [{ type: 'text', text: 'lido' }] } });
+  assert.equal(await bridge.text('a'), 'lido');
+
+  // Interrompida, a ferramenta não precisa mais ser feita.
+  bridge.tell({ type: 'send', chat: 'a', content: 'usa browser_read' });
+  const again = await bridge.next((m) => m.type === 'ask');
+  bridge.tell({ type: 'answer', chat: 'a', ask: again.ask, result: { behavior: 'allow', updatedInput: {} } });
+  const second = await bridge.next((m) => m.type === 'use');
+  await bridge.request({ type: 'call', chat: 'a', method: 'interrupt', args: [] });
+  assert.equal((await bridge.next((m) => m.type === 'use_closed')).use, second.use);
+  await bridge.leave();
+});

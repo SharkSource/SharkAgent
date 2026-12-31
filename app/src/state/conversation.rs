@@ -212,6 +212,8 @@ pub struct Conversation {
     pub(super) front_since: Instant,
     pub busy: bool,
     pub draft: Draft,
+    /// O Claude espera esta conversa voltar à tela para usar a página dele.
+    pub(super) wanted: bool,
     /// Mudou fora daqui, no terminal; precisa ser lida de novo.
     pub outdated: bool,
 }
@@ -241,6 +243,7 @@ impl Conversation {
             front_since: Instant::now(),
             busy: false,
             draft: Draft::default(),
+            wanted: false,
             outdated: false,
         }
     }
@@ -542,7 +545,9 @@ impl Conversation {
 impl State {
     pub fn signal(&self, session_id: &str) -> Signal {
         match self.open.get(session_id) {
-            Some(conversation) if !conversation.permissions.is_empty() => Signal::Waiting,
+            Some(conversation) if conversation.wanted || !conversation.permissions.is_empty() => {
+                Signal::Waiting
+            }
             Some(conversation) if conversation.busy => Signal::Working,
             _ if self.find(session_id).is_some_and(|item| item.outside) => Signal::Outside,
             _ => Signal::None,
@@ -569,7 +574,13 @@ impl State {
             if !queued {
                 self.read_along();
             }
-            let mut commands = vec![say];
+            // Quem escreve ao Claude já acabou o que foi fazer na página.
+            let mut commands = if queued {
+                Vec::new()
+            } else {
+                self.return_page(&session_id)
+            };
+            commands.push(say);
             if archived {
                 commands.extend(self.change(session_id, ItemChange::Archive(false)));
             }

@@ -783,7 +783,7 @@ fn icon_glyph(icon: Icon) -> &'static str {
         Icon::Run => glyph::RUN,
         Icon::Search => glyph::SEARCH,
         Icon::List => glyph::FOLDER,
-        Icon::Web => glyph::WEB,
+        Icon::Web | Icon::Page => glyph::WEB,
         Icon::Other => glyph::OTHER,
     }
 }
@@ -796,6 +796,7 @@ fn summary(actions: &[(Rc<Action>, Stage)]) -> String {
         (Icon::List, "listou", "pasta"),
         (Icon::Search, "fez", "busca"),
         (Icon::Web, "fez", "consulta na web"),
+        (Icon::Page, "fez", "passo no navegador"),
         (Icon::Edit, "editou", "arquivo"),
         (Icon::Create, "gravou", "arquivo"),
         (Icon::Run, "executou", "comando"),

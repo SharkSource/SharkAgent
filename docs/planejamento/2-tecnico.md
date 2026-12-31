@@ -226,6 +226,10 @@ Na construção:
 
 - A ponte pode oferecer ferramentas do app por um servidor MCP dentro do próprio processo (`mcpServers` com `type: "sdk"` e um objeto com `connect`), sem pacote novo. Cada uso passa pelo `canUseTool`.
 - O WebView2 aceita o protocolo de depuração do Chromium por `call_dev_tools_protocol_method`: ler a página (`Accessibility.getFullAXTree`), escrever, clicar com clique real e fotografar. Não abre porta de rede, que qualquer programa poderia usar.
+- O servidor MCP interno convive com o `--mcp-config` do app. O `tools/call` traz `_meta["claudecode/toolUseId"]`, que liga a ação ao cartão dela.
+- `backendDOMNodeId` identifica um elemento enquanto o documento é o mesmo; `loaderId`, de `Page.getFrameTree`, diz se ainda é. `Page.createIsolatedWorld` roda os nossos scripts fora do alcance dos da página.
+- Um site muda de endereço sem navegar (`history.pushState`): o endereço é lido do WebView2 a cada resposta.
+- O texto do rótulo de uma lista inclui as opções dela, e uma caixa de marcar desenhada pelo site não tem tamanho: `look.js` trata os dois casos.
 
 ## Riscos
 

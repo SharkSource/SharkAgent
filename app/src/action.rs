@@ -14,6 +14,8 @@ pub enum Icon {
     Search,
     List,
     Web,
+    /// Uma ação no navegador do Claude.
+    Page,
     Other,
 }
 
@@ -65,7 +67,7 @@ impl Action {
             Icon::Search => "Buscando",
             Icon::List => "Listando",
             Icon::Web => "Consultando",
-            Icon::Other => &self.verb,
+            Icon::Page | Icon::Other => &self.verb,
         };
         format!("{verb} {}", self.target).trim_end().to_owned()
     }
@@ -162,6 +164,13 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
         "search_text" => (Icon::Search, "Buscar", "text"),
         "Grep" | "Glob" => (Icon::Search, "Buscar", "pattern"),
         "WebFetch" => (Icon::Web, "Abrir", "url"),
+        "mcp__sharkagent__browser_open" => (Icon::Page, "Abrir página", "url"),
+        "mcp__sharkagent__browser_read" => (Icon::Page, "Ler página", "url"),
+        "mcp__sharkagent__browser_click" => (Icon::Page, "Clicar em", "element"),
+        "mcp__sharkagent__browser_write" => (Icon::Page, "Escrever em", "element"),
+        "mcp__sharkagent__browser_key" => (Icon::Page, "Apertar", "key"),
+        "mcp__sharkagent__browser_picture" => (Icon::Page, "Fotografar página", "url"),
+        "mcp__sharkagent__browser_back" => (Icon::Page, "Voltar página", "url"),
         "WebSearch" => (Icon::Web, "Pesquisar", "query"),
         "Task" | "Agent" => (Icon::Other, "Delegar", "description"),
         "use_agent" => (Icon::Other, "Delegar", "agent"),

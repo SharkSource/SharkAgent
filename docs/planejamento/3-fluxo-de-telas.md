@@ -114,6 +114,10 @@ O plano formatado fica na conversa. No lugar da caixa, um cartão pergunta se é
 | Word, Excel, PowerPoint, compactado | Cartão com nome e tamanho | **Abrir no Windows** ou **Mostrar na pasta** |
 | Programa ou script | Cartão com nome e tamanho | O script abre como texto; o programa só tem **Mostrar na pasta** |
 
+### Navegador do Claude
+
+No Visor, uma faixa sob o endereço: "O Claude está usando esta página" e **Assumir**, ou "Você assumiu a página" e **Devolver ao Claude**. Sem a faixa, a página é do usuário. Um site novo abre o cartão de decisão com **Permitir uma vez**, **Permitir este site nesta conversa** e **Negar**; comprar, enviar, publicar e apagar têm só a primeira e a última. Com outra tela aberta, o Claude espera, e a conversa mostra o sinal de quem espera o usuário.
+
 ### Voltar até aqui
 
 Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e conversa**, **Só a conversa**, **Só os arquivos**. Alterações feitas por comandos do terminal não são desfeitas, e a janela diz isso.

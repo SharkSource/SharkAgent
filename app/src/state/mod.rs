@@ -34,7 +34,7 @@ pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
 pub use extensions::{Check, ImportForm, size_label};
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use speech::{Dictation, Reading, Talk};
-pub use viewer::Viewer;
+pub use viewer::{Driver, Errand, Task as PageTask, Viewer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
@@ -203,6 +203,8 @@ pub struct State {
     /// Conversa interrompida pela voz: ao parar, recebe a mensagem que está na caixa.
     cut: Option<String>,
     pub viewer: Option<Viewer>,
+    /// O que o Claude pediu à página aberta; a janela esvazia.
+    pub errands: Vec<Errand>,
     /// Quantos conteúdos o Visor já abriu.
     viewed: u64,
 }
@@ -257,6 +259,7 @@ impl State {
             talk: None,
             cut: None,
             viewer: None,
+            errands: Vec::new(),
             viewed: 0,
         }
     }
@@ -312,7 +315,8 @@ impl State {
             self.reading = None;
             self.cancel_dictation();
             self.talk = None;
-            self.viewer = None;
+            // A do Claude fica como está, escondida: ele pode estar no meio de algo.
+            self.viewer.take_if(|viewer| !viewer.shown.is_browser());
         }
         let has_tab = matches!(page, Page::New | Page::Conversation(_));
         if has_tab && !self.tabs.contains(&page) {
@@ -567,6 +571,12 @@ impl State {
                     conversation.ask(id, call, &tool, &input, &terms);
                 }
             }
+            Event::Page {
+                session_id,
+                id,
+                sites,
+                ask,
+            } => return self.page_ask(session_id, id, sites, ask),
             Event::PermissionClosed {
                 session_id,
                 id,
@@ -578,9 +588,11 @@ impl State {
                 }
             }
             Event::TurnEnd { session_id, ok } => {
+                self.free_page(&session_id);
                 if let Some(conversation) = self.open.get_mut(&session_id) {
                     // Os pedidos que ficam são de subagentes que continuam em segundo plano.
                     conversation.busy = false;
+                    conversation.wanted = false;
                     if !ok && !matches!(conversation.entries.last(), Some(Entry::Error(_))) {
                         conversation.entries.push(Entry::Notice(INTERRUPTED.into()));
                     }

@@ -140,7 +140,8 @@ fn main() -> Result<()> {
     };
     let work_dir = std::path::absolute(work_dir)?.to_string_lossy().into_owned();
 
-    let paths = agent::config::Paths::from_env();
+    let mut paths = agent::config::Paths::from_env();
+    paths.window = !console;
     if !console && !cfg!(debug_assertions) {
         // Sem console não há onde mostrar o diagnóstico.
         _ = agent::log::to_file(&paths.providers.with_file_name("sharkagent.log"));

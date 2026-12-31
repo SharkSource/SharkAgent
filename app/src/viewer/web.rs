@@ -1,9 +1,11 @@
 //! O controle do Windows que desenha o Visor, o WebView2: abre o que foi pedido e recusa o resto.
 
 use super::{APP, FILES, Look, OFFLINE, ONLINE, PAGE, Shown, reply};
+use crate::agent::browser;
 use crate::agent::config::Paths;
 use crate::content::Kind;
 use crate::markdown::is_site;
+use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -48,9 +50,14 @@ pub enum Happening {
     Close,
 }
 
-/// A pasta dos dados: um perfil para os sites e outro, sem rede, para o conteúdo do computador.
-fn folder(online: bool) -> PathBuf {
-    root().join(if online { "web" } else { "local" })
+/// A pasta dos dados: um perfil para os sites, um para os que o Claude usa e outro, sem rede, para
+/// o conteúdo do computador.
+fn folder(shown: &Shown) -> PathBuf {
+    root().join(match shown {
+        Shown::Site(_) => "web",
+        Shown::Browser { .. } => "claude",
+        _ => "local",
+    })
 }
 
 /// Onde ficam os dados do Visor e as imagens baixadas da internet.
@@ -72,7 +79,7 @@ pub fn clear() -> std::io::Result<()> {
     }
 }
 
-fn prepare(online: bool, look: Look, own_page: bool) {
+fn prepare(shown: &Shown, look: Look, own_page: bool) {
     let set = |name, value: Option<&std::ffi::OsStr>| {
         // SAFETY: no Windows, mudar o ambiente é seguro com outras threads.
         unsafe {
@@ -82,8 +89,11 @@ fn prepare(online: bool, look: Look, own_page: bool) {
             }
         }
     };
-    set(FOLDER, Some(folder(online).as_os_str()));
-    set(ARGUMENTS, Some(if online { ONLINE } else { OFFLINE }.as_ref()));
+    set(FOLDER, Some(folder(shown).as_os_str()));
+    set(
+        ARGUMENTS,
+        Some(if shown.is_site() { ONLINE } else { OFFLINE }.as_ref()),
+    );
     // Um site sem fundo próprio conta com o branco.
     let back = if look.dark { "0xFF202020" } else { "0xFFF3F3F3" };
     set(BACKGROUND, own_page.then_some(back.as_ref()));
@@ -101,8 +111,17 @@ pub struct Web {
     /// O controle e os avisos registrados nele, que acabam com o componente.
     open: Rc<RefCell<Option<Open>>>,
     look: Rc<Cell<Look>>,
+    is_browser: bool,
     /// Descartar o timer o cancelaria.
     _timer: Option<ComponentTimer>,
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        if self.is_browser && self.open.borrow().is_some() {
+            BROWSER.take();
+        }
+    }
 }
 
 struct Open {
@@ -125,14 +144,11 @@ impl Component for Web {
 
     fn create(input: &WebInput, context: &ComponentContext<Self>) -> Self {
         let is_page = matches!(&input.shown, Shown::File { found, .. } if found.kind == Kind::Page);
-        prepare(
-            input.shown.is_site(),
-            input.look,
-            !input.shown.is_site() && !is_page,
-        );
+        prepare(&input.shown, input.look, !input.shown.is_site() && !is_page);
         Self {
             open: Rc::default(),
             look: Rc::new(Cell::new(input.look)),
+            is_browser: input.shown.is_browser(),
             _timer: Some(context.set_timeout(PATIENCE, ())),
         }
     }
@@ -168,6 +184,9 @@ impl Component for Web {
                 Ok(web) => match start(&web, &shown, &look, &on_event) {
                     Ok(events) => {
                         let started = web.navigate(&shown.start());
+                        if shown.is_browser() {
+                            BROWSER.set(Some(web.clone()));
+                        }
                         open.replace(Some(Open { web, _events: events }));
                         started.err().map(|error| error.to_string())
                     }
@@ -206,7 +225,7 @@ fn start(
 ) -> Result<Vec<EventRegistration>, String> {
     // Com outra pasta, ele também teria outros argumentos, e o conteúdo poderia alcançar a rede.
     let place = web.profile().map_err(|error| error.to_string())?.path();
-    let expected = folder(shown.is_site());
+    let expected = folder(shown);
     let lower = |path: &Path| path.to_string_lossy().to_lowercase();
     if !lower(Path::new(&place)).starts_with(&lower(&expected)) {
         return Err("O Visor não abriu no perfil dele, e o conteúdo não foi mostrado".to_owned());
@@ -259,13 +278,20 @@ fn events(
     let (content, event, cancelled) = (shown.clone(), on_event.clone(), Rc::clone(&refused));
     events.push(web.on_navigation_starting(move |navigation| {
         let address = navigation.uri();
-        if content.allows(&address) {
+        let guarded = content.is_browser() && GUARD.with_borrow(|guard| !guard.lets(&address));
+        if content.allows(&address) && !guarded {
             DOWNLOADED.set(false);
             event.call(Happening::Loading(address));
             return;
         }
         cancelled.set(Some(navigation.navigation_id()));
         _ = navigation.set_cancel(true);
+        if guarded {
+            event.call(Happening::Refused(format!(
+                "A página quis ir a {address}, em um site que você ainda não permitiu ao Claude"
+            )));
+            return;
+        }
         if navigation.is_user_initiated() && is_site(&address) {
             event.call(Happening::Follow(address));
         }
@@ -324,7 +350,68 @@ fn events(
     Ok(events)
 }
 
+/// Aonde a página do Claude pode ir.
+#[derive(Default)]
+struct Guard {
+    sites: Vec<String>,
+    /// É ele quem a usa agora; o usuário vai aonde quiser.
+    driving: bool,
+}
+
+impl Guard {
+    fn lets(&self, address: &str) -> bool {
+        !self.driving || address == "about:blank" || browser::may_go(address, &self.sites)
+    }
+}
+
+/// Diz se o Claude está usando a página dele.
+pub fn drive(driving: bool) {
+    GUARD.with_borrow_mut(|guard| guard.driving = driving);
+}
+
+/// Os sites aonde ela pode ir a partir de agora.
+pub fn allow(sites: Vec<String>) {
+    GUARD.with_borrow_mut(|guard| *guard = Guard { sites, driving: true });
+}
+
+/// Onde a página do Claude está.
+pub fn address() -> Option<String> {
+    let address = BROWSER.with_borrow(|web| web.as_ref().map(WebView::source))?;
+    is_site(&address).then_some(address)
+}
+
+/// Leva a página do Claude a outro endereço.
+pub fn go(address: &str) {
+    if let Some(web) = BROWSER.with_borrow(Clone::clone) {
+        _ = web.navigate(address);
+    }
+}
+
+/// Chama uma função do protocolo de depuração na página do Claude.
+pub fn call(method: &str, params: &Value, done: impl FnOnce(Result<Value, String>) + 'static) {
+    let Some(web) = BROWSER.with_borrow(Clone::clone) else {
+        return done(Err("A página ainda não abriu".to_owned()));
+    };
+    let done = Rc::new(Cell::new(Some(done)));
+    let later = Rc::clone(&done);
+    let asked = web.call_dev_tools_protocol_method(method, &params.to_string(), move |answer| {
+        let answer = answer.map_err(|error| error.to_string());
+        let answer = answer.and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()));
+        if let Some(done) = later.take() {
+            done(answer);
+        }
+    });
+    if let Err(error) = asked
+        && let Some(done) = done.take()
+    {
+        done(Err(error.to_string()));
+    }
+}
+
 thread_local! {
+    /// O controle da página que o Claude usa.
+    static BROWSER: RefCell<Option<WebView>> = const { RefCell::new(None) };
+    static GUARD: RefCell<Guard> = RefCell::default();
     /// Um arquivo a baixar encerra a navegação que o pediu.
     static DOWNLOADED: Cell<bool> = const { Cell::new(false) };
 }

@@ -267,7 +267,10 @@ impl Permission {
 }
 
 fn always_row(always: &Always, place: Place) -> Row {
-    let (title, legend) = if always.edits {
+    let (title, legend) = if !always.sites.is_empty() {
+        let legend = "O Claude o abre, lê, clica e escreve nele. Comprar, enviar, publicar e apagar ainda pedem permissão";
+        ("Permitir este site nesta conversa", legend.to_owned())
+    } else if always.edits {
         let legend = "Passa para o modo Aceitar edições. Comandos ainda pedem permissão";
         ("Aceitar todas as edições desta conversa", legend.to_owned())
     } else if always.rules.is_empty() {
@@ -301,7 +304,7 @@ fn always_row(always: &Always, place: Place) -> Row {
         reply: Reply::Always,
         title,
         grants: rules
-            .chain(always.folders.iter().cloned())
+            .chain(always.folders.iter().chain(&always.sites).cloned())
             .map(|grant| reveal(&grant))
             .collect(),
         legend,

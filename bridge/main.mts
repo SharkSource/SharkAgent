@@ -8,17 +8,20 @@ import { pathToFileURL } from 'node:url';
 import { Chat } from './chat.mts';
 import { sessions } from './sessions.mts';
 import type { Emit, Sdk } from './chat.mts';
+import type { Tools } from './tools.mts';
 
 /** O que o app pede. `id` pede resposta; `chat` diz de qual conversa se trata, menos em `sessions`. */
 type Request = {
-  type: 'start' | 'send' | 'answer' | 'call' | 'close' | 'sessions';
+  type: 'start' | 'send' | 'answer' | 'finish' | 'call' | 'close' | 'sessions';
   chat: string;
   id?: number;
   options?: Record<string, unknown>;
   apiKey?: string;
+  tools?: Tools;
   content?: unknown;
   uuid?: string;
   ask?: string;
+  use?: string;
   result?: unknown;
   method?: string;
   args?: unknown[];
@@ -39,8 +42,8 @@ const chats = new Map<string, Chat>();
 const sdk: Sdk = await import(pathToFileURL(process.argv[2]!).href);
 
 function open(request: Request): Promise<unknown> {
-  const { chat: id, options = {}, apiKey } = request;
-  const chat = new Chat(sdk, id, options, apiKey, emit);
+  const { chat: id, options = {}, apiKey, tools } = request;
+  const chat = new Chat(sdk, id, options, apiKey, tools, emit);
   chats.set(id, chat);
   void chat.ended.then(() => chats.delete(id));
   return chat.ready();
@@ -60,6 +63,8 @@ async function handle(request: Request): Promise<unknown> {
       return chat.send(request.content, request.uuid);
     case 'answer':
       return chat.answer(request.ask!, request.result);
+    case 'finish':
+      return chat.finish(request.use!, request.result);
     case 'call':
       return chat.call(request.method!, request.args ?? []);
     case 'close':

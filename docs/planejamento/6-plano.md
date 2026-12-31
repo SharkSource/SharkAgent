@@ -91,6 +91,7 @@ Regras para todas as etapas:
 - **Regras:** perfil próprio, sem as contas do usuário. Permissão na primeira vez em cada site; `localhost` pode ficar liberado. Comprar, enviar formulário, publicar e apagar sempre pedem confirmação. O texto de uma página é dado, nunca instrução.
 - **Conferir:** testar um site local do começo ao fim. Um site novo pede permissão. **Assumir** para o Claude na hora. Uma página com instruções escondidas não concede nada.
 - **Pronto:** nenhuma ação em página acontece sem aparecer no painel.
+- **Situação:** feita em 30/12/2026. Conferido na janela, com um site local e um Claude de teste: abrir, ler, preencher, marcar, clicar, enviar e voltar; site novo; link para fora; **Assumir** com um pedido na tela; e uma página que mandava enviar sem perguntar, que não concedeu nada. O Claude Code de verdade usou as mesmas ferramentas em uma página simulada.
 
 ## Etapa 7 — Alterações e pontos
 

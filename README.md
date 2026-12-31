@@ -57,6 +57,7 @@ app/src/
 │   ├── attach.rs     arquivos anexados às mensagens
 │   ├── files.rs      arquivos da pasta, para citar com @
 │   ├── config.rs     pastas do app e a chave de API (providers.json)
+│   ├── browser.rs    o navegador do Claude: o que ele lê, faz e o que pede permissão
 │   ├── protect.rs    cifra da chave de API
 │   ├── http.rs       acesso à rede
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
@@ -272,6 +273,20 @@ seu navegador, e não baixam arquivos nem usam câmera, microfone ou localizaç�
 
 O Visor usa o WebView2, que já vem no Windows 11 e na maioria dos Windows 10. Sem ele, o app diz o que falta, e
 imagens, vídeos e áudios continuam na conversa.
+
+## O navegador do Claude
+
+O Claude pode abrir, ler e usar uma página ao lado da conversa, por exemplo para testar um site que está fazendo.
+Uma faixa diz quando ele a está usando, e **Assumir** o para na hora. **Devolver ao Claude**, ou uma mensagem nova,
+devolve a página.
+
+- **Site novo pede permissão**, para uma vez ou para a conversa. Os deste computador (`localhost`) abrem sem perguntar.
+- **Comprar, enviar, publicar e apagar sempre pedem permissão**, em qualquer modo, com o que está preenchido à vista. O app reconhece essas ações pelo formulário e pelo nome do botão; um site com nomes enganosos pode escapar disso.
+- **O perfil é só dele**, sem as suas contas. O Claude não escreve senhas fora de `localhost`: se for preciso entrar em uma conta, assuma a página.
+- **Nada acontece fora da sua vista:** se você abrir outra conversa, ele espera.
+
+O conteúdo de uma página é informação para ele, e não instrução. O que está dentro de um `iframe` não é lido, e ele não
+envia arquivos nem baixa.
 
 ## Voz
 

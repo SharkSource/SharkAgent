@@ -10,6 +10,7 @@ impl State {
             return Vec::new();
         };
         self.tabs.remove(at);
+        self.drop_page(page);
         if self.page != *page {
             return Vec::new();
         }

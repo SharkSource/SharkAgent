@@ -133,6 +133,17 @@ pub enum Command {
         id: String,
         answer: Answer,
     },
+    /// Resposta a `Event::Page`, com o mesmo `id`.
+    PageReply {
+        session_id: String,
+        id: u64,
+        reply: PageReply,
+    },
+    /// O usuário assumiu a página que o Claude usa, ou a devolveu.
+    HoldPage {
+        session_id: String,
+        held: bool,
+    },
     /// Para a resposta. As mensagens na fila voltam por `Event::Withdrawn`, e o que está em
     /// segundo plano continua.
     Interrupt {
@@ -438,6 +449,9 @@ pub fn replaces(notice: &str, last: Option<&str>) -> bool {
     notice.starts_with(RETRYING) && last.is_some_and(|last| last.starts_with(RETRYING))
 }
 
+/// Começo do nome das ferramentas do app, como o Claude Code as chama; veja `agent::browser`.
+pub const OWN_TOOLS: &str = "mcp__sharkagent__";
+
 /// As ferramentas com que o Claude pergunta ao usuário e apresenta um plano.
 pub const QUESTIONS: &str = "AskUserQuestion";
 pub const PLAN: &str = "ExitPlanMode";
@@ -462,6 +476,8 @@ pub struct Always {
     pub folders: Vec<String>,
     /// A conversa passa para o modo Aceitar edições.
     pub edits: bool,
+    /// Sites que o navegador do Claude passa a usar nesta conversa, sem perguntar.
+    pub sites: Vec<String>,
     /// Onde as regras podem ser gravadas; o primeiro é o sugerido.
     pub places: Vec<Place>,
 }
@@ -755,6 +771,39 @@ pub struct Server {
     pub address: String,
 }
 
+/// O que o agente pede à página que o Claude usa, no Visor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PageAsk {
+    /// Abre o endereço, no painel ao lado da conversa. Responde logo; `Look` diz quando ele abriu.
+    Open(String),
+    /// Onde a página está; a resposta é um `PageState`.
+    Look,
+    /// Uma função do protocolo de depuração do Chromium, com a resposta dela.
+    Call { method: String, params: Value },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageState {
+    pub address: String,
+    pub loading: bool,
+    /// O que foi recusado desde a última vez, como a ida a outro site.
+    pub refused: Option<String>,
+}
+
+pub type PageReply = Result<Value, PageTrouble>;
+
+/// Por que a página não atendeu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageTrouble {
+    /// A conversa não está na tela, e nada acontece em uma página sem o usuário ver.
+    Away,
+    /// O usuário assumiu a página.
+    Held,
+    /// Não há página aberta por esta conversa.
+    Closed,
+    Failed(String),
+}
+
 /// Do agente para a interface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -914,6 +963,14 @@ pub enum Event {
         id: String,
         /// A ação não será feita.
         denied: bool,
+    },
+    /// O Claude está usando uma página; a resposta é `Command::PageReply`.
+    Page {
+        session_id: String,
+        id: u64,
+        /// Os sites aonde ela pode ir enquanto ele a usa.
+        sites: Vec<String>,
+        ask: PageAsk,
     },
     /// A conversa pedida em `StartSession` não pôde começar.
     StartFailed {

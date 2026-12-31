@@ -27,10 +27,11 @@ const SDK_SUM: &str =
 const SDK_LIMIT: usize = 30_000_000;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-const SCRIPTS: [(&str, &str); 3] = [
+const SCRIPTS: [(&str, &str); 4] = [
     ("main.mts", include_str!("../../../bridge/main.mts")),
     ("chat.mts", include_str!("../../../bridge/chat.mts")),
     ("sessions.mts", include_str!("../../../bridge/sessions.mts")),
+    ("tools.mts", include_str!("../../../bridge/tools.mts")),
 ];
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Um pouco mais do que a ponte espera pelas conversas antes de sair.
@@ -51,6 +52,16 @@ pub enum Incoming {
     },
     /// O pedido não precisa mais de resposta.
     AskClosed(String),
+    /// O Claude está usando uma ferramenta do app, que espera `Chat::finish`.
+    Use {
+        id: String,
+        name: String,
+        input: Value,
+        /// O identificador da ação na conversa.
+        action: String,
+    },
+    /// Ele desistiu da ferramenta.
+    UseClosed(String),
     /// Não haverá mais nada. Traz o motivo, se for conhecido.
     Closed(Option<String>),
 }
@@ -84,12 +95,13 @@ impl Link {
         Ok(bridge)
     }
 
-    /// Abre uma conversa. `options` são as do SDK. Devolve também o que o Claude Code informa ao
+    /// Abre uma conversa. `options` são as do SDK, e `tools`, as ferramentas do app. Devolve também o que o Claude Code informa ao
     /// começar: a conta, a versão e os modelos.
     pub async fn open(
         &self,
         options: Value,
         api_key: Option<&str>,
+        tools: Option<Value>,
     ) -> Result<(Chat, mpsc::UnboundedReceiver<Incoming>, Value)> {
         let bridge = self.bridge().await?;
         let (route, incoming) = mpsc::unbounded_channel();
@@ -100,6 +112,9 @@ impl Link {
         let mut request = json!({ "type": "start", "options": options });
         if let Some(key) = api_key {
             request["apiKey"] = key.into();
+        }
+        if let Some(tools) = tools {
+            request["tools"] = tools;
         }
         let started = chat.request(request).await?;
         Ok((chat, incoming, started))
@@ -289,6 +304,13 @@ impl Bridge {
                 details: message["details"].take(),
             },
             "ask_closed" => Incoming::AskClosed(text("ask")),
+            "use" => Incoming::Use {
+                id: text("use"),
+                name: text("name"),
+                action: text("action"),
+                input: message["input"].take(),
+            },
+            "use_closed" => Incoming::UseClosed(text("use")),
             "closed" => {
                 let reason = message["error"].as_str().map(str::to_owned);
                 if let Some(route) = self.routes().remove(&chat) {
@@ -345,6 +367,11 @@ impl Chat {
     /// Responde a um `Incoming::Ask`, no formato `PermissionResult` do SDK.
     pub fn answer(&self, ask: &str, result: Value) {
         self.write(json!({ "type": "answer", "ask": ask, "result": result }));
+    }
+
+    /// O resultado de um `Incoming::Use`, no formato do MCP.
+    pub fn finish(&self, id: &str, result: Value) {
+        self.write(json!({ "type": "finish", "use": id, "result": result }));
     }
 
     /// Chama uma das funções que `bridge/chat.mts` libera.

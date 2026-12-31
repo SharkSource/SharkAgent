@@ -1,6 +1,8 @@
 // Uma conversa: um `query()` do Agent SDK, que abre um processo do Claude Code.
 
 import { randomUUID } from 'node:crypto';
+import { toolServer } from './tools.mts';
+import type { Tools } from './tools.mts';
 import type { CanUseTool, Options, PermissionResult, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
 export type Emit = (message: Record<string, unknown>) => void;
@@ -29,17 +31,22 @@ export class Chat {
   /** O SDK ainda não pegou tudo o que está em `#outbox`. */
   #handing = false;
   #asks = new Map<string, (result: PermissionResult) => void>();
+  /** Ferramentas do app em andamento. */
+  #uses = new Map<string, (result: unknown) => void>();
   /** Última linha de diagnóstico do Claude Code, para explicar uma saída inesperada. */
   #complaint = '';
 
-  constructor(sdk: Sdk, id: string, options: Options, apiKey: string | undefined, emit: Emit) {
+  constructor(sdk: Sdk, id: string, options: Options, apiKey: string | undefined, tools: Tools | undefined, emit: Emit) {
     this.#id = id;
     this.#emit = emit;
     const key = apiKey ? { ANTHROPIC_API_KEY: apiKey } : {};
+    const own = tools && toolServer(tools, (...use) => this.#use(...use));
+    const servers = own && { mcpServers: { ...options.mcpServers, [own.name]: own as never } };
     this.#query = sdk.query({
       prompt: this.#messages(),
       options: {
         ...options,
+        ...servers,
         env: { ...process.env, ...key },
         canUseTool: (tool, input, details) => this.#ask(tool, input, details),
         stderr: (text) => {
@@ -66,6 +73,12 @@ export class Chat {
   answer(ask: string, result: unknown) {
     this.#asks.get(ask)?.(result as PermissionResult);
     this.#asks.delete(ask);
+  }
+
+  /** O app fez, ou não, o que uma ferramenta dele pediu. */
+  finish(use: string, result: unknown) {
+    this.#uses.get(use)?.(result);
+    this.#uses.delete(use);
   }
 
   async call(name: string, args: unknown[]): Promise<unknown> {
@@ -106,6 +119,19 @@ export class Chat {
       this.#asks.set(ask, resolve);
       signal.addEventListener('abort', withdraw, { once: true });
       this.#emit({ type: 'ask', chat: this.#id, ask, tool, input, details });
+    });
+  }
+
+  #use(name: string, input: unknown, action: string | undefined, signal: AbortSignal): Promise<unknown> {
+    const use = randomUUID();
+    return new Promise((resolve) => {
+      this.#uses.set(use, resolve);
+      const withdraw = () => {
+        if (this.#uses.delete(use)) this.#emit({ type: 'use_closed', chat: this.#id, use });
+        resolve({ content: [], isError: true });
+      };
+      signal.addEventListener('abort', withdraw, { once: true });
+      this.#emit({ type: 'use', chat: this.#id, use, name, input, action });
     });
   }
 

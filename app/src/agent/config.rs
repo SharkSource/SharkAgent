@@ -43,6 +43,8 @@ pub struct Paths {
     pub bridge: PathBuf,
     /// O programa do Claude Code; sem isto, ele é procurado.
     pub program: Option<PathBuf>,
+    /// Há uma janela, e nela o Claude pode usar páginas; veja `browser`.
+    pub window: bool,
 }
 
 /// A pasta do usuário.
@@ -67,6 +69,7 @@ impl Paths {
             servers: servers_file(&providers),
             bridge: providers.with_file_name("bridge"),
             program: None,
+            window: false,
             library,
             conversations: providers.with_file_name("conversations"),
             sessions: providers.with_file_name("sessions.json"),

@@ -1,6 +1,6 @@
 //! O que uma conversa com o Claude emite, os pedidos de permissão em aberto e o aviso de parar.
 
-use crate::protocol::{Answer, Answers, Call, Catalog, HistoryEntry, Limit, Status, Task, Terms};
+use crate::protocol::{Answer, Answers, Call, Catalog, HistoryEntry, Limit, PageAsk, Status, Task, Terms};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -41,6 +41,11 @@ pub enum AgentEvent {
         denied: bool,
         /// O que o usuário respondeu, se eram perguntas.
         answers: Answers,
+    },
+    Page {
+        id: u64,
+        sites: Vec<String>,
+        ask: PageAsk,
     },
     TurnEnd {
         ok: bool,

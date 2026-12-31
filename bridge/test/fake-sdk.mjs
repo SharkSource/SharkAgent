@@ -64,6 +64,7 @@ export function query({ prompt, options }) {
   let closed = false;
   const closing = new Promise((done) => (stop = done)).then(() => (closed = true));
   let interrupt = () => {};
+  let interrupting = Promise.resolve();
 
   // O que sai: a resposta em andamento e, ao mesmo tempo, os avisos da fila e das tarefas.
   const out = [];
@@ -131,6 +132,46 @@ export function query({ prompt, options }) {
     }
     yield* text(!denied ? 'permitido' : `negado: ${answer.message}`);
     if (answer.updatedPermissions) yield* text(` ${JSON.stringify(answer.updatedPermissions)}`);
+  }
+
+  /** Usa uma ferramenta do app, pelo servidor MCP que a ponte oferece. */
+  async function* own(name, input, details) {
+    const id = randomUUID();
+    const full = `mcp__sharkagent__${name}`;
+    const use = { type: 'tool_use', id, name: full, input };
+    save('assistant', [use]);
+    yield { type: 'assistant', message: { content: [use] }, parent_tool_use_id: null };
+    const { signal } = new AbortController();
+    const allowed = await options.canUseTool(full, input, { signal, toolUseID: id, ...details });
+    if (allowed.behavior !== 'allow') return yield result(id, allowed.message, true);
+    const { answer, cancel } = await call(name, input, id);
+    const reply = await Promise.race([answer, interrupting]);
+    if (!reply) return cancel();
+    const { content, isError = false } = reply;
+    yield result(id, content, isError);
+    yield* text(content.map((part) => part.text ?? part.mimeType).join('\n'));
+  }
+
+  /** O lado do Claude Code no servidor da ponte. */
+  let served;
+  async function call(name, input, use) {
+    served ??= (async () => {
+      const answers = new Map();
+      const transport = { send: async ({ id, result }) => answers.get(id)?.(result) };
+      await options.mcpServers.sharkagent.instance.connect(transport);
+      let count = 0;
+      const request = (method, params) => {
+        const id = ++count;
+        const answer = new Promise((done) => answers.set(id, done));
+        transport.onmessage({ jsonrpc: '2.0', id, method, params });
+        const cancel = () => transport.onmessage({ method: 'notifications/cancelled', params: { requestId: id } });
+        return { answer, cancel };
+      };
+      await request('initialize', { protocolVersion: '2025-06-18' }).answer;
+      return request;
+    })();
+    const request = await served;
+    return request('tools/call', { name, arguments: input, _meta: { 'claudecode/toolUseId': use } });
   }
 
   function result(id, content, is_error = false, tool_use_result = undefined) {
@@ -223,6 +264,7 @@ export function query({ prompt, options }) {
     yield { type: 'system', subtype: 'init', model: state.model, permissionMode: mode, session_id };
     let stopped = false;
     const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
+    interrupting = interrupted.then(() => undefined);
     if (word === '/compact') {
       yield { type: 'system', subtype: 'status', status: 'compacting', session_id };
       yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual' }, session_id };
@@ -233,7 +275,13 @@ export function query({ prompt, options }) {
     } else if (/^[/@]/.test(word)) yield* text(message); // Uma skill: mostra o que chegou.
     else if (word === 'eco') yield* text(said);
     else if (word === 'conteudo') yield* text(JSON.stringify(content));
-    else if (word === 'skill') yield* tool('Skill', { skill: said });
+    else if (word === 'usa') {
+      // Uma por linha: `usa browser_open {"url":"…"}`.
+      for (const line of said.split('\n')) {
+        const [, name, input] = line.match(/^(\S+) ?(.*)$/);
+        if (!stopped) yield* own(name, JSON.parse(input || '{}'));
+      }
+    } else if (word === 'skill') yield* tool('Skill', { skill: said });
     else if (word === 'renova') {
       yield { type: 'system', subtype: 'commands_changed', commands: [{ name: 'nova', description: 'x' }], session_id };
       yield* text('renovado');

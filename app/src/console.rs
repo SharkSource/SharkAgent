@@ -288,6 +288,7 @@ impl Console {
             | Event::Task { .. }
             | Event::Reading { .. }
             | Event::Withdrawn { .. }
+            | Event::Page { .. }
             | Event::Exited => {}
         }
     }

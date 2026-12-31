@@ -6,7 +6,7 @@ use super::theme::{
 };
 use super::{Chat, Message};
 use crate::media::Place;
-use crate::state::Viewer;
+use crate::state::{Driver, Viewer};
 use crate::viewer::web::{Web, WebInput};
 use crate::viewer::{Look, Shown};
 use windows_reactor::*;
@@ -20,10 +20,10 @@ fn back(dark: bool) -> Color {
     }
 }
 
-/// `width` é infinita quando o painel ocupa a janela.
+/// `width` é infinita quando o painel ocupa a janela e ausente quando ele está escondido.
 pub fn view(
     viewer: &Viewer,
-    width: f64,
+    width: Option<f64>,
     dark: bool,
     palette: &Palette,
     context: &ViewContext<Chat>,
@@ -54,9 +54,15 @@ pub fn view(
             .message(reason);
         keyed("refused", notice)
     });
+    let hidden = width.is_none();
+    let width = width.unwrap_or(1.0);
     let full = width.is_infinite();
     let whole = viewer.cinema || (viewer.whole && viewer.problem.is_none());
     let header = header(viewer, full, palette, context);
+    let driver = driver(viewer, palette, context).map(|driver| keyed("driver", driver));
+    // Enquanto o Claude a usa, o mouse não chega à página: os dois mexeriam nela ao mesmo tempo.
+    let shield = (viewer.driver == Driver::Claude && viewer.problem.is_none())
+        .then(|| keyed("shield", Border::new().background(Color::transparent())));
     let sender = context.sender();
     let panel = Border::new()
         // Em tela inteira, por cima também da barra de título.
@@ -75,17 +81,54 @@ pub fn view(
         }))
         .content(
             Grid::new()
-                .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                .rows([
+                    GridLength::Auto,
+                    GridLength::Auto,
+                    GridLength::Auto,
+                    GridLength::STAR,
+                ])
                 .children((
                     Grid::new().keyed_children((!viewer.cinema).then(|| keyed("header", header))),
-                    Grid::new().grid_row(1).keyed_children(refused),
+                    Grid::new().grid_row(1).keyed_children(driver),
+                    Grid::new().grid_row(2).keyed_children(refused),
                     Grid::new()
-                        .grid_row(2)
+                        .grid_row(3)
                         .keyed_children([keyed(format!("content-{serial}"), content)]),
-                    Grid::new().grid_row(2).keyed_children(progress),
+                    Grid::new().grid_row(3).keyed_children(shield),
+                    Grid::new().grid_row(3).keyed_children(progress),
                 )),
         );
+    // Escondida, a página continua viva, e nada passa por cima da tela.
+    let panel = panel
+        .is_hit_test_visible(!hidden)
+        .opacity(if hidden { 0.0 } else { 1.0 });
     if full { panel } else { panel.width(width) }
+}
+
+/// Quem está usando a página do Claude, e o botão para trocar.
+fn driver(viewer: &Viewer, palette: &Palette, context: &ViewContext<Chat>) -> Option<Border> {
+    let (said, button, held) = match viewer.driver {
+        Driver::User => return None,
+        Driver::Claude => ("O Claude está usando esta página", "Assumir", true),
+        Driver::Taken => ("Você assumiu a página", "Devolver ao Claude", false),
+    };
+    let said = text(said, BODY, palette.primary).text_wrapping(TextWrapping::Wrap);
+    let row = Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .column_spacing(8.0)
+        .children((
+            icon(glyph::AGENT, palette.secondary).vertical_alignment(VerticalAlignment::Center),
+            said.vertical_alignment(VerticalAlignment::Center).grid_column(1),
+            Button::new()
+                .content(button)
+                .on_click(context.message(Message::HoldPage(held)))
+                .grid_column(2),
+        ));
+    let band = Border::new()
+        .background(palette.raised)
+        .padding(Thickness::new(16.0, 8.0, 8.0, 8.0))
+        .content(row);
+    Some(band)
 }
 
 fn header(viewer: &Viewer, full: bool, palette: &Palette, context: &ViewContext<Chat>) -> Border {
@@ -147,7 +190,7 @@ fn header(viewer: &Viewer, full: bool, palette: &Palette, context: &ViewContext<
 /// Como levar o conteúdo para fora do app: o navegador, o programa do Windows ou a pasta.
 fn way_out(viewer: &Viewer) -> Option<(&'static str, &'static str, Message)> {
     match &viewer.shown {
-        Shown::Site(_) => Some((
+        Shown::Site(_) | Shown::Browser { .. } => Some((
             glyph::OUTSIDE,
             "Abrir no navegador",
             Message::Browse(viewer.address.clone()),

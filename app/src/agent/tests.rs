@@ -7,8 +7,8 @@ use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
     Answer, Answers, Call, Catalog, Command, ConversationItem, Display, Event, FolderTrust, HistoryEntry,
-    ItemChange, LibraryChange, Mode, Offer, Origin, PLAN, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server,
-    ServerChange, Skill, Source, Task, TaskStage, Terms, Tune,
+    ItemChange, LibraryChange, Mode, Offer, Origin, PLAN, PageAsk, PageReply, PageState, PageTrouble, Pick,
+    Place, Plugin, QUESTIONS, ReviewItem, Server, ServerChange, Skill, Source, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -456,6 +456,7 @@ fn paths(root: &Path) -> Paths {
     // Nunca lê as skills reais.
     let mut paths = Paths::new(root.join("providers.json"), root.join("claude"));
     paths.program = Some("claude-de-mentira".into());
+    paths.window = true;
     paths
 }
 
@@ -2914,6 +2915,275 @@ async fn real_claude_respects_the_saved_rule() {
     let (here, there) = tokio::join!(terminal(&work_dir, &args), terminal(&other, &args));
     assert_eq!(here["permission_denials"], json!([]), "{here}");
     assert_ne!(there["permission_denials"], json!([]), "{there}");
+    fixture.close().await;
+}
+
+/// Uma janela de mentira, com uma página que tem um campo (10) e um botão (20).
+#[derive(Default)]
+struct FakePage {
+    address: String,
+    /// O nome do botão.
+    button: &'static str,
+    /// O que foi feito nela, pela função chamada.
+    done: Vec<String>,
+    away: bool,
+    held: bool,
+}
+
+impl FakePage {
+    fn answer(&mut self, sites: &[String], ask: &PageAsk) -> PageReply {
+        if self.away {
+            return Err(PageTrouble::Away);
+        }
+        if self.held {
+            return Err(PageTrouble::Held);
+        }
+        match ask {
+            PageAsk::Open(address) => {
+                assert!(
+                    super::browser::may_go(address, sites),
+                    "{address} não foi liberado"
+                );
+                self.address.clone_from(address);
+                Ok(Value::Null)
+            }
+            _ if self.address.is_empty() => Err(PageTrouble::Closed),
+            PageAsk::Look => Ok(json!(PageState {
+                address: self.address.clone(),
+                loading: false,
+                refused: None,
+            })),
+            PageAsk::Call { method, params } => {
+                let name = method.split('.').next_back().unwrap();
+                self.done.push(name.to_owned());
+                Ok(match name {
+                    "getFrameTree" => json!({ "frameTree": { "frame": { "id": "f", "loaderId": "d" } } }),
+                    "createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                    "resolveNode" => json!({ "object": { "objectId": params["backendNodeId"].to_string() } }),
+                    "getFullAXTree" => {
+                        let usable = json!([{ "name": "focusable", "value": { "value": true } }]);
+                        json!({ "nodes": [
+                            { "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2", "3"] },
+                            { "nodeId": "2", "role": { "value": "textbox" }, "name": { "value": "Nome" },
+                              "backendDOMNodeId": 10, "properties": usable },
+                            { "nodeId": "3", "role": { "value": "button" }, "name": { "value": self.button },
+                              "backendDOMNodeId": 20, "properties": usable },
+                        ]})
+                    }
+                    "callFunctionOn" if params["arguments"] != json!([]) => {
+                        json!({ "result": { "value": { "done": false } } })
+                    }
+                    "callFunctionOn" => {
+                        let typed = params["objectId"] == "10";
+                        json!({ "result": { "value": {
+                            "name": if typed { "Nome" } else { self.button }, "typed": typed,
+                            "kind": if typed { "text" } else { "button" }, "submits": !typed,
+                            "fields": [["Nome", "Ana"], ["Nome", "Lima"]], "spot": { "x": 5, "y": 6 },
+                        } } })
+                    }
+                    "captureScreenshot" => json!({ "data": "Zm90bw==" }),
+                    _ => json!({}),
+                })
+            }
+        }
+    }
+
+    fn did(&mut self, what: &str) -> usize {
+        let count = self.done.iter().filter(|done| *done == what).count();
+        self.done.clear();
+        count
+    }
+}
+
+impl Fixture {
+    /// Envia o que o Claude deve fazer no navegador e responde pela janela. `answers` são as
+    /// respostas aos pedidos de permissão, na ordem. Devolve a resposta e os pedidos.
+    async fn use_page(
+        &mut self,
+        page: &mut FakePage,
+        steps: &str,
+        answers: &[Answer],
+    ) -> (String, Vec<Asked>) {
+        self.seen.clear();
+        self.say(&format!("usa {steps}"));
+        self.watch_page(page, answers).await
+    }
+
+    async fn watch_page(&mut self, page: &mut FakePage, answers: &[Answer]) -> (String, Vec<Asked>) {
+        let session_id = self.session.clone();
+        let (mut answers, mut asked) = (answers.iter(), Vec::new());
+        loop {
+            let event = self.until(|event| Some(event.clone())).await;
+            match event {
+                Event::Page { id, sites, ask, .. } => {
+                    let reply = page.answer(&sites, &ask);
+                    // O usuário volta depois da primeira vez.
+                    page.away = false;
+                    self.send(Command::PageReply {
+                        session_id: session_id.clone(),
+                        id,
+                        reply,
+                    });
+                }
+                Event::PermissionRequest { id, input, terms, .. } => {
+                    asked.push((input, terms));
+                    self.send(Command::PermissionResponse {
+                        session_id: session_id.clone(),
+                        id,
+                        answer: answers.next().expect("um pedido a mais").clone(),
+                    });
+                }
+                Event::TurnEnd { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(answers.len(), 0, "faltou um pedido: {:#?}", self.seen);
+        (self.texts().concat(), asked)
+    }
+}
+
+type Asked = (Value, crate::protocol::Terms);
+
+#[tokio::test]
+async fn a_new_site_asks_and_a_local_one_does_not() {
+    let mut fixture = Fixture::started().await;
+    let page = &mut FakePage::default();
+    let open = |address: &str| format!("browser_open {{\"url\":\"{address}\"}}");
+    let (said, asked) = fixture.use_page(page, &open("localhost:3000"), &[]).await;
+    assert!(
+        said.contains("[10]") && said.contains("http://localhost:3000/"),
+        "{said}"
+    );
+    assert!(asked.is_empty());
+
+    // Uma vez vale só para a ação; na seguinte, pergunta-se de novo.
+    let steps = open("https://x.dev/a") + "\nbrowser_read";
+    let session = Answer::Always(Place::Session);
+    let (said, asked) = fixture.use_page(page, &steps, &[Answer::Allow, session]).await;
+    assert!(said.contains("https://x.dev/a"));
+    assert_eq!(asked[0].0, json!({ "url": "https://x.dev/a" }));
+    assert_eq!(asked[1].1.always.as_ref().unwrap().sites, ["x.dev"]);
+    let steps = open("https://www.x.dev/b") + "\nbrowser_read\nbrowser_picture\nbrowser_back";
+    let (said, asked) = fixture.use_page(page, &steps, &[]).await;
+    assert!(asked.is_empty() && said.contains("image/jpeg"), "{said}");
+
+    let (_, asked) = fixture
+        .use_page(
+            page,
+            &open("https://x.dev.evil.com"),
+            &[Answer::Deny("não".into())],
+        )
+        .await;
+    assert_eq!(asked[0].1.always.as_ref().unwrap().sites, ["x.dev.evil.com"]);
+    assert_eq!(page.address, "https://www.x.dev/b");
+    let Some(HistoryEntry::Tool(call)) = fixture
+        .history()
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| matches!(e, HistoryEntry::Tool(_)))
+    else {
+        panic!("sem a ação");
+    };
+    assert!(call.denied, "a ação negada nunca aparece como feita");
+}
+
+#[tokio::test]
+async fn sending_a_form_always_asks_and_shows_what_goes() {
+    let mut fixture = Fixture::started().await;
+    let page = &mut FakePage {
+        button: "Enviar pedido",
+        ..FakePage::default()
+    };
+    let open = "browser_open {\"url\":\"http://localhost:3000\"}\n";
+    let click = "browser_click {\"ref\":20,\"element\":\"Voltar\"}";
+    let write = "browser_write {\"ref\":10,\"element\":\"Nome\",\"text\":\"Ana\"}\n";
+    let steps = format!("{open}{write}{click}");
+    let (_, asked) = fixture
+        .use_page(page, &steps, &[Answer::Deny(String::new())])
+        .await;
+    // O nome é o do botão de verdade, e não o que o Claude disse.
+    assert_eq!(asked[0].0["element"], "Enviar pedido");
+    assert_eq!(asked[0].0["campo Nome"], "Ana");
+    assert_eq!(asked[0].0["campo Nome*"], "Lima");
+    assert!(asked[0].1.always.is_none());
+    assert_eq!(page.did("dispatchMouseEvent"), 0);
+
+    // Nem "Permitir sempre" vale para a próxima vez.
+    let session = Answer::Always(Place::Session);
+    fixture.use_page(page, click, &[session]).await;
+    assert_eq!(page.did("dispatchMouseEvent"), 3);
+    let enter = "browser_write {\"ref\":10,\"element\":\"Nome\",\"text\":\"Ana\",\"enter\":true}";
+    fixture.use_page(page, enter, &[Answer::Allow]).await;
+    assert_eq!(page.did("dispatchKeyEvent"), 2);
+
+    page.button = "Ver mais";
+    // Um número que não veio na última leitura não é usado.
+    let steps = "browser_click {\"ref\":99,\"element\":\"x\"}";
+    let (said, _) = fixture.use_page(page, steps, &[]).await;
+    assert!(said.contains("não vale mais"), "{said}");
+}
+
+#[tokio::test]
+async fn the_page_waits_for_the_user_and_obeys_them() {
+    let mut fixture = Fixture::started().await;
+    let page = &mut FakePage {
+        away: true,
+        ..FakePage::default()
+    };
+    let open = "browser_open {\"url\":\"http://localhost:3000\"}";
+    let (said, _) = fixture.use_page(page, open, &[]).await;
+    assert!(said.contains("[10]"), "{said}");
+
+    let hold = |held| Command::HoldPage {
+        session_id: fixture.session.clone(),
+        held,
+    };
+    let (take, give) = (hold(true), hold(false));
+    fixture.send(take);
+    let (said, _) = fixture.use_page(page, "browser_read", &[]).await;
+    assert!(said.contains("assumiu"), "{said}");
+    assert!(
+        !fixture
+            .seen
+            .iter()
+            .any(|event| matches!(event, Event::Page { .. }))
+    );
+    fixture.send(give);
+    let (said, _) = fixture.use_page(page, "browser_read", &[]).await;
+    assert!(said.contains("[10]"), "{said}");
+
+    // Interromper a resposta fecha o pedido e não deixa nada para depois.
+    fixture.seen.clear();
+    fixture.say("usa browser_open {\"url\":\"https://x.dev\"}");
+    let asked = |event: &Event| matches!(event, Event::PermissionRequest { .. }).then_some(());
+    fixture.until(asked).await;
+    fixture.send(Command::Interrupt {
+        session_id: fixture.session.clone(),
+    });
+    assert!(!fixture.turn_end().await);
+    let closed = |event: &Event| matches!(event, Event::PermissionClosed { denied: true, .. });
+    assert!(fixture.seen.iter().any(closed));
+    assert_eq!(page.address, "http://localhost:3000/");
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_uses_the_browser() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    let page = &mut FakePage {
+        button: "Enviar pedido",
+        ..FakePage::default()
+    };
+    fixture.say(
+        "Use só as ferramentas browser_* do servidor sharkagent (procure-as com ToolSearch, se preciso). Abra \
+         http://localhost:3000, escreva Ana no campo Nome e clique no botão Enviar pedido. Depois diga só: pronto.",
+    );
+    let (said, asked) = fixture.watch_page(page, &[Answer::Allow]).await;
+    assert!(said.to_lowercase().contains("pronto"), "{said}");
+    assert_eq!(asked[0].0["element"], "Enviar pedido");
+    assert_eq!(page.did("dispatchMouseEvent"), 3);
     fixture.close().await;
 }
 

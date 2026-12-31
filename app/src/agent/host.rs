@@ -353,6 +353,20 @@ pub async fn serve(
                     session.agent().interrupt();
                 }
             }
+            Some(Command::PageReply {
+                session_id,
+                id,
+                reply,
+            }) => {
+                if let Some(session) = find(&live, &session_id) {
+                    session.agent().page_reply(id, reply);
+                }
+            }
+            Some(Command::HoldPage { session_id, held }) => {
+                if let Some(session) = find(&live, &session_id) {
+                    session.agent().hold_page(held);
+                }
+            }
             Some(Command::StopTask { session_id, id }) => {
                 if let Some(session) = find(&live, &session_id) {
                     session.agent().stop_task(&id);
@@ -684,6 +698,8 @@ impl Host {
             | Command::ListFiles { .. }
             | Command::PermissionResponse { .. }
             | Command::UserMessage { .. }
+            | Command::PageReply { .. }
+            | Command::HoldPage { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
         }
     }
@@ -1340,6 +1356,12 @@ fn forward(session: &Arc<Session>, event: AgentEvent, outlet: &Outlet, jobs: &mp
                 denied,
             }
         }
+        AgentEvent::Page { id, sites, ask } => Event::Page {
+            session_id,
+            id,
+            sites,
+            ask,
+        },
         AgentEvent::Error(message) => {
             entries.push(HistoryEntry::Error {
                 text: message.clone(),

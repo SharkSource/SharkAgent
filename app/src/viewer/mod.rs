@@ -62,6 +62,11 @@ pub enum Shown {
         text: String,
     },
     Site(String),
+    /// A página que o Claude usa, aberta por esta conversa.
+    Browser {
+        session_id: String,
+        address: String,
+    },
 }
 
 /// Linguagens que o Visor desenha.
@@ -79,18 +84,22 @@ impl Shown {
                 "Diagrama".to_owned()
             }
             Self::Drawing { .. } => "Fórmula".to_owned(),
-            Self::Site(address) => address.clone(),
+            Self::Site(address) | Self::Browser { address, .. } => address.clone(),
         }
     }
 
     pub fn is_site(&self) -> bool {
-        matches!(self, Self::Site(_))
+        matches!(self, Self::Site(_) | Self::Browser { .. })
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(self, Self::Browser { .. })
     }
 
     /// Onde a navegação começa.
     fn start(&self) -> String {
         match self {
-            Self::Site(address) => address.clone(),
+            Self::Site(address) | Self::Browser { address, .. } => address.clone(),
             Self::File { found, .. } if found.kind == Kind::Page => {
                 format!("{PAGE}{}", encode(&found.name()))
             }
@@ -115,7 +124,9 @@ impl Shown {
     fn allows(&self, address: &str) -> bool {
         let page = address.split('#').next().unwrap_or_default();
         match self {
-            Self::Site(_) => crate::markdown::is_site(address) || address == "about:blank",
+            Self::Site(_) | Self::Browser { .. } => {
+                crate::markdown::is_site(address) || address == "about:blank"
+            }
             Self::File { found, .. } if found.kind == Kind::Page => page.starts_with(PAGE),
             _ => page == self.start().split('#').next().unwrap_or_default(),
         }
@@ -208,7 +219,7 @@ fn page(shown: &Shown, look: Look) -> String {
         Shown::File { found, .. } => (file(found), ""),
         Shown::Code { language, text } => (code(text, language), ""),
         Shown::Drawing { language, text } => drawing(language, text),
-        Shown::Site(_) => (String::new(), ""),
+        Shown::Site(_) | Shown::Browser { .. } => (String::new(), ""),
     };
     format!(
         "<!DOCTYPE html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><title>{}</title>\
