@@ -6,6 +6,7 @@ use super::{Commands, Dictation, Draft, Link, State};
 use crate::action::{self, Action, Icon, Stage};
 use crate::agent::paths::is_remote;
 use crate::agent::{now, uuid};
+use crate::content;
 use crate::protocol::{
     Answers, Call, Command, ConversationItem, Display, HistoryEntry, ItemChange, PLAN, QUESTIONS, RETRYING,
     Status, Task, TaskStage, Terms, keep_answers, opens_helper,
@@ -279,6 +280,30 @@ impl Conversation {
             .collect();
         let hidden = parts.len().saturating_sub(SHOWN * (self.earlier + 1));
         (parts.split_off(hidden), hidden)
+    }
+
+    /// Os arquivos que o Claude gravou e as imagens que leu para chegar à resposta da posição
+    /// informada, menos os de texto, que já aparecem nas ações.
+    pub fn made(&self, index: usize) -> Vec<String> {
+        let before = self.entries[..index].iter().rev();
+        let turn = before.take_while(|entry| !matches!(entry, Entry::User { .. }));
+        let mut made: Vec<String> = Vec::new();
+        for entry in turn {
+            let Entry::Tool(step) = entry else { continue };
+            let Some(file) = step.action.file.as_ref().filter(|_| step.stage == Stage::Done) else {
+                continue;
+            };
+            let kind = content::kind_of(Path::new(file));
+            let counts = match step.action.icon {
+                Icon::Read => kind == content::Kind::Image,
+                _ => kind != content::Kind::Unknown,
+            };
+            if counts && !made.contains(file) {
+                made.push(file.clone());
+            }
+        }
+        made.reverse();
+        made
     }
 
     fn step_mut(&mut self, id: &str) -> Option<&mut Step> {

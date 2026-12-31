@@ -129,7 +129,8 @@ app/src/agent/
 
 - Um arquivo local chega por um endereço interno, que só alcança o que foi aberto. Nada de `file://`.
 - Conteúdo local (HTML do Claude, diagrama, PDF) abre sem rede: todo pedido para fora é recusado. Uma página não consegue mandar o que leu.
-- Imagem da internet nunca carrega sozinha: o endereço pode levar dados da conversa, e baixá-la avisa ao site. O cartão tem **Carregar imagem**.
+- Imagem da internet nunca carrega sozinha: o endereço pode levar dados da conversa, e baixá-la avisa ao site. O cartão tem **Carregar imagem**, que a baixa do site mostrado, sem seguir para outro, e só aceita uma imagem.
+- Vídeo e áudio só tocam na conversa se o começo do arquivo for de mídia: uma lista de endereços com nome de vídeo levaria à rede.
 - Link abre em um perfil só do Visor, sem as contas do navegador. O endereço inteiro fica à vista. Downloads, janelas novas, câmera, microfone e localização são recusados.
 - Só um Visor vivo por vez, criado no primeiro uso e encerrado ao fechar o painel.
 - Caminho de rede (`\\servidor\…`) não é aberto nem consultado: a regra de `paths::is_remote` vale aqui.
@@ -189,6 +190,15 @@ Testado em um programa à parte, com três visores na mesma janela:
   - O fundo precisa ser posto como transparente.
   - 1.800 trechos em 1.200 linhas levaram 0,12 s na versão de depuração. Falta escolher como separar as palavras de cada linguagem, sem crate novo.
 - Diagramas e fórmulas precisam de duas bibliotecas de JavaScript no pacote (Mermaid e KaTeX), aprovadas em 30/12/2026.
+
+Na construção:
+
+- O WebRTC mandava pacotes UDP mesmo com a rede recusada e com `webrtc 'block'` na CSP. Só `--webrtc-ip-handling-policy=disable_non_proxied_udp` o fecha.
+- A pasta de dados, os argumentos e o fundo do WebView2 só entram por variáveis de ambiente. Trocá-las entre um Visor e outro funciona, e o perfil é conferido antes de abrir a página.
+- Sem a `Microsoft.Web.WebView2.Core.dll`, o controle não abre nem avisa. O App Runtime 2.x instalado não a traz. O app espera 15 segundos e diz o que falta.
+- Os processos do Visor saem cerca de 2 segundos depois de ele fechar.
+- O `Hyperlink` do WinUI aceita ficar sem endereço e ganhar um `Click`: é assim que um link avisa o app.
+- O WinUI 3 retirou o botão de tela inteira do tocador. `IsFullWindow` muda o valor, mas não o tamanho, e `SetMediaPlayer` com um arquivo em uso derruba o app. A tela inteira abre um segundo tocador e copia o ponto, o volume e o estado.
 
 ## Descobertas para a etapa 5 (30/12/2026)
 

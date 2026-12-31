@@ -251,6 +251,8 @@ pub async fn serve(
 
     loop {
         let command = tokio::select! {
+            // O que o usuário pediu antes de fechar o app ainda vale.
+            biased;
             command = commands.recv() => command,
             () = shutdown.notified() => None,
         };

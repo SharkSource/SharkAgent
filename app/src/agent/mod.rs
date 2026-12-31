@@ -12,7 +12,7 @@ mod events;
 mod export;
 mod files;
 mod host;
-mod http;
+pub mod http;
 mod incoming;
 mod library;
 pub mod log;

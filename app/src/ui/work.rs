@@ -124,6 +124,8 @@ pub struct HelperCard {
 #[derive(Clone, PartialEq)]
 pub struct HelperInput {
     pub helper: Rc<Helper>,
+    /// A pasta da conversa.
+    pub work_dir: String,
     pub task: Option<Task>,
     /// A resposta continua, e ele pode ainda não ter terminado.
     pub live: bool,
@@ -296,13 +298,13 @@ impl Component for HelperCard {
             .keyed_children(top);
         let mut parts = vec![keyed("top", top)];
         if open {
-            parts.push(keyed("body", body(helper, running, palette)));
+            parts.push(keyed("body", body(helper, &input.work_dir, running, palette)));
         }
         card().content(StackPanel::new().keyed_children(parts)).into()
     }
 }
 
-fn body(helper: &Helper, running: bool, palette: &Palette) -> Border {
+fn body(helper: &Helper, work_dir: &str, running: bool, palette: &Palette) -> Border {
     let mut parts = Vec::new();
     if !helper.inside.is_empty() {
         let steps = helper.inside.iter();
@@ -315,13 +317,8 @@ fn body(helper: &Helper, running: bool, palette: &Palette) -> Border {
     }
     let report = helper.report(running);
     if !report.is_empty() {
-        let report = View::component::<Answer>(AnswerInput {
-            text: report.to_owned(),
-            palette: *palette,
-            finished: None,
-            voice: None,
-            on_listen: Callback::new(|()| {}),
-        });
+        let report = AnswerInput::quiet(report.to_owned(), work_dir.to_owned(), *palette);
+        let report = View::component::<Answer>(report);
         parts.push(keyed("report", report));
     }
     if parts.is_empty() {

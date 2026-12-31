@@ -80,6 +80,8 @@ Regras para todas as etapas:
 - **Escolhas do usuário (30/12/2026):** painel ao lado da conversa, com botão para ocupar a janela; miniaturas e cartões baixos na conversa; código com linhas que quebram, recolhido quando longo, e números de linha só no Visor. O crate `windows-webview`, o Mermaid e o KaTeX estão aprovados.
 - **Conferir:** abrir cada tipo da tabela Conteúdo. Uma página de teste não alcança a rede. Um link não vê as contas do navegador. Fechar o Visor encerra os processos dele. Repetir na máquina windows-2022.
 - **Pronto:** nada que a conversa mostra exige outro programa, menos os tipos listados em F24.
+- **Mudança pedida pelo usuário (30/12/2026):** imagem, vídeo e áudio aparecem na conversa, com opção de expandir para a tela inteira; PDF e sites ficam no painel lateral. Substitui as miniaturas e os cartões de vídeo e áudio.
+- **Situação:** feita em 30/12/2026. Conferido na janela, nos dois temas: cada tipo da tabela Conteúdo, o arquivo que não abre, a falta do WebView2 e uma conversa de 3.000 mensagens. Uma página de teste não alcançou o servidor local por nenhum dos caminhos tentados (`fetch`, imagem, WebSocket, `sendBeacon`, `iframe`, WebRTC, janela nova e navegação). Falta a máquina windows-2022, que só roda pelo GitHub Actions.
 
 ## Etapa 6C — Navegador usado pelo Claude
 

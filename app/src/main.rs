@@ -11,16 +11,26 @@ mod caret;
 mod clipboard;
 mod console;
 #[cfg(windows)]
+mod content;
+#[cfg(windows)]
 mod dictation;
 mod diff;
+#[cfg(windows)]
+mod dress;
 #[cfg(windows)]
 mod font;
 #[cfg(windows)]
 mod hearing;
 #[cfg(windows)]
+mod highlight;
+#[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+mod links;
+#[cfg(windows)]
 mod markdown;
+#[cfg(windows)]
+mod media;
 #[cfg(windows)]
 mod menus;
 #[cfg(windows)]
@@ -29,6 +39,8 @@ mod onnx;
 mod paste;
 #[cfg(windows)]
 mod picker;
+#[cfg(windows)]
+mod picture;
 mod protocol;
 mod settings;
 #[cfg(windows)]
@@ -39,6 +51,8 @@ mod terminal;
 mod ui;
 #[cfg(windows)]
 mod update;
+#[cfg(windows)]
+mod viewer;
 #[cfg(windows)]
 mod voice;
 #[cfg(windows)]

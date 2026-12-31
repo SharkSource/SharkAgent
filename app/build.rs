@@ -8,6 +8,7 @@ const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 /// O mesmo número usado em `src/icon.rs`.
 const ICON_ID: u16 = 1;
+const VIEWER: &str = "Microsoft.Web.WebView2.Core.dll";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -18,6 +19,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SHARKAGENT_PACKAGE");
     if env::var_os("SHARKAGENT_PACKAGE").is_some() {
         windows_reactor_setup::as_self_contained();
+    } else if copy_viewer().is_none() {
+        println!(
+            "cargo:warning=o Visor não vai abrir: compile uma vez com SHARKAGENT_PACKAGE=1 para baixar a {VIEWER}"
+        );
     }
     // O windows-reactor usa esta biblioteca, que só existe no Windows 11, para achar o App Runtime
     // instalado. Carregada só na hora do uso, ela não impede o app empacotado de abrir no 10.
@@ -27,6 +32,39 @@ fn main() {
     let file = Path::new(&env::var("OUT_DIR").expect("OUT_DIR")).join("shark.res");
     fs::write(&file, resources(&icon)).expect("shark.res");
     println!("cargo:rustc-link-arg-bins={}", file.display());
+}
+
+/// O controle do Visor precisa desta biblioteca ao lado do executável, e o App Runtime instalado não
+/// a tem. O `windows-reactor-setup` a baixa ao empacotar e a guarda; daqui ela só é copiada.
+fn copy_viewer() -> Option<()> {
+    let cache = Path::new(&env::var("LOCALAPPDATA").ok()?).join("windows-reactor-setup/temp/v1");
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").ok()?.as_str() {
+        "aarch64" => "win-arm64",
+        _ => "win-x64",
+    };
+    let mut packages: Vec<_> = fs::read_dir(cache)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    packages.sort();
+    let inside = Path::new(arch).join("native_uap").join(VIEWER);
+    let library = packages
+        .iter()
+        .rev()
+        .map(|package| package.join(&inside))
+        .find(|file| file.is_file())?;
+    // OUT_DIR é `target/<perfil>/build/…`.
+    let out = env::var("OUT_DIR").ok()?;
+    let target = Path::new(&out)
+        .ancestors()
+        .find(|folder| folder.ends_with("build"))?
+        .parent()?;
+    let copy = target.join(VIEWER);
+    if fs::read(&copy).ok() != Some(fs::read(&library).ok()?) {
+        fs::copy(library, copy).ok()?;
+    }
+    Some(())
 }
 
 /// No .ico, cada imagem é descrita por 16 bytes que terminam com a posição dela no

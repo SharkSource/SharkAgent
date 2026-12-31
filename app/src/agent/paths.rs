@@ -70,6 +70,41 @@ pub fn resolve(work_dir: &Path, input: &str, providers: &Path) -> Result<PathBuf
     Ok(path)
 }
 
+/// O caminho real de um arquivo citado por outra pessoa ou pelo agente, sem nunca perguntar nada à
+/// rede: os links do caminho são seguidos um a um, e um que leve para fora do computador encerra a
+/// procura. Dentro de um projeto que já está na rede, vale o que estiver nele.
+pub fn local(work_dir: &Path, input: &str) -> Option<PathBuf> {
+    let mut path = absolute(work_dir, input).ok()?;
+    let home = is_remote(work_dir).then_some(work_dir);
+    for _ in 0..MAX_LINKS {
+        if is_remote(&path) && !home.is_some_and(|home| path.starts_with(home)) {
+            return None;
+        }
+        let Some((link, target)) = first_link(&path) else {
+            return Some(path);
+        };
+        let rest = path.strip_prefix(&link).ok()?.to_owned();
+        path = std::path::absolute(link.parent()?.join(without_prefix(target))).ok()?;
+        if !rest.as_os_str().is_empty() {
+            path.push(rest);
+        }
+    }
+    None
+}
+
+const MAX_LINKS: usize = 32;
+
+/// O primeiro link do caminho e para onde ele leva.
+fn first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut steps: Vec<_> = path.ancestors().collect();
+    steps.reverse();
+    steps.into_iter().find_map(|step| {
+        let about = std::fs::symlink_metadata(step).ok()?;
+        let target = about.is_symlink().then(|| std::fs::read_link(step))?;
+        Some((step.to_owned(), target.ok()?))
+    })
+}
+
 /// Caminho real, resolvendo links mesmo quando o final ainda não existe.
 pub fn canonical(path: &Path) -> Result<PathBuf> {
     let mut missing: Vec<OsString> = Vec::new();
@@ -131,6 +166,28 @@ mod tests {
             assert!(is_remote(Path::new(path)), "{path}");
         }
         assert!(!is_remote(Path::new("a.txt")) && !is_remote(Path::new(r"C:\a.txt")));
+    }
+
+    #[test]
+    fn follows_links_only_inside_this_computer() {
+        let folder = std::env::temp_dir().join(format!("sharkagent-links-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("real")).unwrap();
+        std::fs::write(folder.join("real").join("a.txt"), "a").unwrap();
+        let junction = |name: &str, target: &str| {
+            let link = folder.join(name);
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/j"])
+                .args([link.as_path(), Path::new(target)])
+                .output();
+            assert!(made.unwrap().status.success(), "{name}");
+        };
+        junction("perto", folder.join("real").to_str().unwrap());
+        let real = local(&folder, "perto/a.txt").unwrap();
+        assert_eq!(key(&real), key(&folder.join("real").join("a.txt")));
+        assert_eq!(local(&folder, r"\\192.0.2.1\pasta\a.txt"), None);
+        assert_eq!(local(&folder, "a.txt:oculto"), None);
+        std::fs::remove_dir(folder.join("perto")).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

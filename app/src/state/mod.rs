@@ -12,6 +12,7 @@ mod speech;
 mod tabs;
 #[cfg(test)]
 mod tests;
+mod viewer;
 
 use crate::adding::Adding;
 use crate::agent::servers::ServerForm;
@@ -33,6 +34,7 @@ pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
 pub use extensions::{Check, ImportForm, size_label};
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use speech::{Dictation, Reading, Talk};
+pub use viewer::Viewer;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
@@ -200,6 +202,9 @@ pub struct State {
     pub talk: Option<Talk>,
     /// Conversa interrompida pela voz: ao parar, recebe a mensagem que está na caixa.
     cut: Option<String>,
+    pub viewer: Option<Viewer>,
+    /// Quantos conteúdos o Visor já abriu.
+    viewed: u64,
 }
 
 pub type Commands = Vec<Command>;
@@ -251,6 +256,8 @@ impl State {
             dictating_on: Page::New,
             talk: None,
             cut: None,
+            viewer: None,
+            viewed: 0,
         }
     }
 
@@ -305,6 +312,7 @@ impl State {
             self.reading = None;
             self.cancel_dictation();
             self.talk = None;
+            self.viewer = None;
         }
         let has_tab = matches!(page, Page::New | Page::Conversation(_));
         if has_tab && !self.tabs.contains(&page) {

@@ -1,8 +1,8 @@
 //! Conversa nova e conversa em andamento.
 
-use super::adding::size;
 use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice};
 use super::decision;
+use super::files::{Files, FilesInput, file_glyph};
 use super::sidebar;
 use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
@@ -11,6 +11,7 @@ use super::theme::{
 use super::work::{self, FullStep, FullStepInput, HelperCard, HelperInput, Thought, ThoughtInput};
 use super::{Chat, Message, library};
 use crate::agent::paths::is_remote;
+use crate::content::{self, size};
 use crate::diff::{Block, Kind};
 use crate::protocol::{Display, EFFORTS};
 use crate::state::{
@@ -214,6 +215,7 @@ fn history(
     context: &ViewContext<Chat>,
 ) -> ScrollView {
     let display = conversation.item.display;
+    let work_dir = &conversation.item.work_dir;
     let (parts, hidden) = conversation.parts();
     let mut views = Vec::new();
     if hidden > 0 {
@@ -230,7 +232,7 @@ fn history(
                 said: Some(said),
                 stage,
                 ..
-            }) => decision::said(said, *stage, palette),
+            }) => decision::said(said, *stage, work_dir, palette),
             Entry::Tool(_) if display == Display::Full => {
                 let steps = chunk.iter().enumerate().filter_map(|(index, entry)| match entry {
                     Entry::Tool(step) => Some(keyed(
@@ -262,11 +264,18 @@ fn history(
                 .padding(Thickness::xy(12.0, 8.0))
                 .margin(Thickness::new(96.0, 8.0, 0.0, 8.0))
                 .horizontal_alignment(HorizontalAlignment::Right)
-                .content(said(text, files, palette))
+                .content(said(text, files, work_dir, palette))
                 .into(),
             // Componente próprio: só a resposta que mudou é interpretada de novo.
             Entry::Agent(content) => View::component::<Answer>(AnswerInput {
                 text: content.clone(),
+                work_dir: work_dir.clone(),
+                live: last && conversation.busy,
+                made: if conversation.ends_turn(index) {
+                    conversation.made(index)
+                } else {
+                    Vec::new()
+                },
                 palette: *palette,
                 finished: conversation.ends_turn(index).then_some(if last {
                     conversation.item.updated_at
@@ -293,6 +302,7 @@ fn history(
                 let stop = task.map(|task| task.id.clone()).unwrap_or_default();
                 View::component::<HelperCard>(HelperInput {
                     helper: Rc::clone(helper),
+                    work_dir: work_dir.clone(),
                     task: task.cloned(),
                     live: conversation.busy,
                     open: display == Display::Full,
@@ -345,25 +355,19 @@ fn history(
 }
 
 /// Mensagem do usuário: os anexos e, embaixo, o texto.
-fn said(text: &str, files: &[String], palette: &Palette) -> StackPanel {
-    let file = |file: &String| {
-        let name = labeled(file_glyph(file), folder_name(file), palette.secondary);
-        keyed(file.as_str(), name.tooltip(file))
-    };
+fn said(text: &str, files: &[String], work_dir: &str, palette: &Palette) -> StackPanel {
+    let files = (!files.is_empty()).then(|| {
+        let files = FilesInput {
+            work_dir: work_dir.to_owned(),
+            files: files.to_vec(),
+            palette: *palette,
+        };
+        keyed("files", View::component::<Files>(files))
+    });
     let text = (!text.is_empty()).then(|| keyed("text", prose(text, BODY, palette.primary)));
     StackPanel::new()
-        .spacing(4.0)
-        .keyed_children(files.iter().map(file).chain(text))
-}
-
-fn file_glyph(file: &str) -> &'static str {
-    let extension = Path::new(file).extension().map(|e| e.to_ascii_lowercase());
-    let images = ["png", "jpg", "jpeg", "gif", "webp"];
-    if extension.is_some_and(|extension| images.iter().any(|image| extension == *image)) {
-        glyph::PICTURE
-    } else {
-        glyph::READ
-    }
+        .spacing(8.0)
+        .keyed_children(files.into_iter().chain(text))
 }
 
 pub fn change_block(block: &Block, palette: &Palette) -> Border {
@@ -565,7 +569,10 @@ fn attachments(
             .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
             .column_spacing(12.0)
             .children((
-                icon(file_glyph(&file.path), palette.secondary),
+                icon(
+                    file_glyph(content::kind_of(Path::new(&file.path))),
+                    palette.secondary,
+                ),
                 StackPanel::new()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
@@ -650,7 +657,7 @@ fn choice_list(
             let sign = match choice.kind {
                 ChoiceKind::Folder => Some(glyph::FOLDER),
                 ChoiceKind::Agent => Some(glyph::AGENT),
-                ChoiceKind::File => Some(file_glyph(&choice.title)),
+                ChoiceKind::File => Some(file_glyph(content::kind_of(Path::new(&choice.title)))),
                 ChoiceKind::Option | ChoiceKind::Command => None,
             };
             let sign = sign.map(|sign| {

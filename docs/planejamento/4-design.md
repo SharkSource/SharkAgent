@@ -71,7 +71,7 @@ O usuário ainda pode trocar a letra do texto e a do código.
 | **Raciocínio** | Linha com seta, como a das ações | "Pensou por 12 segundos". Fechado no modo Resumido e aberto nos outros, em texto secundário |
 | **Menu de comandos** | `Border` com cor de menu | Nome com a origem ao lado, em texto pequeno, e a descrição embaixo. Arquivos, pastas e agentes ficam em uma linha, com ícone |
 | **Painel lateral** | Coluna à direita | Título, botão de fechar e conteúdo com rolagem própria |
-| **Visor** | `WebView2` no painel lateral | Em cima: nome ou endereço, ocupar a janela, abrir fora e fechar. `Esc` fecha |
+| **Visor** | `WebView2` no painel lateral | Em cima: nome ou endereço, ocupar a janela, abrir fora e fechar. `Esc` fecha. Imagem, vídeo e áudio ficam na conversa (até 480 px de largura) e vão para a tela inteira |
 | **Cartão de arquivo** | `Border` com cor de cartão | Ícone do tipo, ou miniatura; nome e tamanho em uma linha |
 | **Lista de arquivos alterados** | `ListView` | Nome, pasta em texto secundário, linhas a mais e a menos |
 | **Item de verificação** | Linha do Primeiro uso | Ícone de situação, frase e um botão |

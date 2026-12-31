@@ -104,12 +104,12 @@ O plano formatado fica na conversa. No lugar da caixa, um cartão pergunta se é
 | Texto | Títulos, listas, tarefas, citações, negrito, itálico e riscado | Seleciona |
 | Código | Cartão com a linguagem e **Copiar**; longo, começa recolhido | Visor, com cores e números de linha |
 | Tabela | Tabela, com rolagem para o lado se for larga | Seleciona |
-| Imagem anexada, lida ou criada | Miniatura | Visor, com zoom |
-| Vídeo e áudio | Cartão com nome, tamanho e botão de tocar | Toca no Visor |
+| Imagem anexada, lida ou criada | A própria imagem, com botão de expandir | Tela inteira, com zoom |
+| Vídeo e áudio | O tocador, com o nome, o tamanho e botão de expandir | Tela inteira, de onde está |
 | PDF e página HTML | Cartão com nome e tamanho | Visor |
 | Diagrama e fórmula | O código, com **Ver desenho** | Visor |
 | Link | Texto do link e o site de destino | Visor, com **Abrir no navegador** |
-| Imagem da internet | Cartão com o site e **Carregar imagem** | Visor |
+| Imagem da internet | Cartão com o site e **Carregar imagem**, que a mostra ali mesmo | Tela inteira, com zoom |
 | Arquivo de texto do projeto | Nome clicável | Visor, só leitura |
 | Word, Excel, PowerPoint, compactado | Cartão com nome e tamanho | **Abrir no Windows** ou **Mostrar na pasta** |
 | Programa ou script | Cartão com nome e tamanho | O script abre como texto; o programa só tem **Mostrar na pasta** |

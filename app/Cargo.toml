@@ -21,6 +21,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 # Interface WinUI 3 (só compila no Windows)
 [target.'cfg(windows)'.dependencies]
 windows-reactor = "0.101"
+# O Visor: páginas, vídeos, PDF e links dentro do app, com o WebView2 do Windows
+windows-webview = { version = "0.101", default-features = false, features = ["reactor"] }
 # Leitura das respostas em voz alta
 cpal = "0.18"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "directml"] }

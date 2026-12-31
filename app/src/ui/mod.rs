@@ -5,6 +5,7 @@ mod adding;
 mod answer;
 mod chat;
 mod decision;
+mod files;
 mod header;
 mod library;
 mod message;
@@ -13,6 +14,7 @@ mod sidebar;
 mod speech;
 mod tabs;
 mod theme;
+mod viewer;
 mod work;
 
 use crate::agent::config::{self, Paths};
@@ -275,8 +277,11 @@ impl Component for Chat {
             },
         };
         chat.listen(context);
+        let sender = context.sender();
+        crate::links::listen(move |target| _ = sender.send(Message::Follow(target)));
         _ = context.run_window(|window| {
             crate::icon::set(window.as_raw());
+            crate::media::meet(window.as_raw().cast());
             Message::WindowReady(window.as_raw() as isize)
         });
         chat
@@ -285,6 +290,8 @@ impl Component for Chat {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         let shown = self.shown();
         let page = self.state.page.clone();
+        let viewing = self.state.viewer.as_ref().map(|viewer| viewer.serial);
+        let whole_screen = self.state.is_whole_screen();
         let strip = (self.width, self.pane_width());
         let reading = reading_key(&self.state);
         let dictation = self.state.dictation;
@@ -475,6 +482,18 @@ impl Component for Chat {
         } else if self.speakers_timer.is_none() {
             self.speakers_timer = Some(context.set_timeout(Duration::ZERO, Message::FindSpeakers));
         }
+        if viewing != self.state.viewer.as_ref().map(|viewer| viewer.serial) {
+            crate::media::bring_back();
+        }
+        if whole_screen != self.state.is_whole_screen() {
+            crate::media::fill_screen(!whole_screen);
+        }
+        if viewing.is_some() && self.state.viewer.is_none() {
+            crate::viewer::web::forget();
+            if self.state.has_box() {
+                self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
+            }
+        }
         self.follow_reading(reading, context);
         self.follow_dictation(dictation, context);
         self.follow_talk(talking, context);
@@ -613,6 +632,14 @@ impl Component for Chat {
                     .keyed_children([keyed(page_key.as_str(), body)]),
             ));
 
+        let beside = self.viewer_width();
+        let content = content.margin(Thickness::new(
+            0.0,
+            0.0,
+            beside.filter(|width| width.is_finite()).unwrap_or_default(),
+            0.0,
+        ));
+
         // Em qualquer ponto da conversa, e não só sobre a caixa.
         let content = if matches!(state.page, Page::New | Page::Conversation(_)) && state.has_box() {
             let copy = DragDropAction::new(DragDropOperation::Copy).caption("Anexar");
@@ -630,6 +657,13 @@ impl Component for Chat {
         let shortcut =
             |key, message| KeyAccelerator::new(key, AcceleratorModifiers::Control, context.message(message));
         let sender = context.sender();
+        // Quem usa o Esc primeiro é o que está mais perto do usuário.
+        let can_close = state.viewer.is_some()
+            && state.mention.is_none()
+            && state.dictation == Dictation::Off
+            && state.talk.is_none()
+            && state.dialog.is_none()
+            && deciding(state).is_none();
         // Só o `Border` oferece as teclas antes de elas chegarem ao campo com o foco.
         let body = Border::new()
             .grid_row(1)
@@ -642,6 +676,7 @@ impl Component for Chat {
                     VirtualKey::TAB if control => Message::NextTab(back),
                     // O windows-reactor não tem o O entre os atalhos.
                     VirtualKey::O if control && !back => Message::NextDisplay,
+                    VirtualKey::ESCAPE if can_close => Message::CloseViewer,
                     _ => return false,
                 };
                 sender.send(message)
@@ -661,6 +696,10 @@ impl Component for Chat {
                 )
                 .content(content),
             );
+        let viewer = state.viewer.as_ref().zip(beside);
+        let viewer = viewer.map(|(viewer, width)| {
+            viewer::view(viewer, width, self.scheme != ColorScheme::Light, palette, context)
+        });
         Grid::new()
             .key_accelerators(KeyAccelerators::new([
                 shortcut(AcceleratorKey::N, Message::NewChat),
@@ -668,31 +707,36 @@ impl Component for Chat {
                 shortcut(AcceleratorKey::R, Message::Dictate),
             ]))
             .rows([GridLength::Auto, GridLength::STAR])
-            .keyed_children([
-                keyed(
-                    "title",
-                    TitleBar::new()
-                        .preferred_height(WindowTitleBarHeight::Tall)
-                        .is_pane_toggle_button_visible(false)
-                        .margin(Thickness::new(
-                            0.0,
-                            0.0,
-                            tabs::nudge(state, self.pane_width()),
-                            0.0,
-                        ))
-                        .left_header(tabs::view(
-                            state,
-                            palette,
-                            self.width,
-                            self.pane_width(),
-                            self.hovered_tab.as_ref(),
-                            &self.refs.tabs,
-                            context,
-                        )),
-                ),
-                // Os controles só leem a letra ao nascer: trocá-la refaz a tela.
-                keyed(format!("body:{}:{}", theme::family(), theme::code_family()), body),
-            ])
+            .keyed_children(
+                [
+                    keyed(
+                        "title",
+                        TitleBar::new()
+                            .preferred_height(WindowTitleBarHeight::Tall)
+                            .is_pane_toggle_button_visible(false)
+                            .margin(Thickness::new(
+                                0.0,
+                                0.0,
+                                tabs::nudge(state, self.pane_width()),
+                                0.0,
+                            ))
+                            .left_header(tabs::view(
+                                state,
+                                palette,
+                                self.width,
+                                self.pane_width(),
+                                self.hovered_tab.as_ref(),
+                                &self.refs.tabs,
+                                context,
+                            )),
+                    ),
+                    // Os controles só leem a letra ao nascer: trocá-la refaz a tela.
+                    keyed(format!("body:{}:{}", theme::family(), theme::code_family()), body),
+                ]
+                .into_iter()
+                // Por cima do corpo: assim ele muda de tamanho sem recomeçar o vídeo.
+                .chain(viewer.map(|viewer| keyed("viewer", viewer))),
+            )
             .content_dialog(settings::dialog(state.dialog.as_ref(), palette, context))
     }
 }

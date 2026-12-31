@@ -17,7 +17,12 @@ impl Chat {
 
     /// Largura da página, sem as margens.
     pub(super) fn page_width(&self) -> f64 {
-        (self.width - self.pane_width() - 2.0 * MARGIN).max(0.0)
+        let viewer = self.viewer_width().filter(|width| width.is_finite());
+        (self.width - self.pane_width() - viewer.unwrap_or_default() - 2.0 * MARGIN).max(0.0)
+    }
+
+    pub(super) fn viewer_width(&self) -> Option<f64> {
+        self.state.viewer_width(self.width - self.pane_width())
     }
 
     /// O que a lateral ocupa, sem contar quando ela abre por cima da página.

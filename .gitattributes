@@ -1,0 +1,2 @@
+# Copiados do npm como vieram; a soma deles está em app/src/viewer/mod.rs
+app/assets/viewer/*.min.js -text -diff

@@ -69,7 +69,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 |---|---|
 | `bridge\` | O código da ponte, que o app grava, e o SDK baixado em `sdk-<versão>\`, conferido pela soma |
 | `voice\`, `dictation\`, `update\` | Continuam iguais |
-| `viewer\` | Perfil do Visor: cache e cookies das páginas abertas nele. Separado do Edge; Ajustes › Geral tem "Limpar dados do Visor" |
+| `viewer\` | Dados do Visor: `web` (cache e cookies dos sites abertos nele), `local` (perfil sem rede, do conteúdo do computador) e `images` (imagens da internet que o usuário carregou). Separado do Edge; Ajustes › Geral tem "Limpar dados do Visor" |
 | `sharkagent.log` | Diagnóstico, sem conteúdo de conversa nem chaves |
 | `backup-1.x\` | Cópia feita antes da migração |
 

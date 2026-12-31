@@ -7,6 +7,7 @@ use super::theme::{
 };
 use super::{Chat, Message};
 use crate::adding::{Adding, Busy, Step};
+use crate::content::size;
 use crate::diff::Kind;
 use crate::protocol::{Offer, ReviewFile, ReviewItem};
 use std::rc::Rc;
@@ -179,14 +180,6 @@ fn count(count: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{count} {many}")
-    }
-}
-
-pub(super) fn size(bytes: u64) -> String {
-    match bytes {
-        0..1000 => format!("{bytes} B"),
-        1000..1_000_000 => format!("{} KB", bytes / 1000),
-        _ => format!("{},{} MB", bytes / 1_000_000, bytes % 1_000_000 / 100_000),
     }
 }
 
@@ -380,16 +373,4 @@ fn file_row(
         rows.push(keyed("content", content));
     }
     StackPanel::new().spacing(4.0).keyed_children(rows)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::size;
-
-    #[test]
-    fn sizes_are_short() {
-        assert_eq!(size(512), "512 B");
-        assert_eq!(size(38_400), "38 KB");
-        assert_eq!(size(1_250_000), "1,2 MB");
-    }
 }

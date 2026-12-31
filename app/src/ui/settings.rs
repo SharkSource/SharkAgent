@@ -209,6 +209,20 @@ pub fn view(
             unasked,
         ),
     ));
+    rows.push(keyed("viewer", group("Visor", 24.0)));
+    let clear = Button::new()
+        .content("Limpar")
+        .automation_name("Limpar dados do Visor")
+        .on_click(context.message(Message::ClearViewer));
+    rows.push(keyed(
+        "clear-viewer",
+        setting(
+            palette,
+            "Limpar dados do Visor",
+            "Apaga o que os sites abertos nele guardaram, como cookies e cópias de páginas. O navegador não muda",
+            clear,
+        ),
+    ));
     rows.push(keyed("version", group("Versão", 24.0)));
     let alone = switch(
         "Atualizar sozinho",

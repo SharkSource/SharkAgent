@@ -2,12 +2,10 @@
 //! não deixa mudar isso: aqui o menu é ajustado quando o botão recebe o foco, o que
 //! acontece antes de ele abrir.
 
-use crate::winrt::{Com, Get, Guid, Object, created, factory};
+use crate::winrt::{Com, Get, Guid, Handler, Object, Table, created, factory};
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 
-const UNKNOWN: Guid = Guid::new(0x00000000_0000_0000_c000_000000000046);
-const AGILE: Guid = Guid::new(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
 const FOCUS_STATICS: Guid = Guid::new(0xe73dce04_e23a_5fb3_96ab_7df04c51dff2);
 /// O de `EventHandler<GettingFocusEventArgs>`, calculado pela regra do WinRT.
 const FOCUS_HANDLER: Guid = Guid::new(0x19b68d80_e219_5e3f_ac5b_6766fe4188ca);
@@ -30,7 +28,6 @@ const WATCH: usize = 11;
 const UNWATCH: usize = 12;
 
 const BOTTOM_EDGE_ALIGNED_LEFT: i32 = 7;
-const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
 
 type AddHandler = unsafe extern "system" fn(Object, Object, *mut i64) -> i32;
 type Watch = unsafe extern "system" fn(Object, Object, Object, *mut i64) -> i32;
@@ -39,45 +36,8 @@ type SetNumber = unsafe extern "system" fn(Object, i32) -> i32;
 type Act = unsafe extern "system" fn(Object) -> i32;
 type SetBool = unsafe extern "system" fn(Object, u8) -> i32;
 
-#[repr(C)]
-struct Table {
-    query: unsafe extern "system" fn(Object, *const Guid, *mut Object) -> i32,
-    add: unsafe extern "system" fn(Object) -> u32,
-    release: unsafe extern "system" fn(Object) -> u32,
-    invoke: unsafe extern "system" fn(Object, Object, Object) -> i32,
-}
-
-/// Quem recebe um aviso do WinUI. Os dois daqui são fixos, então não contam referências.
-#[repr(C)]
-struct Handler {
-    table: &'static Table,
-    id: Guid,
-}
-
-impl Handler {
-    fn object(&'static self) -> Object {
-        std::ptr::from_ref(self).cast_mut().cast()
-    }
-}
-
-static FOCUSING: Handler = Handler {
-    table: &Table {
-        query,
-        add: count,
-        release: count,
-        invoke: focusing,
-    },
-    id: FOCUS_HANDLER,
-};
-static CHANGED: Handler = Handler {
-    table: &Table {
-        query,
-        add: count,
-        release: count,
-        invoke: changed,
-    },
-    id: CHANGE_HANDLER,
-};
+static FOCUSING: Handler = Handler::new(FOCUS_HANDLER, &Table::new(focusing));
+static CHANGED: Handler = Handler::new(CHANGE_HANDLER, &Table::new(changed));
 
 thread_local! {
     /// O último botão focado e o registro do aviso nele. Ao fechar o app a referência
@@ -108,23 +68,6 @@ pub fn open_below() -> Result<(), i32> {
     if result < 0 { Err(result) } else { Ok(()) }
 }
 
-/// # Safety
-/// Só para o WinUI, que entrega um `Handler` e endereços válidos.
-unsafe extern "system" fn query(this: Object, id: *const Guid, out: *mut Object) -> i32 {
-    // SAFETY: garantido por quem chama.
-    unsafe {
-        let known = [UNKNOWN, AGILE, (*this.cast::<Handler>()).id].contains(&*id);
-        *out = if known { this } else { std::ptr::null_mut() };
-        if known { 0 } else { NO_INTERFACE }
-    }
-}
-
-/// # Safety
-/// Não usa o endereço.
-unsafe extern "system" fn count(_: Object) -> u32 {
-    1
-}
-
 // Uma falha nos dois avisos só deixa o menu do lado que o WinUI escolheria.
 
 /// # Safety
@@ -135,6 +78,7 @@ unsafe extern "system" fn focusing(_: Object, _: Object, event: Object) -> i32 {
     // SAFETY: os argumentos chegam como IGettingFocusEventArgs.
     let element = created(|out| unsafe { event.method::<Get>(NEW_ELEMENT)(event.0, out) });
     _ = element.and_then(|element| {
+        crate::dress::meet(&element);
         let button = element.query(&BUTTON)?;
         // Um botão sem menu agora pode ganhar um enquanto está focado.
         _ = place(&button);

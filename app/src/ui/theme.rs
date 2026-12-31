@@ -121,6 +121,12 @@ pub struct Palette {
     pub caution: Color,
 }
 
+impl Palette {
+    pub fn is_dark(&self) -> bool {
+        self.field == DARK.field
+    }
+}
+
 const DARK: Palette = Palette {
     layer: Color::argb(0x4c, 0x3a, 0x3a, 0x3a),
     raised: Color::argb(0x0f, 0xff, 0xff, 0xff),
@@ -198,6 +204,12 @@ pub mod glyph {
     pub const KEY: &str = "\u{E8D7}";
     pub const BOLT: &str = "\u{E945}";
     pub const WARNING: &str = "\u{E7BA}";
+    pub const VIDEO: &str = "\u{E714}";
+    pub const PDF: &str = "\u{EA90}";
+    pub const PROGRAM: &str = "\u{E7B8}";
+    pub const OUTSIDE: &str = "\u{E8A7}";
+    pub const MAXIMIZE: &str = "\u{E740}";
+    pub const RESTORE: &str = "\u{E73F}";
     /// "Aceitar", com a lista.
     pub const DONE_ALL: &str = "\u{E8FB}";
     pub const RADIO_OFF: &str = "\u{ECCA}";

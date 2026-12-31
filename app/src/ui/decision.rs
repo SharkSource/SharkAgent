@@ -443,7 +443,7 @@ fn questions(
 }
 
 /// O que fica na conversa: o plano inteiro ou as perguntas com as respostas.
-pub fn said(said: &Said, stage: Stage, palette: &Palette) -> View {
+pub fn said(said: &Said, stage: Stage, work_dir: &str, palette: &Palette) -> View {
     let (title, body): (&str, View) = match said {
         Said::Plan(plan) => {
             let title = match stage {
@@ -451,13 +451,7 @@ pub fn said(said: &Said, stage: Stage, palette: &Palette) -> View {
                 Stage::Done => "Plano aprovado",
                 Stage::Denied | Stage::Failed => "Plano não aprovado",
             };
-            let plan = AnswerInput {
-                text: plan.clone(),
-                palette: *palette,
-                finished: None,
-                voice: None,
-                on_listen: Callback::new(|()| {}),
-            };
+            let plan = AnswerInput::quiet(plan.clone(), work_dir.to_owned(), *palette);
             (title, View::component::<Answer>(plan))
         }
         Said::Questions(questions) => {

@@ -15,6 +15,8 @@ DirectML.dll, Microsoft Corporation, termos do pacote Microsoft.AI.DirectML
   https://www.nuget.org/packages/Microsoft.AI.DirectML
 Windows App Runtime e WinUI 3, Microsoft Corporation, termos do Windows App SDK
   https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Runtime
+Microsoft.Web.WebView2.Core.dll, Microsoft Corporation, termos do pacote Microsoft.Web.WebView2
+  https://www.nuget.org/packages/Microsoft.Web.WebView2
 Bibliotecas do Visual C++, Microsoft Corporation, termos de redistribuição do Visual Studio
   https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
 
@@ -63,6 +65,10 @@ fn main() {
 
     let mut result =
         format!("O SharkAgent inclui os componentes abaixo, cada um sob a sua licença.\n\n{OTHERS}");
+    for name in ["mermaid", "katex"] {
+        let file = PathBuf::from(format!("assets/viewer/{name}-LICENSE.txt"));
+        texts.entry(read(&file)).or_default().push(name.to_owned());
+    }
     if !without.is_empty() {
         let list = without.join("\n");
         result += &format!("\nCrates que não trazem o texto da licença:\n{list}\n");

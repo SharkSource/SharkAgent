@@ -74,6 +74,13 @@ app/src/
 ├── action.rs         traduz chamadas de ferramenta: verbo, alvo, alteração
 ├── diff.rs           comparação linha a linha
 ├── markdown.rs       leitura das respostas
+├── content.rs        o que é cada arquivo citado e quem pode mostrá-lo
+├── highlight.rs      cores do código
+├── links.rs          cliques em endereços, arquivos e códigos da conversa
+├── viewer/           o Visor: as páginas que ele mostra e o WebView2, com o que é recusado
+├── media.rs          vídeo e áudio na conversa e a tela inteira
+├── picture.rs        busca uma imagem da internet, a pedido
+├── dress.rs          links, cores e riscado, que o windows-reactor não sabe pedir ao WinUI
 ├── update.rs         atualização do app pelo GitHub
 ├── settings.rs       tema, letras, lateral, abas, voz e últimas escolhas
 ├── picker.rs         seletor de pastas e arquivos do Windows
@@ -91,6 +98,7 @@ app/src/
 - Windows com o Windows App Runtime 2.x, que só a versão empacotada leva junto
 - Rust com a toolchain MSVC
 - Claude Code 2.1.261 ou mais novo, com login feito (`claude auth login`) ou uma chave de API
+- O Visor precisa da `Microsoft.Web.WebView2.Core.dll` ao lado do executável. Se o `cargo` avisar que ela falta, compile uma vez com `SHARKAGENT_PACKAGE=1`, que a baixa
 - Node 24 no PATH. O Agent SDK é baixado do npm no primeiro uso, para `%APPDATA%\SharkAgent\bridge`
 
 ## Rodando
@@ -247,6 +255,23 @@ Uma imagem copiada, como uma captura de tela, é gravada em `%APPDATA%\SharkAgen
 limite. As que têm mais de 30 dias são apagadas quando você cola outra.
 
 O `providers.json` e o `mcp.json` são recusados, porque contêm chaves.
+
+## Ver o conteúdo
+
+O que a conversa mostra abre dentro do app:
+
+- **Imagem, vídeo e áudio** aparecem na própria conversa, e um botão os leva para a **tela inteira**; `Esc` volta. O vídeo continua de onde está.
+- **PDF, página HTML, arquivo de texto e link** abrem no **Visor**, um painel ao lado da conversa que também pode ocupar a janela. O nome de um arquivo citado na resposta é um link, e o código mostra as linhas numeradas.
+- **Diagrama (Mermaid) e fórmula (LaTeX)** têm **Ver desenho** no cartão do código.
+- **Word, Excel, PowerPoint e arquivos compactados** têm um botão para abrir no programa do Windows. Um programa nunca é executado por um clique: o app só mostra a pasta dele.
+
+O conteúdo do computador abre sem rede: uma página HTML não manda nada para fora sozinha, e um link dela só é seguido com um clique seu. Uma imagem da
+internet só é buscada quando você pede em **Carregar imagem**. Os sites abrem em um perfil à parte, sem as contas do
+seu navegador, e não baixam arquivos nem usam câmera, microfone ou localização. Os dados deles ficam em
+`%APPDATA%\SharkAgent\viewer`, e **Ajustes › Geral › Limpar dados do Visor** os apaga.
+
+O Visor usa o WebView2, que já vem no Windows 11 e na maioria dos Windows 10. Sem ele, o app diz o que falta, e
+imagens, vídeos e áudios continuam na conversa.
 
 ## Voz
 

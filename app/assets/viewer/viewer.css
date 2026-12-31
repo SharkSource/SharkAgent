@@ -1,0 +1,20 @@
+:root { color-scheme: dark; --back: #202020; --text: #fff; --soft: #ffffffc5; --line: #ffffff15; --raised: #ffffff0f; --word: #7cc4ff; --string: #8fd694; --number: #f2b880; }
+.claro { color-scheme: light; --back: #f3f3f3; --text: #000000e4; --soft: #0000009e; --line: #0000000f; --raised: #00000009; --word: #0550ae; --string: #0f7b0f; --number: #953800; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--back); color: var(--text); font: 14px/20px "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+.codigo { margin: 0; padding: 8px 16px 24px 0; font: 14px/20px var(--letra), "Cascadia Mono", Consolas, monospace; tab-size: 4; counter-reset: linha; }
+.codigo div { position: relative; min-height: 20px; padding-left: calc(var(--casas) * 1ch + 32px); white-space: pre-wrap; overflow-wrap: anywhere; counter-increment: linha; }
+.codigo div::before { content: counter(linha); position: absolute; left: 0; width: calc(var(--casas) * 1ch + 16px); text-align: right; color: var(--soft); }
+.codigo .aqui { background: var(--raised); }
+.p { color: var(--word); } .t { color: var(--string); } .n { color: var(--number); } .c { color: var(--soft); }
+.nota { margin: 0; padding: 8px 16px; color: var(--soft); border-bottom: 1px solid var(--line); }
+.centro { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.centro img, .centro video { max-width: 100%; max-height: calc(100vh - 32px); }
+.centro img { cursor: zoom-in; }
+.centro audio { width: 100%; max-width: 480px; }
+.centro.inteira { display: block; }
+.centro.inteira img { max-width: none; max-height: none; cursor: zoom-out; }
+#desenho svg { max-width: 100%; height: auto; }
+#desenho math { font-size: 24px; }
+#falha { max-width: 640px; }

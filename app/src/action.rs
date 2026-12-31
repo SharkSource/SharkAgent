@@ -36,6 +36,8 @@ pub struct Action {
     pub verb: String,
     /// Em uma linha; caminhos dentro da pasta de trabalho ficam relativos.
     pub target: String,
+    /// O arquivo lido, gravado ou editado, com o caminho completo.
+    pub file: Option<String>,
     /// Linhas alteradas, quando a ferramenta mexe em texto.
     pub change: Vec<Block>,
     /// Comando completo, quando a ferramenta executa um.
@@ -189,6 +191,10 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
             .find_map(|key| take(&mut fields, key)),
         None => take(&mut fields, key),
     };
+    let file = full
+        .as_ref()
+        .filter(|_| matches!(icon, Icon::Read | Icon::Create | Icon::Edit))
+        .map(|path| Path::new(work_dir).join(path).to_string_lossy().into_owned());
     let full = match full {
         Some(path) if key.ends_with("path") => relative(&path, work_dir),
         // O Claude vê as skills da biblioteca como sendo de um plugin chamado "shark".
@@ -215,6 +221,7 @@ pub fn describe(name: &str, input: &Value, work_dir: &str) -> Action {
         icon,
         verb: verb.to_owned(),
         target,
+        file,
         change: change.unwrap_or_default(),
         command,
         details: limit

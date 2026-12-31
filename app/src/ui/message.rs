@@ -1,15 +1,20 @@
 //! O que acontece na janela e as mudanças que não pedem nada ao agente.
 
-use super::{Chat, LAYOUT_DELAY, NARROW, SPEAKERS_PACE, settings, tabs, theme};
+use super::{Chat, LAYOUT_DELAY, NARROW, SPEAKERS_PACE, files, settings, tabs, theme};
 use crate::adding::Step;
 use crate::agent::attach;
 use crate::agent::config::Paths;
 use crate::agent::servers::ServerForm;
+use crate::content::Found;
 use crate::dictation::Heard;
+use crate::links::{self, Target};
+use crate::markdown::is_site;
 use crate::protocol::{Event, ItemChange, LibraryChange, Mode, Place};
 use crate::settings::Theme;
-use crate::state::{Dialog, Dictation, File, Page, ProjectChange, Reply, Talk, Target};
+use crate::state::{self, Dialog, Dictation, File, Page, ProjectChange, Reply, Talk};
 use crate::update;
+use crate::viewer::Shown;
+use crate::viewer::web::{self, Happening};
 use crate::voice::{Speaker, speakers};
 use windows_reactor::*;
 
@@ -108,7 +113,7 @@ pub(super) enum Message {
     Change(String, ItemChange),
     ChangeProject(String, ProjectChange),
     AskDeleteProject(String),
-    AskSection(Target),
+    AskSection(state::Target),
     PickMove(String),
     Fork(String),
     /// Leva a conversa ao terminal ou a traz de volta.
@@ -121,7 +126,7 @@ pub(super) enum Message {
     Trust(bool),
     DismissDone,
     PickMoveOver(isize, String),
-    AskRename(Target),
+    AskRename(state::Target),
     AskDelete(String),
     /// Abre o campo da chave de API.
     EditKey,
@@ -201,6 +206,23 @@ pub(super) enum Message {
     ChooseImport(bool, usize, bool),
     Refresh,
     ScrollToEnd,
+    /// Um link, um arquivo ou um trecho clicado na conversa.
+    Follow(Target),
+    /// O arquivo que se queria ver foi achado, ou não.
+    Look(Result<Shown, String>),
+    /// O que aconteceu no Visor do número informado.
+    Viewer(u64, Happening),
+    WidenViewer,
+    ReloadViewer,
+    CloseViewer,
+    /// Abre o endereço no navegador do Windows.
+    Browse(String),
+    /// Abre o arquivo no programa do Windows.
+    Launch(Found),
+    /// Mostra o arquivo na pasta dele.
+    Reveal(String),
+    ClearViewer,
+    ViewerCleared(Result<(), String>),
 }
 
 /// Separa os arquivos que podem ser anexados.
@@ -510,6 +532,50 @@ impl Chat {
                     .act(move |state| _ = news.clone().complete(Message::Updated(state)));
             }
             Message::Updated(state) => self.update = state,
+            Message::Follow(Target::Content(shown)) => state.show_in_viewer(shown),
+            Message::Follow(Target::Address(address)) => match links::read_file(&address) {
+                Some((file, line)) => {
+                    let work_dir = state
+                        .current()
+                        .map_or(&state.work_dir, |current| &current.item.work_dir);
+                    let work_dir = work_dir.clone();
+                    _ = context.spawn_background(move |_| {
+                        Message::Look(match files::find(&work_dir, &file) {
+                            Some(found) => Ok(Shown::File { found, line }),
+                            None => Err(format!(
+                                "Não foi possível abrir {file}: ele não existe mais, está na rede ou contém chaves"
+                            )),
+                        })
+                    });
+                }
+                None if is_site(&address) => state.show_in_viewer(Shown::Site(address)),
+                None => {}
+            },
+            Message::Look(Ok(shown)) => state.show_in_viewer(shown),
+            Message::Look(Err(reason)) => state.error = Some(reason),
+            Message::Viewer(serial, happening) => {
+                if let Some(address) = state.viewer_event(serial, happening) {
+                    state.show_in_viewer(Shown::Site(address));
+                }
+            }
+            Message::WidenViewer => state.widen_viewer(),
+            Message::ReloadViewer => state.reload_viewer(),
+            Message::CloseViewer => state.close_viewer(),
+            Message::Browse(address) if is_site(&address) => update::open(&address),
+            Message::Launch(found) => files::launch(&found),
+            Message::Reveal(path) => files::reveal(&path),
+            Message::ClearViewer => {
+                state.close_viewer();
+                _ = context.spawn_background(|_| {
+                    Message::ViewerCleared(web::clear().map_err(|error| error.to_string()))
+                });
+            }
+            Message::ViewerCleared(result) => match result {
+                Ok(()) => state.done = Some("Dados do Visor apagados".to_owned()),
+                Err(error) => {
+                    state.error = Some(format!("Não foi possível apagar os dados do Visor: {error}"));
+                }
+            },
             Message::Theme(Some(index)) => {
                 let theme = [Theme::System, Theme::Light, Theme::Dark][index.min(2)];
                 self.change_settings(|settings| settings.theme = theme);

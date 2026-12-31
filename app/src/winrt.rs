@@ -23,6 +23,10 @@ impl Guid {
     }
 }
 
+pub const UNKNOWN: Guid = Guid::new(0x00000000_0000_0000_c000_000000000046);
+pub const AGILE: Guid = Guid::new(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
+pub const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
+
 /// Posições comuns a todas as interfaces, que ocupam as seis primeiras.
 const QUERY: usize = 0;
 const RELEASE: usize = 2;
@@ -32,6 +36,27 @@ unsafe extern "system" {
     fn RoGetActivationFactory(class: Object, id: *const Guid, factory: *mut Object) -> i32;
     fn WindowsCreateString(text: *const u16, length: u32, string: *mut Object) -> i32;
     fn WindowsDeleteString(string: Object) -> i32;
+    fn WindowsGetStringRawBuffer(string: Object, length: *mut u32) -> *const u16;
+}
+
+type Tick = unsafe extern "system" fn(Object, u32, usize, u32);
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SetTimer(window: Object, id: usize, time: u32, tick: Tick) -> usize;
+    fn KillTimer(window: Object, id: usize) -> i32;
+}
+
+/// Chama `tick` nesta mesma thread, pela fila de mensagens da janela, a cada `time` milésimos, até
+/// `cancel`. Devolve o número do relógio.
+pub fn repeat(time: u32, tick: Tick) -> usize {
+    // SAFETY: sem uma janela, o relógio é só desta thread, e `tick` nunca some.
+    unsafe { SetTimer(null_mut(), 0, time, tick) }
+}
+
+pub fn cancel(timer: usize) {
+    // SAFETY: um número que não existe mais é ignorado.
+    unsafe { KillTimer(null_mut(), timer) };
 }
 
 /// Um objeto do Windows, liberado ao sair de uso.
@@ -74,6 +99,18 @@ impl Text {
         let result = unsafe { WindowsCreateString(wide.as_ptr(), wide.len() as u32, &mut string) };
         if result < 0 { Err(result) } else { Ok(Self(string)) }
     }
+
+    pub fn read(&self) -> String {
+        let mut length = 0;
+        // SAFETY: o texto vale enquanto `self` existir; um vazio é nulo e tem tamanho zero.
+        unsafe {
+            let start = WindowsGetStringRawBuffer(self.0, &mut length);
+            if length == 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(start, length as usize))
+        }
+    }
 }
 
 impl Drop for Text {
@@ -97,4 +134,63 @@ pub fn factory(class: &str, id: &Guid) -> Result<Com, i32> {
     let class = Text::new(class)?;
     // SAFETY: os três endereços valem durante a chamada.
     created(|out| unsafe { RoGetActivationFactory(class.0, id, out) })
+}
+
+pub fn check(result: i32) -> Result<(), i32> {
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+type Invoke = unsafe extern "system" fn(Object, Object, Object) -> i32;
+
+#[repr(C)]
+pub struct Table {
+    query: unsafe extern "system" fn(Object, *const Guid, *mut Object) -> i32,
+    add: unsafe extern "system" fn(Object) -> u32,
+    release: unsafe extern "system" fn(Object) -> u32,
+    invoke: Invoke,
+}
+
+impl Table {
+    pub const fn new(invoke: Invoke) -> Self {
+        Self {
+            query,
+            add: count,
+            release: count,
+            invoke,
+        }
+    }
+}
+
+/// Quem recebe um aviso do WinUI. Só para os que são fixos: não conta referências.
+#[repr(C)]
+pub struct Handler {
+    table: &'static Table,
+    id: Guid,
+}
+
+impl Handler {
+    pub const fn new(id: Guid, table: &'static Table) -> Self {
+        Self { table, id }
+    }
+
+    pub fn object(&'static self) -> Object {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+/// # Safety
+/// Só para o WinUI, que entrega um `Handler` e endereços válidos.
+unsafe extern "system" fn query(this: Object, id: *const Guid, out: *mut Object) -> i32 {
+    // SAFETY: garantido por quem chama.
+    unsafe {
+        let known = [UNKNOWN, AGILE, (*this.cast::<Handler>()).id].contains(&*id);
+        *out = if known { this } else { null_mut() };
+        if known { 0 } else { NO_INTERFACE }
+    }
+}
+
+/// # Safety
+/// Não usa o endereço.
+unsafe extern "system" fn count(_: Object) -> u32 {
+    1
 }

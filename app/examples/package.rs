@@ -17,11 +17,12 @@ const VISUAL_CPP: [&str; 4] = [
     "vcruntime140.dll",
     "vcruntime140_1.dll",
 ];
-const NEEDED: [&str; 5] = [
+const NEEDED: [&str; 6] = [
     "SharkAgent.exe",
     "DirectML.dll",
     "Microsoft.WindowsAppRuntime.dll",
     "Microsoft.ui.xaml.dll",
+    "Microsoft.Web.WebView2.Core.dll",
     "resources.pri",
 ];
 /// Pastas do cargo, que não são do programa.

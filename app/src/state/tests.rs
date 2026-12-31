@@ -1764,3 +1764,30 @@ fn each_conversation_has_its_display() {
     state.show(Page::Settings);
     assert_eq!(state.next_display(), []);
 }
+
+#[test]
+fn the_answer_ends_with_what_was_made_for_it() {
+    let mut state = started();
+    let asked = |text: &str| Entry::User {
+        text: text.into(),
+        files: Vec::new(),
+    };
+    let act = |id: &str, name: &str, file: &str| tool(id, name, json!({ "file_path": file }));
+    let current = state.current_mut().unwrap();
+    current.entries = vec![asked("antes")];
+    state.event(act("0", "Write", r"C:\loja\velho.png"));
+    state.current_mut().unwrap().entries.push(asked("agora"));
+    for (id, name, file) in [
+        ("1", "Read", r"C:\loja\foto.jpg"),
+        ("2", "Read", r"C:\loja\nota.pdf"),
+        ("3", "Write", r"C:\loja\vendas.html"),
+        ("4", "Write", r"C:\loja\src\a.ts"),
+        ("5", "Edit", r"C:\loja\vendas.html"),
+    ] {
+        state.event(act(id, name, file));
+    }
+    let current = state.current_mut().unwrap();
+    current.entries.push(Entry::Agent("pronto".into()));
+    let last = current.entries.len() - 1;
+    assert_eq!(current.made(last), [r"C:\loja\foto.jpg", r"C:\loja\vendas.html"]);
+}

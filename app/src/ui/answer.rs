@@ -1,12 +1,17 @@
 //! O que o agente disse e fez: respostas em Markdown e ações agrupadas.
 
+use super::files::{self, gallery};
 use super::sidebar::ago;
 use super::theme::{
     BODY, CAPTION, Palette, SUBTITLE, card, code_family, glyph, icon, icon_button, labeled, line, mono,
     prose, quiet_button, text, with_fallback,
 };
 use crate::action::{Action, Icon, Stage};
+use crate::content::{self, Found, Kind};
 use crate::markdown::{self, Block, Span};
+use crate::viewer::{self, Shown};
+use crate::{dress, links};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use windows_reactor::*;
@@ -15,17 +20,49 @@ use windows_reactor::*;
 const REPORT: &str = "https://github.com/SharkSource/SharkAgent/issues/new/choose";
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 const SIZE: f64 = BODY;
+/// Um código maior que isto começa recolhido, com as primeiras linhas à mostra.
+const LONG: usize = 16;
+const LINES: usize = 12;
+const LETTERS: usize = 4000;
+/// Uma tabela com mais colunas rola para o lado em vez de espremer cada uma.
+const COLUMNS: usize = 4;
+const COLUMN: f64 = 140.0;
+/// Quantos nomes citados em uma resposta são procurados no disco.
+const MAX_CITED: usize = 200;
 
 pub struct Answer {
     /// O que acabou de ser copiado: um bloco ou, com `None` dentro, a resposta.
     copied: Option<Option<usize>>,
     /// Descartar o timer o cancelaria.
     timer: Option<ComponentTimer>,
+    /// Os arquivos citados que existem, pelo nome escrito na resposta.
+    found: HashMap<String, Found>,
+    /// O que já foi procurado.
+    asked: Vec<String>,
+    /// Os códigos longos que o usuário abriu, pela posição.
+    open: HashSet<usize>,
+    /// As imagens que o Windows não conseguiu desenhar.
+    broken: HashSet<String>,
+    /// As imagens da internet que o usuário mandou carregar, pelo endereço.
+    loaded: HashMap<String, Loaded>,
+}
+
+#[derive(Clone)]
+pub enum Loaded {
+    Waiting,
+    Ready(Found),
+    Failed(String),
 }
 
 #[derive(Clone, PartialEq)]
 pub struct AnswerInput {
     pub text: String,
+    /// A pasta da conversa, de onde partem os caminhos citados.
+    pub work_dir: String,
+    /// Ainda está sendo escrita.
+    pub live: bool,
+    /// Arquivos feitos para chegar a esta resposta, que aparecem no fim dela.
+    pub made: Vec<String>,
     pub palette: Palette,
     /// Presente na resposta que encerra um pedido: quando ela terminou ou, nas
     /// antigas, de que não se guarda a hora, zero.
@@ -48,17 +85,72 @@ pub enum AnswerMessage {
     Copy(Option<usize>, String),
     Report,
     Forget,
+    Found(HashMap<String, Found>),
+    /// Abre ou recolhe o código da posição informada.
+    Unfold(usize),
+    Broken(String),
+    /// Busca a imagem do endereço informado.
+    Load(String),
+    Loaded(String, Loaded),
+}
+
+impl AnswerInput {
+    /// Uma resposta já pronta, sem nada embaixo.
+    pub fn quiet(text: String, work_dir: String, palette: Palette) -> Self {
+        Self {
+            text,
+            work_dir,
+            live: false,
+            made: Vec::new(),
+            palette,
+            finished: None,
+            voice: None,
+            on_listen: Callback::new(|()| {}),
+        }
+    }
+}
+
+/// O nome do arquivo que um trecho cita, se for o caso.
+fn cited(span: &Span) -> Option<(String, Option<u32>)> {
+    match &span.link {
+        Some(link) if markdown::is_site(link) => None,
+        Some(link) => content::mention(&links::decode(link)),
+        None if span.code => content::mention(&span.text),
+        None => None,
+    }
+}
+
+/// Os trechos com texto de um bloco.
+fn spans_of(block: &Block) -> Vec<&Span> {
+    match block {
+        Block::Paragraph(spans) | Block::Heading(spans) | Block::Quote(spans) | Block::Item { spans, .. } => {
+            spans.iter().collect()
+        }
+        Block::Table(rows) => rows.iter().flatten().flatten().collect(),
+        Block::Code { .. } | Block::Rule => Vec::new(),
+    }
 }
 
 impl Component for Answer {
     type Input = AnswerInput;
     type Message = AnswerMessage;
 
-    fn create(_: &AnswerInput, _: &ComponentContext<Self>) -> Self {
-        Self {
+    fn create(input: &AnswerInput, context: &ComponentContext<Self>) -> Self {
+        let mut answer = Self {
             copied: None,
             timer: None,
-        }
+            found: HashMap::new(),
+            asked: Vec::new(),
+            open: HashSet::new(),
+            broken: HashSet::new(),
+            loaded: HashMap::new(),
+        };
+        answer.search(input, context);
+        answer
+    }
+
+    fn input_changed(&mut self, input: &AnswerInput, context: &ComponentContext<Self>) {
+        self.search(input, context);
     }
 
     fn update(&mut self, message: AnswerMessage, context: &ComponentContext<Self>) {
@@ -71,13 +163,40 @@ impl Component for Answer {
             }
             AnswerMessage::Report => crate::update::open(REPORT),
             AnswerMessage::Forget => self.copied = None,
+            AnswerMessage::Found(found) => self.found = found,
+            AnswerMessage::Unfold(index) => {
+                if !self.open.remove(&index) {
+                    self.open.insert(index);
+                }
+            }
+            AnswerMessage::Broken(path) => _ = self.broken.insert(path),
+            AnswerMessage::Load(address) => {
+                self.loaded.insert(address.clone(), Loaded::Waiting);
+                _ = context.spawn_background(move |_| {
+                    let loaded = match crate::picture::fetch(&address) {
+                        Ok(found) => Loaded::Ready(found),
+                        Err(error) => Loaded::Failed(format!("Não foi possível carregar: {error}")),
+                    };
+                    AnswerMessage::Loaded(address, loaded)
+                });
+            }
+            AnswerMessage::Loaded(address, loaded) => _ = self.loaded.insert(address, loaded),
         }
     }
 
     fn view(&self, input: &AnswerInput, context: &mut ViewContext<Self>) -> View {
         let palette = &input.palette;
         let mut after_item = false;
-        let mut blocks: Vec<_> = markdown::parse(&input.text)
+        let parsed = markdown::parse(&input.text);
+        let files = self.files(&parsed, input);
+        let pictures: Vec<_> = parsed
+            .iter()
+            .flat_map(spans_of)
+            .filter(|span| span.image)
+            .filter_map(|span| Some((span.text.clone(), span.site()?.to_owned())))
+            .collect();
+        let count = parsed.len();
+        let mut blocks: Vec<_> = parsed
             .into_iter()
             .enumerate()
             .map(|(index, block)| {
@@ -87,10 +206,25 @@ impl Component for Answer {
                 after_item = is_item;
                 let view = Border::new()
                     .margin(Thickness::new(0.0, above, 0.0, 0.0))
-                    .content(self.block(index, block, palette, context));
+                    // O último, enquanto é escrito, ainda muda: as cores esperam.
+                    .content(self.block(index, block, input.live && index + 1 == count, palette, context));
                 keyed(index, view)
             })
             .collect();
+        for (index, (about, address)) in pictures.into_iter().enumerate() {
+            let state = match self.loaded.get(&address) {
+                None => "new",
+                Some(Loaded::Waiting) => "waiting",
+                Some(Loaded::Ready(_)) => "ready",
+                Some(Loaded::Failed(_)) => "failed",
+            };
+            let picture = self.web_picture(&about, address, palette, context);
+            blocks.push(keyed(format!("web-{index}-{state}"), picture));
+        }
+        if !files.is_empty() {
+            let failed = |path: String| context.callback(move |()| AnswerMessage::Broken(path.clone()));
+            blocks.push(keyed("files", gallery(&files, &self.broken, failed, palette)));
+        }
         if let Some(finished) = input.finished {
             let time = match input.voice {
                 Some(Voice::Preparing) => "Preparando a voz".to_owned(),
@@ -136,7 +270,101 @@ impl Component for Answer {
 }
 
 impl Answer {
-    fn block(&self, index: usize, block: Block, palette: &Palette, context: &ViewContext<Self>) -> View {
+    /// Procura no disco os arquivos citados, quando a resposta está pronta.
+    fn search(&mut self, input: &AnswerInput, context: &ComponentContext<Self>) {
+        if input.live {
+            return;
+        }
+        let blocks = markdown::parse(&input.text);
+        let named = blocks.iter().flat_map(spans_of).filter_map(cited);
+        let mut names: Vec<_> = named.map(|(name, _)| name).take(MAX_CITED).collect();
+        names.extend(input.made.iter().cloned());
+        if names.is_empty() || names == self.asked {
+            return;
+        }
+        self.asked = names.clone();
+        let work_dir = input.work_dir.clone();
+        _ = context.spawn_background(move |_| {
+            let found = names.into_iter().filter_map(|name| {
+                let found = files::find(&work_dir, &name)?;
+                Some((name, found))
+            });
+            AnswerMessage::Found(found.collect())
+        });
+    }
+
+    /// Os arquivos que ganham miniatura ou cartão: os feitos e os citados, menos os de texto.
+    fn files(&self, blocks: &[Block], input: &AnswerInput) -> Vec<Found> {
+        let named = blocks.iter().flat_map(spans_of).filter_map(cited);
+        let names = named.map(|(name, _)| name).chain(input.made.iter().cloned());
+        let mut files: Vec<Found> = Vec::new();
+        for found in names.filter_map(|name| self.found.get(&name)) {
+            if found.kind != Kind::Text && !files.iter().any(|other| other.path == found.path) {
+                files.push(found.clone());
+            }
+        }
+        files
+    }
+
+    /// Uma imagem da internet só é buscada quando o usuário pede: carregar sozinha diria ao site que
+    /// ele a viu.
+    fn web_picture(
+        &self,
+        about: &str,
+        address: String,
+        palette: &Palette,
+        context: &ViewContext<Self>,
+    ) -> View {
+        let loaded = self.loaded.get(&address);
+        if let Some(Loaded::Ready(found)) = loaded {
+            let failed = |path: String| context.callback(move |()| AnswerMessage::Broken(path.clone()));
+            return gallery(std::slice::from_ref(found), &self.broken, failed, palette).into();
+        }
+        let host = markdown::destination("", &address).unwrap_or_default().to_owned();
+        let name = if about.is_empty() { "Imagem" } else { about };
+        let detail = match loaded {
+            Some(Loaded::Failed(reason)) => reason.clone(),
+            _ => host,
+        };
+        let waiting = matches!(loaded, Some(Loaded::Waiting));
+        let button = Button::new()
+            .grid_column(2)
+            .is_enabled(!waiting)
+            .content(if waiting {
+                "Carregando…"
+            } else {
+                "Carregar imagem"
+            })
+            .on_click(context.message(AnswerMessage::Load(address.clone())));
+        card()
+            .max_width(480.0)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .padding(Thickness::xy(12.0, 8.0))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
+                    .column_spacing(12.0)
+                    .children((
+                        icon(glyph::PICTURE, palette.secondary),
+                        StackPanel::new().grid_column(1).children((
+                            line(name, BODY, palette.primary),
+                            prose(detail, CAPTION, palette.secondary),
+                        )),
+                        button,
+                    )),
+            )
+            .tooltip(address)
+    }
+
+    fn block(
+        &self,
+        index: usize,
+        block: Block,
+        unfinished: bool,
+        palette: &Palette,
+        context: &ViewContext<Self>,
+    ) -> View {
+        let rich = |spans: &[Span]| rich(spans, &self.found);
         match block {
             Block::Paragraph(spans) => rich(&spans).into(),
             Block::Heading(spans) => {
@@ -146,14 +374,36 @@ impl Answer {
                     .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
                     .into()
             }
-            Block::Item { level, marker, spans } => Grid::new()
-                .columns([GridLength::Pixel(24.0), GridLength::STAR])
-                .margin(Thickness::new(level as f64 * 24.0, 0.0, 0.0, 0.0))
-                .children((
-                    text(marker, SIZE, palette.secondary).vertical_alignment(VerticalAlignment::Top),
-                    rich(&spans).grid_column(1),
-                ))
-                .into(),
+            Block::Item {
+                level,
+                marker,
+                done,
+                spans,
+            } => {
+                let marker: View = match done {
+                    Some(done) => {
+                        let (glyph, name) = if done {
+                            (glyph::BOX_ON, "Feita")
+                        } else {
+                            (glyph::BOX_OFF, "Por fazer")
+                        };
+                        icon(glyph, palette.secondary)
+                            .automation_name(name)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+                            .into()
+                    }
+                    None => text(marker, SIZE, palette.secondary)
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .into(),
+                };
+                Grid::new()
+                    .columns([GridLength::Pixel(24.0), GridLength::STAR])
+                    .margin(Thickness::new(level as f64 * 24.0, 0.0, 0.0, 0.0))
+                    .children((marker, rich(&spans).grid_column(1)))
+                    .into()
+            }
             Block::Quote(spans) => Border::new()
                 .border_brush(palette.hairline)
                 .border_thickness(Thickness::new(3.0, 0.0, 0.0, 0.0))
@@ -165,8 +415,8 @@ impl Answer {
                 .background(palette.hairline)
                 .margin(Thickness::xy(0.0, 4.0))
                 .into(),
-            Block::Table(rows) => table(&rows, palette),
-            Block::Code { language, text } => self.code(index, &language, text, palette, context),
+            Block::Table(rows) => table(&rows, &self.found, palette),
+            Block::Code { language, text } => self.code(index, &language, text, unfinished, palette, context),
         }
     }
 
@@ -175,6 +425,7 @@ impl Answer {
         index: usize,
         language: &str,
         content: String,
+        unfinished: bool,
         palette: &Palette,
         context: &ViewContext<Self>,
     ) -> View {
@@ -183,11 +434,63 @@ impl Answer {
         } else {
             (glyph::COPY, "Copiar")
         };
-        let body = mono(&content, palette.primary)
+        let count = content.lines().count();
+        let is_long = count > LONG || content.len() > LETTERS;
+        let open = self.open.contains(&index);
+        let shown = if is_long && !open {
+            first_lines(&content)
+        } else {
+            &content
+        };
+        if !unfinished {
+            dress::code(shown, language, palette.is_dark());
+        }
+        let body = mono(shown, palette.primary)
             .line_height(20.0)
             .text_wrapping(TextWrapping::Wrap)
             .is_text_selection_enabled(true)
             .margin(Thickness::new(16.0, 12.0, 16.0, 16.0));
+        // As cores são de um texto só: outro texto, ou outro tema, é outro controle.
+        let look = (shown.len(), unfinished, open, palette.is_dark());
+        let mut parts = vec![keyed(format!("{look:?}"), body)];
+        if is_long {
+            let name = match (open, count > LINES) {
+                (true, _) => "Mostrar menos".to_owned(),
+                (false, true) => format!("Mostrar as {count} linhas"),
+                (false, false) => "Mostrar tudo".to_owned(),
+            };
+            let more = quiet_button()
+                .margin(Thickness::new(8.0, -8.0, 8.0, 8.0))
+                .content(line(name, BODY, palette.primary))
+                .on_click(context.message(AnswerMessage::Unfold(index)));
+            parts.push(keyed("more", more));
+        }
+        let shown = |drawing: bool| {
+            let (language, text) = (language.to_owned(), content.clone());
+            let shown = if drawing {
+                Shown::Drawing { language, text }
+            } else {
+                Shown::Code { language, text }
+            };
+            move || links::show(shown.clone())
+        };
+        let mut buttons = Vec::new();
+        if viewer::is_drawing(language) && !unfinished {
+            let draw = quiet_button()
+                .automation_name("Ver desenho")
+                .content(labeled(glyph::PICTURE, "Ver desenho", palette.secondary))
+                .on_click(shown(true));
+            buttons.push(keyed("draw", draw));
+        }
+        let copy = quiet_button()
+            .automation_name("Copiar código")
+            .content(labeled(glyph, name, palette.secondary))
+            .on_click(context.message(AnswerMessage::Copy(Some(index), content.clone())));
+        buttons.push(keyed("copy", copy));
+        let view = icon_button(glyph::MAXIMIZE, "Ver no Visor", palette.secondary)
+            .on_click(shown(false))
+            .tooltip("Ver no Visor, com os números das linhas");
+        buttons.push(keyed("view", view));
         let language = if language.is_empty() { "código" } else { language };
         let header = Border::new()
             .border_brush(palette.hairline)
@@ -198,18 +501,25 @@ impl Answer {
                     .columns([GridLength::STAR, GridLength::Auto])
                     .children((
                         text(language, CAPTION, palette.secondary),
-                        quiet_button()
-                            .automation_name("Copiar código")
-                            .content(labeled(glyph, name, palette.secondary))
-                            .on_click(context.message(AnswerMessage::Copy(Some(index), content)))
-                            .grid_column(1),
+                        StackPanel::new()
+                            .grid_column(1)
+                            .orientation(Orientation::Horizontal)
+                            .keyed_children(buttons),
                     )),
             );
+        let body = StackPanel::new().keyed_children(parts);
         card().content(StackPanel::new().children((header, body))).into()
     }
 }
 
-fn table(rows: &[Vec<Vec<Span>>], palette: &Palette) -> View {
+/// O começo de um código longo.
+fn first_lines(content: &str) -> &str {
+    let end = content.match_indices('\n').nth(LINES - 1);
+    let end = end.map_or(content.len(), |(end, _)| end);
+    &content[..content.floor_char_boundary(end.min(LETTERS))]
+}
+
+fn table(rows: &[Vec<Vec<Span>>], found: &HashMap<String, Found>, palette: &Palette) -> View {
     let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
     let mut cells = Vec::new();
     let numeric: Vec<bool> = (0..columns)
@@ -233,22 +543,31 @@ fn table(rows: &[Vec<Vec<Span>>], palette: &Palette) -> View {
                 .padding(Thickness::xy(12.0, 8.0))
                 .grid_row(row as i32)
                 .grid_column(column as i32)
-                .content(rich(&spans).font_size(BODY).horizontal_alignment(if numeric {
-                    HorizontalAlignment::Right
-                } else {
-                    HorizontalAlignment::Stretch
-                }));
+                .content(
+                    rich(&spans, found)
+                        .font_size(BODY)
+                        .horizontal_alignment(if numeric {
+                            HorizontalAlignment::Right
+                        } else {
+                            HorizontalAlignment::Stretch
+                        }),
+                );
             cells.push(keyed(format!("{row}/{column}"), cell));
         }
     }
-    card()
-        .content(
-            Grid::new()
-                .columns(vec![GridLength::STAR; columns])
-                .rows(vec![GridLength::Auto; rows.len()])
-                .keyed_children(cells),
-        )
-        .into()
+    let grid = Grid::new()
+        .columns(vec![GridLength::STAR; columns])
+        .rows(vec![GridLength::Auto; rows.len()])
+        .keyed_children(cells);
+    if columns <= COLUMNS {
+        return card().content(grid).into();
+    }
+    let strip = ScrollView::new()
+        .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+        .content_orientation(ScrollingContentOrientation::Horizontal)
+        .content(grid.min_width(COLUMN * columns as f64));
+    card().content(strip).into()
 }
 
 /// Números, com moeda, sinal ou porcentagem, ficam à direita, como em uma planilha.
@@ -260,28 +579,54 @@ fn is_number(text: &str) -> bool {
             .all(|c| c.is_ascii_digit() || ".,%+-\u{2212} ".contains(c))
 }
 
-fn rich(spans: &[Span]) -> RichTextBlock {
+/// `found` diz quais dos arquivos citados existem: só eles viram links.
+fn rich(spans: &[Span], found: &HashMap<String, Found>) -> RichTextBlock {
     let mut inlines = Vec::new();
+    let (mut texts, mut struck) = (Vec::new(), Vec::new());
+    let mut has_links = false;
     for span in spans {
-        if let Some(uri) = &span.link {
+        let file = cited(span).filter(|(name, _)| found.contains_key(name));
+        let uri = match (span.site(), &file) {
+            (Some(site), _) => Some(site.to_owned()),
+            (None, Some((name, line))) => found.get(name).map(|found| links::file(&found.path, *line)),
+            _ => None,
+        };
+        let name = match (&*span.text, span.image) {
+            ("", _) => "imagem",
+            (name, _) => name,
+        };
+        if let Some(uri) = uri {
             inlines.push(RichTextInline::Hyperlink(RichTextHyperlink {
-                text: span.text.clone(),
+                text: name.to_owned(),
                 uri: uri.clone(),
             }));
-            if let Some(host) = markdown::destination(&span.text, uri) {
-                inlines.push(RichTextInline::Run(RichTextRun::plain(format!(" ({host})"))));
+            has_links = true;
+            if let Some(host) = span.site().and_then(|_| markdown::destination(name, &uri)) {
+                let host = format!(" ({host})");
+                texts.push(host.clone());
+                inlines.push(RichTextInline::Run(RichTextRun::plain(host)));
             }
             continue;
         }
-        for (index, line) in span.text.split('\n').enumerate() {
+        for (index, line) in name.split('\n').enumerate() {
             if index > 0 {
                 inlines.push(RichTextInline::LineBreak);
             }
             let mut run = RichTextRun::plain(line);
-            run.is_bold = span.bold;
+            // Não há como trocar só a letra: código entre crases vira negrito.
+            run.is_bold = span.bold || span.code || span.link.is_some();
+            run.is_italic = span.italic;
+            if span.struck {
+                struck.push(texts.len());
+            }
+            texts.push(line.to_owned());
             inlines.push(RichTextInline::Run(run));
         }
     }
+    if has_links {
+        dress::links();
+    }
+    dress::struck(&texts.iter().map(String::as_str).collect::<Vec<_>>(), struck);
     RichTextBlock::new()
         .font_size(SIZE)
         .text_wrapping(TextWrapping::Wrap)
@@ -380,12 +725,32 @@ pub fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
             text(&action.verb, CAPTION, palette.secondary)
                 .min_width(64.0)
                 .grid_column(1),
-            line(&action.target, CAPTION, palette.secondary)
-                .font_family(with_fallback(code_family()))
+            Grid::new()
                 .grid_column(2)
-                .tooltip(&action.target),
+                .children((target(action, stage, palette),)),
             Grid::new().grid_column(3).children((end,)),
         ))
+}
+
+/// O que a ação leu, mudou ou executou. Um arquivo abre no Visor com um clique.
+fn target(action: &Action, stage: Stage, palette: &Palette) -> View {
+    let name = line(&action.target, CAPTION, palette.secondary).font_family(with_fallback(code_family()));
+    match &action.file {
+        Some(file) if stage == Stage::Done => {
+            let address = links::file(file, None);
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .height(24.0)
+                .padding(Thickness::xy(4.0, 0.0))
+                .margin(Thickness::new(-4.0, 0.0, 0.0, 0.0))
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .automation_name(format!("Ver {}", action.target))
+                .on_click(move || links::open(&address))
+                .content(name)
+                .tooltip(file)
+        }
+        _ => name.tooltip(&action.target),
+    }
 }
 
 /// Linhas acrescentadas e removidas.
@@ -473,6 +838,27 @@ mod tests {
         for text in ["", "-", "v2", "3 dias", "pedido.ts"] {
             assert!(!is_number(text), "{text}");
         }
+    }
+
+    #[test]
+    fn only_code_and_links_cite_files() {
+        let names = |text: &str| {
+            let blocks = markdown::parse(text);
+            let cited = blocks.iter().flat_map(spans_of).filter_map(cited);
+            cited.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        let text = "Veja `src/a.rs:4`, [o plano](docs/Plano%20novo.md), b.rs e https://x.dev/c.js";
+        assert_eq!(names(text), ["src/a.rs", "docs/Plano novo.md"]);
+        assert_eq!(names("| a |\n|---|\n| `x.png` |"), ["x.png"]);
+        assert_eq!(names("![vendas](out/v.png) `npm test`"), ["out/v.png"]);
+    }
+
+    #[test]
+    fn a_long_code_starts_with_the_first_lines() {
+        let code: Vec<_> = (1..=40).map(|line| line.to_string()).collect();
+        assert_eq!(first_lines(&code.join("\n")).lines().count(), LINES);
+        assert_eq!(first_lines("a\nb"), "a\nb");
+        assert!(first_lines(&"é".repeat(LETTERS)).len() <= LETTERS);
     }
 
     #[test]
