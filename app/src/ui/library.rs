@@ -74,7 +74,7 @@ pub fn projects(state: &State, palette: &Palette, context: &ViewContext<Chat>) -
         let line = with_options(row(&project.name, open, content), &project.name, menu, palette);
         rows.push(keyed(project.work_dir.to_lowercase(), line));
     }
-    let intro = "Pastas em que o agente já trabalhou. Escolha uma para começar uma conversa nela";
+    let intro = "Pastas em que o Claude já trabalhou. Escolha uma para começar uma conversa nela";
     page(palette, intro, "Nenhum projeto", rows)
 }
 
@@ -96,7 +96,7 @@ pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
         let allow = named_button(glyph::SHIELD, "Confiar").on_click(context.message(Message::Trust(true)));
         rows.push(keyed("off", notice(&off, vec![keyed("allow", allow)], palette)));
     }
-    let intro = "Instruções prontas para uma tarefa. Escolha uma ou digite @ na mensagem; o agente também pode sugerir";
+    let intro = "Instruções prontas para uma tarefa. Escolha uma ou digite @ na mensagem; o Claude também pode sugerir";
     page(palette, intro, EMPTY, rows)
 }
 
@@ -177,7 +177,7 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
     let auto = if skill.auto {
         "Perguntar antes de usar"
     } else {
-        "Deixar o agente usar sozinho"
+        "Deixar o Claude usar sozinho"
     };
     let mut items = Vec::new();
     if skill.off {
@@ -233,7 +233,7 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
 }
 
 fn update_label(origin: &str) -> String {
-    format!("Buscar atualização em {}", short_path(origin, 48))
+    format!("Procurar atualização em {}", short_path(origin, 48))
 }
 
 /// Pergunta, uma vez por pasta, se o que vem nela pode ser usado, e mostra tudo.
@@ -248,7 +248,7 @@ pub fn trust_question(
         keyed(name, button)
     };
     let question = format!("Confiar em {}?", folder_name(&folder.folder));
-    let why = "Esta pasta traz configurações que podem rodar programas ou dar instruções ao agente. \
+    let why = "Esta pasta traz configurações que podem rodar programas ou dar instruções ao Claude. \
                Confie só se souber quem as escreveu. Sem a sua resposta, nada disto é usado.";
     let wrapped = |content: String, color| text(content, BODY, color).text_wrapping(TextWrapping::Wrap);
     let brings = folder.brings.iter().map(|brought| {
@@ -351,7 +351,7 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
                 .tooltip(&plugin.description),
         )
     });
-    let intro = "Pacotes de skills, agentes e servidores MCP.";
+    let intro = "Pacotes de skills, agentes e servidores MCP";
     page(palette, intro, EMPTY, rows.collect())
 }
 
@@ -373,7 +373,7 @@ pub fn servers(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
             )
         }));
     }
-    let intro = "Programas e serviços que dão ferramentas ao agente, como acesso a um banco de dados. Cada uso pede a sua permissão";
+    let intro = "Programas e serviços que dão ferramentas ao Claude, como acesso a um banco de dados. Cada uso pede a sua permissão";
     let empty = "Nenhum servidor. Adicione um pelo comando que o inicia ou pelo endereço dele";
     page(palette, intro, empty, rows)
 }

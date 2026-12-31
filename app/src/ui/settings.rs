@@ -621,7 +621,7 @@ fn server_form(form: &ServerForm, palette: &Palette, context: &ViewContext<Chat>
             "Cabeçalhos",
             "um",
             "Authorization: Bearer sua-chave",
-            "O servidor recebe o que o agente enviar a ele",
+            "O servidor recebe o que o Claude enviar a ele",
         )
     } else {
         (

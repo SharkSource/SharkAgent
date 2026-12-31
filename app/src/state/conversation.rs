@@ -497,7 +497,7 @@ impl Conversation {
         let work_dir = &self.item.work_dir;
         let mut action = action::describe(tool, input, work_dir);
         if tool == "Skill" {
-            action.verb = "O agente sugere a skill".to_owned();
+            action.verb = "O Claude sugere a skill".to_owned();
         }
         // Na rede não se olha: só a pergunta já identificaria o usuário ao servidor.
         let file = action::file(input).map(|file| Path::new(work_dir).join(file));

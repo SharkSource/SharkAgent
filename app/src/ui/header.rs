@@ -195,7 +195,7 @@ impl Chat {
             .severity(InfoBarSeverity::Warning)
             .is_open(true);
         if state.link == Link::Dead {
-            let message = "O agente encerrou; feche e abra o SharkAgent de novo";
+            let message = "A ligação com o Claude parou; feche e abra o SharkAgent de novo";
             return Some(keyed("dead", bar.is_closable(false).message(message)));
         }
         if let Some(error) = &state.error {

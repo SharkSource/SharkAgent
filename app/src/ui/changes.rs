@@ -402,10 +402,10 @@ pub fn back_form(back: &Back, palette: &Palette, context: &ViewContext<Chat>) ->
             .content(StackPanel::new().spacing(4.0).keyed_children(names));
         parts.push(keyed("names", names));
     }
-    let mut warning = "O que foi alterado por comandos do terminal não volta.".to_owned();
+    let mut warning = "O que foi alterado por comandos do terminal não volta".to_owned();
     if back.left() > 0 {
         let files = plural(back.left(), "arquivo fica", "arquivos ficam");
-        warning = format!("{warning} {files} como está, por falta de uma cópia guardada.");
+        warning = format!("{warning}. {files} como está, por falta de uma cópia guardada");
     }
     parts.push(keyed("warning", prose(warning, CAPTION, palette.secondary)));
     StackPanel::new().width(440.0).spacing(12.0).keyed_children(parts)
@@ -457,13 +457,12 @@ pub fn usage(
                 percent(usage.used, usage.most)
             );
             parts.push(keyed("total", line(total, CAPTION, palette.secondary)));
-            let colors = [
-                palette.accent,
-                palette.added,
-                palette.caution,
-                palette.removed,
-                palette.secondary,
-            ];
+            // Verde, amarelo e vermelho ficam para os limites, onde dizem quanto falta.
+            let gray = |alpha| Color {
+                a: alpha,
+                ..palette.secondary
+            };
+            let colors = [palette.accent, gray(0xd8), gray(0x98), gray(0x68), gray(0x40)];
             let shown = main_parts(usage);
             let bar = shown.iter().zip(colors).map(|((name, tokens), color)| {
                 let share = *tokens as f64 / usage.most.max(1) as f64;
@@ -503,7 +502,7 @@ pub fn usage(
                 StackPanel::new().spacing(4.0).keyed_children(legend),
             ));
             if let Some(at) = usage.compacts_at {
-                let note = format!("O Claude Code resume sozinho em {}.", thousands(at));
+                let note = format!("O Claude Code resume sozinho em {}", thousands(at));
                 parts.push(keyed("note", prose(note, CAPTION, palette.secondary)));
             }
         }

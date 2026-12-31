@@ -38,6 +38,8 @@ Valores atuais de `app/src/ui/theme.rs`. A primeira dupla de dígitos é a trans
 
 A cor de destaque é a do Windows do usuário. Nenhuma cor nova.
 
+Verde, amarelo e vermelho só dizem situação. O que apenas separa partes, como o contexto da conversa, usa o destaque na maior e cinzas no resto.
+
 ## Letras
 
 | Uso | Letra | Tamanho |
@@ -90,6 +92,7 @@ O usuário ainda pode trocar a letra do texto e a do código.
 - Português simples, com frases curtas. Verbo no botão: "Permitir", "Entrar", "Voltar até aqui".
 - Nomes de comandos e arquivos ficam como são: `/compact`, `CLAUDE.md`.
 - O erro diz o que houve e o que fazer.
+- Quem age é sempre "o Claude", não "o agente". Uma frase sozinha não leva ponto final; duas ou mais, sim, menos a última.
 
 | No Claude Code | No app |
 |---|---|

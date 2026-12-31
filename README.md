@@ -382,7 +382,7 @@ Plugins dos **Ajustes**:
   página, inclusive o de uma pasta dentro dele) ou em uma pasta do computador. Você marca o que quer,
   confere os arquivos e o que eles podem executar, e só então instala. Tudo chega desligado.
 
-Nenhuma skill ou plugin se atualiza sozinho. No menu do item, **Buscar atualização** traz a versão nova da mesma origem
+Nenhuma skill ou plugin se atualiza sozinho. No menu do item, **Procurar atualização** traz a versão nova da mesma origem
 e mostra o que muda antes de trocar; suas escolhas continuam. O que você alterou à mão nos arquivos da
 biblioteca aparece como diferença e se perde se você confirmar.
 
@@ -394,7 +394,7 @@ podem pedir que o agente rode comandos. Instale só de quem você confia.
 - **Chamada por você:** digite `/` no início da mensagem e escolha. As desta biblioteca começam com `/shark:`.
 - **Sugerida pelo agente:** ele pede para usar uma skill, e você permite ou nega. Enquanto houver na
   biblioteca uma skill assim, ele também pergunta pelas do Claude Code.
-- **Automática:** no menu da skill, "Deixar o agente usar sozinho" dispensa a pergunta.
+- **Automática:** no menu da skill, "Deixar o Claude usar sozinho" dispensa a pergunta.
 - **Sempre, em um projeto:** no mesmo menu, "Usar sempre em" põe as instruções em toda conversa
   daquela pasta. Elas ocupam a memória do modelo; o menu mostra quanto.
 

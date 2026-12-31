@@ -299,7 +299,7 @@ fn review(
 fn runs(runs: &[String], palette: &Palette) -> StackPanel {
     let mut lines = vec![keyed("title", group("O que pode executar", 16.0))];
     if runs.is_empty() {
-        let nothing = "Nada foi encontrado. As instruções ainda podem pedir que o agente rode comandos";
+        let nothing = "Nada foi encontrado. As instruções ainda podem pedir que o Claude rode comandos";
         lines.push(keyed("none", intro(nothing, palette)));
     }
     lines.extend(runs.iter().map(|run| {

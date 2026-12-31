@@ -1346,7 +1346,7 @@ async fn installs_from_github_what_was_shown() {
         review[0].runs,
         [
             "SKILL.md libera ferramentas no Claude sem perguntar: Bash(*)",
-            "Programa que o agente pode rodar: medir.py"
+            "Programa que o Claude pode rodar: medir.py"
         ]
     );
     assert_eq!(

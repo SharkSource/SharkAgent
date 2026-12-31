@@ -487,9 +487,9 @@ fn runs(plugin: bool, folder: &Path, files: &BTreeMap<String, PathBuf>) -> Vec<S
     found.dedup();
     match scripts[..] {
         [] => {}
-        [one] => found.push(format!("Programa que o agente pode rodar: {one}")),
+        [one] => found.push(format!("Programa que o Claude pode rodar: {one}")),
         _ => found.push(format!(
-            "{} programas que o agente pode rodar, como {}",
+            "{} programas que o Claude pode rodar, como {}",
             scripts.len(),
             scripts[0]
         )),

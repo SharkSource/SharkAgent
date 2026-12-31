@@ -981,7 +981,7 @@ pub fn usage_panel(
         let usage = changes::usage(current, PANEL, in_dialog, palette, context);
         keyed("context", usage)
     });
-    let limits = StackPanel::new().spacing(16.0).children((
+    let limits = StackPanel::new().spacing(8.0).children((
         title,
         StackPanel::new().spacing(16.0).keyed_children(rows.chain(none)),
     ));
