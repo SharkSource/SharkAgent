@@ -2,7 +2,7 @@
 
 use super::theme::{
     BODY, CAPTION, CODE_FONTS, CORNER, FONTS, MARGIN, PAGE, Palette, card, code_family, face, family, glyph,
-    group, icon, icon_button, line, switch, text, with_fallback,
+    group, icon, icon_button, line, named_button, switch, text, with_fallback,
 };
 use super::{Chat, Message};
 use crate::agent::servers::ServerForm;
@@ -36,7 +36,16 @@ pub fn account_actions(state: &State, palette: &Palette, context: &ViewContext<C
 /// Leva às seções dos ajustes; as de skills, plugins e servidores estão em `library`.
 pub fn sections(page: &Page, context: &ViewContext<Chat>) -> Border {
     let items = Page::SECTIONS.iter().map(|(section, name)| {
-        let item = SelectorBarItem::new().text(name).is_selected(section == page);
+        let item = SelectorBarItem::new()
+            .text(name)
+            .icon(Icon::font(match section {
+                Page::Account => glyph::PERSON,
+                Page::Skills => glyph::LIBRARY,
+                Page::Plugins => glyph::PLUGIN,
+                Page::Servers => glyph::SERVER,
+                _ => glyph::SETTINGS,
+            }))
+            .is_selected(section == page);
         keyed(*name, item)
     });
     let choose = |name: Option<Rc<str>>| Message::Section(name.map(|name| name.to_string()));
@@ -108,6 +117,7 @@ pub fn view(
         "theme",
         setting(
             palette,
+            glyph::THEME,
             "Tema",
             "Claro, escuro ou o mesmo do Windows",
             choose_theme,
@@ -118,7 +128,7 @@ pub fn view(
         fonts(
             expander(0),
             palette,
-            "Letra",
+            (glyph::FONT, "Letra"),
             "Vale para o aplicativo inteiro, menos os trechos de código",
             "Corrigi o cálculo: 12 de 108 (Il1 O0)",
             FONTS.map(|font| (font, face(font, BODY).to_owned(), font == family())),
@@ -130,7 +140,7 @@ pub fn view(
         fonts(
             expander(1),
             palette,
-            "Letra do código",
+            (glyph::CODE, "Letra do código"),
             "Trechos de código, comandos e alterações de arquivos",
             "if total != 108 { return Il1O0; }",
             CODE_FONTS.map(|font| (font, with_fallback(font), font == code_family())),
@@ -148,7 +158,13 @@ pub fn view(
     };
     rows.push(keyed(
         "read-aloud",
-        setting(palette, "Ler respostas em voz alta", about, read_aloud),
+        setting(
+            palette,
+            glyph::LISTEN,
+            "Ler respostas em voz alta",
+            about,
+            read_aloud,
+        ),
     ));
     let speedup = ComboBox::new()
         .width(208.0)
@@ -165,6 +181,7 @@ pub fn view(
         "voice-speed",
         setting(
             palette,
+            glyph::GAUGE,
             "Velocidade da voz",
             "Vale a partir da próxima leitura",
             speedup,
@@ -192,6 +209,7 @@ pub fn view(
         key,
         setting(
             palette,
+            glyph::SPEAKER,
             "Saída de som",
             "Vale a partir da próxima leitura. Com ela desconectada, a voz sai pela do Windows",
             speaker,
@@ -204,21 +222,20 @@ pub fn view(
         "unasked",
         setting(
             palette,
-            "Mostrar o modo \"Sem perguntas\"",
+            glyph::SHIELD, "Mostrar o modo \"Sem perguntas\"",
             "Nele o Claude altera arquivos e roda qualquer comando sem avisar. Use só em uma pasta que você possa perder",
             unasked,
         ),
     ));
     rows.push(keyed("viewer", group("Visor", 24.0)));
-    let clear = Button::new()
-        .content("Limpar")
+    let clear = named_button(glyph::ERASE, "Limpar")
         .automation_name("Limpar dados do Visor")
         .on_click(context.message(Message::ClearViewer));
     rows.push(keyed(
         "clear-viewer",
         setting(
             palette,
-            "Limpar dados do Visor",
+            glyph::ERASE, "Limpar dados do Visor",
             "Apaga o que os sites abertos nele guardaram, como cookies e cópias de páginas. O navegador não muda",
             clear,
         ),
@@ -233,19 +250,30 @@ pub fn view(
     if !update::is_from_store() {
         rows.push(keyed(
             "auto-update",
-            setting(palette, "Atualizar sozinho", update::explanation(), alone),
+            setting(
+                palette,
+                glyph::UPDATE,
+                "Atualizar sozinho",
+                update::explanation(),
+                alone,
+            ),
         ));
     }
-    let check = Button::new()
+    let check = named_button(glyph::UPDATE, news.button())
         .is_enabled(!news.is_busy())
-        .on_click(context.message(Message::Update))
-        .content(news.button());
+        .on_click(context.message(Message::Update));
     let about = news
         .text()
         .unwrap_or_else(|| "Instalada neste computador".to_owned());
     rows.push(keyed(
         "update",
-        setting(palette, &format!("SharkAgent {}", update::CURRENT), &about, check),
+        setting(
+            palette,
+            glyph::INFO,
+            &format!("SharkAgent {}", update::CURRENT),
+            &about,
+            check,
+        ),
     ));
     cards(rows)
 }
@@ -264,7 +292,13 @@ pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         Some(reason) => capitalize(reason),
         None => "O instalado neste computador, com a conta em que você entrou nele".to_owned(),
     };
-    let claude = setting(palette, "Claude Code", &about, text(status, CAPTION, color));
+    let claude = setting(
+        palette,
+        glyph::AGENT,
+        "Claude Code",
+        &about,
+        text(status, CAPTION, color),
+    );
     let (about, change) = if account.has_key {
         (
             "Salva só neste computador. O uso é cobrado por ela, e não pelo plano",
@@ -273,13 +307,11 @@ pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
     } else {
         ("Opcional. Sem ela, vale a conta do Claude Code", "Adicionar")
     };
-    let change = Button::new()
-        .content(change)
+    let change = named_button(if account.has_key { glyph::EDIT } else { glyph::ADD }, change)
         .automation_name(format!("{change} chave de API"))
         .on_click(context.message(Message::EditKey));
     let remove = account.has_key.then(|| {
-        let remove = Button::new()
-            .content("Remover")
+        let remove = named_button(glyph::DELETE, "Remover")
             .automation_name("Remover chave de API")
             .on_click(context.message(Message::AskRemoveKey));
         keyed("remove", remove)
@@ -290,7 +322,10 @@ pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         .keyed_children([keyed("change", change)].into_iter().chain(remove));
     cards(vec![
         keyed("claude", claude),
-        keyed("key", setting(palette, "Chave de API", about, controls)),
+        keyed(
+            "key",
+            setting(palette, glyph::KEY, "Chave de API", about, controls),
+        ),
     ])
 }
 
@@ -309,7 +344,7 @@ fn cards(rows: Vec<KeyedView>) -> Grid {
 fn fonts<const COUNT: usize>(
     expander: Expander,
     palette: &Palette,
-    title: &str,
+    (glyph, title): (&str, &str),
     description: &str,
     sample: &str,
     fonts: [(&'static str, String, bool); COUNT],
@@ -371,33 +406,48 @@ fn fonts<const COUNT: usize>(
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .automation_name(title)
-        .header(described(palette, title, description, current).min_height(66.0))
+        .header(described(palette, glyph, title, description, current).min_height(66.0))
         .content(models)
 }
 
 /// Cartão com título e descrição à esquerda e os controles à direita.
-fn setting(palette: &Palette, title: &str, description: &str, control: impl Into<View>) -> Border {
+fn setting(
+    palette: &Palette,
+    glyph: &str,
+    title: &str,
+    description: &str,
+    control: impl Into<View>,
+) -> Border {
     card()
         .min_height(68.0)
         .padding(Thickness::xy(16.0, 12.0))
         .content(
-            described(palette, title, description, control).vertical_alignment(VerticalAlignment::Center),
+            described(palette, glyph, title, description, control)
+                .vertical_alignment(VerticalAlignment::Center),
         )
 }
 
-fn described(palette: &Palette, title: &str, description: &str, control: impl Into<View>) -> Grid {
+fn described(
+    palette: &Palette,
+    glyph: &str,
+    title: &str,
+    description: &str,
+    control: impl Into<View>,
+) -> Grid {
     Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
+        .columns([GridLength::Pixel(16.0), GridLength::STAR, GridLength::Auto])
         .column_spacing(16.0)
         .children((
+            icon(glyph, palette.primary).vertical_alignment(VerticalAlignment::Center),
             StackPanel::new()
+                .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
                     text(title, BODY, palette.primary),
                     text(description, CAPTION, palette.secondary).text_wrapping(TextWrapping::Wrap),
                 )),
             Border::new()
-                .grid_column(1)
+                .grid_column(2)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(control),
         ))

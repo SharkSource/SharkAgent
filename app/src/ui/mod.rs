@@ -633,11 +633,14 @@ impl Component for Chat {
         let narrow = self.width < NARROW;
         let open = self.pane_open();
         let available = self.page_width();
+        let roomy = available >= theme::READING;
         let focused = self.composer_focused;
         let body = match &state.page {
-            Page::New => chat::new_conversation(state, focused, palette, &self.refs, context),
+            Page::New => chat::new_conversation(state, focused, roomy, palette, &self.refs, context),
             Page::Conversation(_) => match state.current() {
-                Some(current) => chat::conversation(state, current, focused, palette, &self.refs, context),
+                Some(current) => {
+                    chat::conversation(state, current, (focused, roomy), palette, &self.refs, context)
+                }
                 // O conteúdo chega em instantes, na mensagem `history`.
                 None => Grid::new(),
             },

@@ -5,7 +5,8 @@
 use crate::highlight::{self, Token};
 use crate::media;
 use crate::winrt::{
-    AGILE, Com, Get, Guid, NO_INTERFACE, Object, UNKNOWN, cancel, check, created, factory, repeat,
+    AGILE, Com, Get, Guid, NO_INTERFACE, Object, UNKNOWN, cancel, check, created, factory, get, items,
+    repeat, text,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,7 +50,6 @@ const RANGES: usize = 6;
 const SET_FOREGROUND: usize = 8;
 const SET_BACKGROUND: usize = 10;
 /// Em um `IVector`.
-const GET_AT: usize = 6;
 const SIZE: usize = 7;
 const APPEND: usize = 13;
 
@@ -63,7 +63,6 @@ const PASSES: [u32; 2] = [50, 500];
 type Set = unsafe extern "system" fn(Object, Object) -> i32;
 type SetNumber = unsafe extern "system" fn(Object, u32) -> i32;
 type GetNumber = unsafe extern "system" fn(Object, *mut u32) -> i32;
-type GetAt = unsafe extern "system" fn(Object, u32, *mut Object) -> i32;
 type AddHandler = unsafe extern "system" fn(Object, Object, *mut i64) -> i32;
 
 struct Code {
@@ -191,31 +190,6 @@ fn visit(tree: &Com, element: Com) {
             }
         }
     }
-}
-
-/// Os objetos de um `IVector`.
-fn items(list: &Com) -> Vec<Com> {
-    let mut size = 0;
-    // SAFETY: as posições são as de qualquer IVector de objetos.
-    unsafe {
-        list.method::<GetNumber>(SIZE)(list.0, &mut size);
-        (0..size)
-            .filter_map(|index| created(|out| list.method::<GetAt>(GET_AT)(list.0, index, out)).ok())
-            .collect()
-    }
-}
-
-fn get(object: &Com, slot: usize) -> Result<Com, i32> {
-    // SAFETY: quem chama passa a posição de uma propriedade da interface do objeto.
-    created(|out| unsafe { object.method::<Get>(slot)(object.0, out) })
-}
-
-fn text(object: &Com, slot: usize) -> Result<String, i32> {
-    let mut text = null_mut();
-    // SAFETY: como em `get`, para uma propriedade de texto, que passa a ser nossa.
-    let result = unsafe { object.method::<Get>(slot)(object.0, &mut text) };
-    let text = crate::winrt::Text(text);
-    if result < 0 { Err(result) } else { Ok(text.read()) }
 }
 
 fn paragraphs(block: &Com) -> Result<(), i32> {

@@ -2,8 +2,8 @@
 
 use super::chat::{change_block, code};
 use super::theme::{
-    BODY, CAPTION, MARGIN, PAGE, Palette, card, code_family, glyph, group, icon, line, quiet_button, text,
-    with_fallback,
+    BODY, CAPTION, MARGIN, PAGE, Palette, card, code_family, glyph, group, icon, line, named_button,
+    quiet_button, text, with_fallback,
 };
 use super::{Chat, Message};
 use crate::adding::{Adding, Busy, Step};
@@ -27,10 +27,8 @@ pub fn title(adding: &Adding) -> String {
 
 /// Botões no topo da página, que ficam à vista com a lista rolada.
 pub fn actions(adding: &Adding, context: &ViewContext<Chat>) -> Vec<KeyedView> {
-    let button = |name: &str, step| {
-        let button = Button::new()
-            .content(name)
-            .on_click(context.message(Message::Add(step)));
+    let button = |glyph, name: &str, step| {
+        let button = named_button(glyph, name).on_click(context.message(Message::Add(step)));
         (name.to_owned(), button)
     };
     let key = |(name, button): (String, Button)| keyed(name, button);
@@ -39,26 +37,26 @@ pub fn actions(adding: &Adding, context: &ViewContext<Chat>) -> Vec<KeyedView> {
     };
     match adding.busy {
         Some(Busy::Installing) => return Vec::new(),
-        Some(_) => return vec![key(button("Cancelar", Step::Cancel))],
+        Some(_) => return vec![key(button(glyph::CLOSE, "Cancelar", Step::Cancel))],
         None => {}
     }
     let first = adding.offers.is_empty() && adding.review.is_empty();
     let back = if first && adding.updating.is_none() {
-        button("Cancelar", Step::Cancel)
+        button(glyph::CLOSE, "Cancelar", Step::Cancel)
     } else {
-        button("Voltar", Step::Back)
+        button(glyph::BACK, "Voltar", Step::Back)
     };
     let mut actions = vec![key(back)];
     if !adding.review.is_empty() {
-        let name = if adding.updating.is_some() {
-            "Atualizar"
+        let (glyph, name) = if adding.updating.is_some() {
+            (glyph::UPDATE, "Atualizar")
         } else {
-            "Instalar"
+            (glyph::DOWNLOAD, "Instalar")
         };
-        actions.push(main(button(name, Step::Install), true));
+        actions.push(main(button(glyph, name, Step::Install), true));
     } else if !adding.offers.is_empty() {
         let chosen = !adding.picks().is_empty();
-        actions.push(main(button("Ver conteúdo", Step::Review), chosen));
+        actions.push(main(button(glyph::VIEW, "Ver conteúdo", Step::Review), chosen));
     }
     actions
 }
@@ -154,8 +152,7 @@ fn github(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>) -> Bo
                     context.callback(|text: Rc<str>| Message::Add(Step::Address(text.to_string()))),
                 ),
         );
-    let search = Button::new()
-        .content("Procurar")
+    let search = named_button(glyph::SEARCH, "Procurar")
         .is_enabled(!adding.address.trim().is_empty())
         .on_click(context.message(Message::Add(Step::Search)));
     let control = Grid::new()
@@ -167,9 +164,8 @@ fn github(adding: &Adding, palette: &Palette, context: &ViewContext<Chat>) -> Bo
 }
 
 fn folder(palette: &Palette, context: &ViewContext<Chat>) -> Border {
-    let pick = Button::new()
-        .content("Escolher pasta")
-        .on_click(context.message(Message::PickSource));
+    let pick =
+        named_button(glyph::OPEN_FOLDER, "Escolher pasta").on_click(context.message(Message::PickSource));
     let detail =
         "A pasta de uma skill, a de um plugin ou uma que reúna várias. O SharkAgent guarda uma cópia";
     source("Deste computador", detail, pick, palette)

@@ -140,6 +140,38 @@ pub fn check(result: i32) -> Result<(), i32> {
     if result < 0 { Err(result) } else { Ok(()) }
 }
 
+type GetNumber = unsafe extern "system" fn(Object, *mut u32) -> i32;
+type GetAt = unsafe extern "system" fn(Object, u32, *mut Object) -> i32;
+
+/// Posições de qualquer `IVector`.
+const GET_AT: usize = 6;
+const SIZE: usize = 7;
+
+/// Os objetos de um `IVector`.
+pub fn items(list: &Com) -> Vec<Com> {
+    let mut size = 0;
+    // SAFETY: as posições são as de qualquer IVector de objetos.
+    unsafe {
+        list.method::<GetNumber>(SIZE)(list.0, &mut size);
+        (0..size)
+            .filter_map(|index| created(|out| list.method::<GetAt>(GET_AT)(list.0, index, out)).ok())
+            .collect()
+    }
+}
+
+pub fn get(object: &Com, slot: usize) -> Result<Com, i32> {
+    // SAFETY: quem chama passa a posição de uma propriedade da interface do objeto.
+    created(|out| unsafe { object.method::<Get>(slot)(object.0, out) })
+}
+
+pub fn text(object: &Com, slot: usize) -> Result<String, i32> {
+    let mut text = null_mut();
+    // SAFETY: como em `get`, para uma propriedade de texto, que passa a ser nossa.
+    let result = unsafe { object.method::<Get>(slot)(object.0, &mut text) };
+    let text = Text(text);
+    if result < 0 { Err(result) } else { Ok(text.read()) }
+}
+
 type Invoke = unsafe extern "system" fn(Object, Object, Object) -> i32;
 
 #[repr(C)]

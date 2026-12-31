@@ -8,7 +8,7 @@ use crate::agent::browser;
 use crate::content::Kind;
 use crate::protocol::{Command, PageAsk, PageReply, PageState, PageTrouble};
 use crate::viewer::Shown;
-use crate::viewer::web::Happening;
+use crate::viewer::web::{Happening, TabKey};
 use reqwest::Url;
 use serde_json::{Value, json};
 
@@ -487,7 +487,12 @@ impl State {
             // Uma aba escondida não toma a tela.
             Happening::Full(cinema) => viewer.cinema = cinema && seen,
             Happening::Leave if seen => self.leave_viewer(),
-            Happening::Leave => {}
+            Happening::Tab(key) if seen => match key {
+                TabKey::New => self.new_tab(),
+                TabKey::Close => self.close_tab(serial),
+                TabKey::Next(back) => self.next_tab(back),
+            },
+            Happening::Leave | Happening::Tab(_) => {}
             Happening::Follow(address) => return Some(address),
         }
         None
@@ -712,7 +717,20 @@ mod tests {
         assert_eq!(state.viewer().unwrap().serial, first.serial, "dá a volta");
         state.next_tab(true);
         assert_eq!(state.viewer().unwrap().serial, second.serial);
+        // As teclas apertadas dentro da página; as de uma escondida não valem.
+        let key = |key| Happening::Tab(key);
+        state.viewer_event(first.serial, key(TabKey::Close));
+        assert_eq!(state.tabs().count(), 3);
+        state.viewer_event(second.serial, key(TabKey::Next(false)));
+        assert_eq!(state.viewer().unwrap().serial, first.serial);
+        state.viewer_event(first.serial, key(TabKey::New));
+        let blank = state.viewer().unwrap().serial;
+        assert_eq!(state.tabs().count(), 4);
+        state.viewer_event(blank, key(TabKey::Close));
+        assert_eq!(names(&state), ["Início", "y.io", "rs"]);
         // Fechada, volta a que se via antes.
+        state.select_tab(first.serial);
+        state.select_tab(second.serial);
         state.close_this_tab();
         assert_eq!(state.viewer().unwrap().serial, first.serial);
         let followed = state.viewer_event(first.serial, Happening::Follow("https://z.io".into()));

@@ -1937,6 +1937,13 @@ fn the_message_returns_to_the_box() {
     let sent = state.event(went(true, false));
     assert!(read(&sent));
     assert_eq!(state.composing().text, "olá\nmundo\n\nrascunho");
+    state.event(Event::Status {
+        session_id: "s".into(),
+        status: Status {
+            effort: Some("high".into()),
+            ..Status::default()
+        },
+    });
     // A releitura troca o que está na tela, e o rascunho fica.
     state.event(Event::History {
         item: item("s", r"C:\proj"),
@@ -1946,6 +1953,8 @@ fn the_message_returns_to_the_box() {
     });
     assert!(state.current().unwrap().entries.is_empty() && changed(&state).is_empty());
     assert!(state.composing().text.starts_with("olá"));
+    let status = &state.current().unwrap().status;
+    assert_eq!(status.effort.as_deref(), Some("high"), "o que já se sabia");
 
     // A primeira mensagem: começa outra conversa, na mesma pasta.
     let (mut state, id) = with_changes();
@@ -2040,10 +2049,14 @@ fn a_separate_copy_belongs_to_its_project() {
     state.event(Event::Copied {
         folder: r"D:\copias\proj-1".into(),
     });
-    state.event(Event::Session {
+    let sent = state.event(Event::Session {
         session_id: "s".into(),
         model: "m1".into(),
     });
+    let check = Command::CheckFolder {
+        work_dir: r"D:\copias\proj-1".into(),
+    };
+    assert!(sent.contains(&check), "para saber que ela tem git");
     let item = state.current().unwrap().item.clone();
     assert_eq!(
         (&*item.work_dir, item.project()),

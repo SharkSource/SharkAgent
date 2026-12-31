@@ -1,6 +1,6 @@
 //! O topo da página, com o título e as ações dela, e os avisos.
 
-use super::theme::{BODY, MARGIN, line};
+use super::theme::{BODY, MARGIN, glyph, line, named_button};
 use super::{Chat, Message, NARROW, adding, chat, library, settings, sidebar, theme};
 use crate::state::{Link, Page};
 use std::rc::Rc;
@@ -123,8 +123,7 @@ impl Chat {
         let adding_title;
         let (title, detail, actions) = match &state.page {
             Page::New => {
-                let settings = Button::new()
-                    .content("Abrir Conta")
+                let settings = named_button(glyph::PERSON, "Abrir Conta")
                     .on_click(context.message(Message::Open(Page::Account)));
                 let actions = self.lacks_model().then(|| keyed("settings", settings));
                 let browser = keyed("browser", chat::browser_button(state, palette, context));

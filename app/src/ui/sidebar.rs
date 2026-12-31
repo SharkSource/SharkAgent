@@ -2,6 +2,7 @@
 
 use super::theme::{BODY, Palette, glyph, icon, icon_button, line, text};
 use super::{Chat, Message, chat::checked};
+use crate::menus;
 use crate::protocol::{ConversationItem, Display, ItemChange};
 use crate::state::{MAX_FOLDERS, Page, Places, Project, ProjectChange, Signal, State, Target, same_folder};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,10 +11,8 @@ use windows_reactor::*;
 pub const WIDTH: f64 = 280.0;
 /// Só os ícones, com a lateral recolhida.
 pub const COMPACT: f64 = 48.0;
-/// Título, sinal e opções de uma conversa; mais larga, o item a cortaria.
-const ROW: f64 = 236.0;
-/// O mesmo depois de um ícone.
-const ROW_WITH_ICON: f64 = ROW - 32.0;
+/// Título, sinal e opções de uma linha, depois do ícone; mais larga, o item a cortaria.
+const ROW: f64 = 204.0;
 /// Seguido do nome, nos menus; sozinho, tira da seção.
 const SECTION: &str = "section:";
 /// As demais ficam em "Ver todas".
@@ -199,6 +198,7 @@ fn item(page: Page, glyph: &str, name: &str, selected: bool, hint: &str) -> Keye
 fn more(tag: &str, selected: bool, name: &str) -> KeyedView {
     let item = NavigationViewItem::new()
         .tag(tag)
+        .icon(Icon::font(glyph::LIST))
         .is_selected(selected)
         .content(name);
     keyed(tag, item)
@@ -229,7 +229,6 @@ fn project(
         line(&project.name, BODY, palette.primary),
         Border::new(),
         &project.name,
-        ROW_WITH_ICON,
         (&tag, highlight.hovered == Some(&tag)),
         menu.clone(),
         palette,
@@ -268,7 +267,6 @@ fn conversation(
             .vertical_alignment(VerticalAlignment::Center)
             .content(signal(palette, state.signal(&item.session_id))),
         &item.title,
-        ROW,
         (&item.session_id, hovered || selected),
         menu.clone(),
         palette,
@@ -276,6 +274,11 @@ fn conversation(
     );
     let view = NavigationViewItem::new()
         .tag(tag(&page))
+        .icon(Icon::font(if item.copy_of.is_empty() {
+            glyph::CHAT
+        } else {
+            glyph::FORK
+        }))
         .automation_name(format!("{}{mark}", item.title))
         .is_selected(selected)
         .content(content)
@@ -290,7 +293,6 @@ fn with_options(
     title: TextBlock,
     signal: Border,
     name: &str,
-    width: f64,
     (key, shown): (&str, bool),
     menu: Menu,
     palette: &Palette,
@@ -309,7 +311,7 @@ fn with_options(
     let content = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
         .column_spacing(4.0)
-        .width(width)
+        .width(ROW)
         .children((
             title,
             signal.grid_column(1),
@@ -336,34 +338,48 @@ fn with_options(
 /// Seções para onde dá para mover algo que está em `current`.
 fn section_items(places: &Places, current: &str) -> Vec<MenuItem> {
     let others = places.sections.iter().filter(|name| *name != current);
-    let others = others.map(|name| MenuItem::item(format!("{SECTION}{name}"), name.as_str()));
+    let others = others.map(|name| menus::item(format!("{SECTION}{name}"), glyph::TAG, name));
     let mut items: Vec<_> = others.collect();
     if !items.is_empty() {
         items.push(MenuItem::separator("sections"));
     }
-    items.push(MenuItem::item("new-section", "Nova seção"));
+    items.push(menus::item("new-section", glyph::ADD, "Nova seção"));
     if !current.is_empty() {
-        items.push(MenuItem::item(SECTION, format!("Tirar de {current}")));
+        items.push(menus::item(SECTION, glyph::CLOSE, &format!("Tirar de {current}")));
     }
     items
+}
+
+fn pin_item(pinned: bool) -> MenuItem {
+    if pinned {
+        menus::item("pin", glyph::UNPIN, "Desafixar")
+    } else {
+        menus::item("pin", glyph::PIN, "Fixar")
+    }
+}
+
+fn archive_item(archived: bool) -> MenuItem {
+    let name = if archived { "Desarquivar" } else { "Arquivar" };
+    menus::item("archive", glyph::ARCHIVE, name)
 }
 
 /// O que dá para fazer com um projeto.
 pub fn project_menu(places: &Places, project: &Project, context: &ViewContext<Chat>) -> Menu {
     let (pinned, archived) = (project.pinned, project.archived);
     let items = [
-        MenuItem::item("new", "Nova conversa"),
+        menus::item("new", glyph::ADD, "Nova conversa"),
         MenuItem::separator("first"),
-        MenuItem::item("pin", if pinned { "Desafixar" } else { "Fixar" }),
-        MenuItem::item("rename", "Mudar o nome"),
-        MenuItem::submenu(
+        pin_item(pinned),
+        menus::item("rename", glyph::RENAME, "Mudar o nome"),
+        menus::submenu(
             "group",
+            glyph::TAG,
             "Mover para a seção",
             section_items(places, &project.section),
         ),
         MenuItem::separator("second"),
-        MenuItem::item("archive", if archived { "Desarquivar" } else { "Arquivar" }),
-        MenuItem::item("delete", "Apagar"),
+        archive_item(archived),
+        menus::item("delete", glyph::DELETE, "Apagar"),
     ];
     let folder = project.work_dir.clone();
     let choose = move |key: Key| {
@@ -393,25 +409,25 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
     let others = others.filter(|(folder, _)| !same_folder(folder, item.project()));
     let others = others
         .take(MAX_FOLDERS)
-        .map(|(folder, label)| MenuItem::item(format!("{FOLDER}{folder}"), label.as_str()));
+        .map(|(folder, label)| menus::item(format!("{FOLDER}{folder}"), glyph::FOLDER, label));
     let mut folders: Vec<_> = others.collect();
     if !folders.is_empty() {
         folders.push(MenuItem::separator("folders"));
     }
-    folders.push(MenuItem::item("pick", "Escolher outra pasta"));
+    folders.push(menus::item("pick", glyph::OPEN_FOLDER, "Escolher outra pasta"));
 
     let sections = section_items(places, &item.section);
-    let either = |on: bool, yes: &'static str, no: &'static str| if on { yes } else { no };
     let mut items = vec![
-        MenuItem::item(
-            "unread",
-            either(item.unread, "Marcar como lida", "Marcar como não lida"),
-        ),
+        if item.unread {
+            menus::item("unread", glyph::SEEN, "Marcar como lida")
+        } else {
+            menus::item("unread", glyph::UNREAD, "Marcar como não lida")
+        },
         MenuItem::separator("first"),
-        MenuItem::item("pin", either(item.pinned, "Desafixar", "Fixar")),
-        MenuItem::item("rename", "Mudar o nome"),
-        MenuItem::submenu("move", "Mover para projeto", folders),
-        MenuItem::submenu("group", "Mover para a seção", sections),
+        pin_item(item.pinned),
+        menus::item("rename", glyph::RENAME, "Mudar o nome"),
+        menus::submenu("move", glyph::MOVE, "Mover para projeto", folders),
+        menus::submenu("group", glyph::TAG, "Mover para a seção", sections),
         MenuItem::separator("second"),
     ];
     // Só o Claude Code sabe continuar uma conversa, e as antigas não são dele.
@@ -422,17 +438,17 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
                 checked(name, *display == item.display),
             )
         });
-        items.push(MenuItem::submenu("display", "Exibição", displays));
-        items.push(MenuItem::item("fork", "Ramificar"));
+        items.push(menus::submenu("display", glyph::VIEW, "Exibição", displays));
+        items.push(menus::item("fork", glyph::FORK, "Ramificar"));
         if !item.outside {
-            items.push(MenuItem::item("terminal", "Abrir no terminal"));
+            items.push(menus::item("terminal", glyph::RUN, "Abrir no terminal"));
         }
     }
     items.extend([
-        MenuItem::item("export", "Exportar"),
+        menus::item("export", glyph::EXPORT, "Exportar"),
         MenuItem::separator("third"),
-        MenuItem::item("archive", either(item.archived, "Desarquivar", "Arquivar")),
-        MenuItem::item("delete", "Apagar"),
+        archive_item(item.archived),
+        menus::item("delete", glyph::DELETE, "Apagar"),
     ]);
     let item = item.clone();
     let choose = move |key: Key| {

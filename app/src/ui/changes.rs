@@ -3,7 +3,8 @@
 use super::answer::{inset, tally};
 use super::chat::change_block;
 use super::theme::{
-    BODY, CAPTION, CORNER, MARGIN, Palette, glyph, icon, icon_button, line, mono, prose, quiet_button, text,
+    BODY, CAPTION, CORNER, MARGIN, Palette, glyph, icon, icon_button, line, mono, named_button, prose,
+    quiet_button, text,
 };
 use super::{Chat, Message};
 use crate::diff::Block;
@@ -317,7 +318,15 @@ fn lines(row: &Row, palette: &Palette) -> Border {
         let see = quiet_button()
             .horizontal_alignment(HorizontalAlignment::Left)
             .automation_name(format!("Ver {}", row.path))
-            .content(line("Ver o arquivo", CAPTION, palette.primary))
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        icon(glyph::READ, palette.primary).font_size(12.0),
+                        line("Ver o arquivo", CAPTION, palette.primary),
+                    )),
+            )
             .on_click(move || links::open(&address));
         parts.push(keyed("see", see));
     }
@@ -501,8 +510,7 @@ pub fn usage(
     }
     // Na janela, o botão é o dela.
     if !in_dialog {
-        let compact = Button::new()
-            .content("Compactar agora")
+        let compact = named_button(glyph::SHRINK, "Compactar agora")
             .is_enabled(!conversation.entries.is_empty())
             .on_click(context.message(Message::Compact))
             .tooltip("Resume a conversa para liberar contexto");

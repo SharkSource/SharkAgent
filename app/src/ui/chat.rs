@@ -7,13 +7,15 @@ use super::files::{Files, FilesInput, file_glyph};
 use super::sidebar;
 use super::theme::{
     BODY, CAPTION, CORNER, MARGIN, OVERLAY_CORNER, Palette, READING, TITLE, card, code_family,
-    composer_button, glyph, icon, icon_button, labeled, line, mono, prose, quiet_button, text, with_fallback,
+    composer_button, glyph, icon, icon_button, labeled, line, mono, named_button, prose, quiet_button, text,
+    with_fallback,
 };
 use super::work::{self, FullStep, FullStepInput, HelperCard, HelperInput, Thought, ThoughtInput};
 use super::{Chat, Message, library};
 use crate::agent::paths::is_remote;
 use crate::content::{self, size};
 use crate::diff::{Block, Kind};
+use crate::menus;
 use crate::protocol::{Display, EFFORTS};
 use crate::state::{
     ChoiceKind, Conversation, Dictation, Entry, File, MAX_FOLDERS, Mention, Page, Signal, State, Step,
@@ -146,6 +148,7 @@ pub fn about(
 pub fn new_conversation(
     state: &State,
     focused: bool,
+    roomy: bool,
     palette: &Palette,
     refs: &Refs,
     context: &ViewContext<Chat>,
@@ -170,7 +173,7 @@ pub fn new_conversation(
                 .children((
                     title,
                     composer(state, focused, palette, refs, context),
-                    status_bar(state, palette, context),
+                    status_bar(state, roomy, palette, context),
                 )),
             // A lista fica no espaço livre de baixo, e nada se move.
             Grid::new()
@@ -185,7 +188,7 @@ pub fn new_conversation(
 pub fn conversation(
     state: &State,
     conversation: &Conversation,
-    focused: bool,
+    (focused, roomy): (bool, bool),
     palette: &Palette,
     refs: &Refs,
     context: &ViewContext<Chat>,
@@ -197,8 +200,7 @@ pub fn conversation(
         } else {
             let reason = "Esta conversa está aberta no terminal. Feche-a lá antes de continuar aqui: escrever nos dois lugares a dividiria em duas";
             let id = conversation.item.session_id.clone();
-            let here = Button::new()
-                .content("Continuar aqui")
+            let here = named_button(glyph::CHAT, "Continuar aqui")
                 .on_click(context.message(Message::Terminal(id, false)));
             (reason, vec![keyed("here", here)])
         };
@@ -218,7 +220,7 @@ pub fn conversation(
                 .max_width(READING)
                 .margin(Thickness::new(MARGIN, 0.0, MARGIN, 8.0))
                 .grid_row(3)
-                .children((status_bar(state, palette, context),)),
+                .children((status_bar(state, roomy, palette, context),)),
         ),
     ];
     if let Some(permission) = conversation.deciding() {
@@ -325,7 +327,15 @@ fn history(
                     let button = quiet_button()
                         .horizontal_alignment(HorizontalAlignment::Right)
                         .automation_name("Voltar até aqui")
-                        .content(line("Voltar até aqui", CAPTION, palette.secondary))
+                        .content(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(4.0)
+                                .children((
+                                    icon(glyph::UNDO, palette.secondary).font_size(12.0),
+                                    line("Voltar até aqui", CAPTION, palette.secondary),
+                                )),
+                        )
                         .on_click(context.message(Message::AskBack(id.clone())))
                         .tooltip("Volta os arquivos ou a conversa para antes desta mensagem");
                     keyed("back", button)
@@ -859,7 +869,8 @@ fn controls(state: &State, context: &ViewContext<Chat>) -> Grid {
 }
 
 /// Embaixo da caixa de mensagem: a pasta e o modo à esquerda; o modelo, o esforço e os limites à direita.
-fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
+/// Sem espaço (`roomy`), os da direita ficam só com o texto.
+fn status_bar(state: &State, roomy: bool, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let folder: View = match state.current() {
         Some(conversation) => {
             let folder = &conversation.item.work_dir;
@@ -869,7 +880,7 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
         }
         None => folder_menu(state, palette, context),
     };
-    let model = model_menu(state, palette, context);
+    let model = model_menu(state, roomy, palette, context);
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
         .column_spacing(8.0)
@@ -892,15 +903,20 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             Border::new()
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(2)
-                .content(limits_button(state, palette, context)),
+                .content(limits_button(state, roomy, palette, context)),
         ))
 }
 
 /// Abre o painel com os limites do plano; fora dele, nada do uso aparece.
-fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+fn limits_button(state: &State, roomy: bool, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    let content: View = if roomy {
+        labeled(glyph::GAUGE, "Limites", palette.primary).into()
+    } else {
+        line("Limites", BODY, palette.primary).into()
+    };
     quiet_button()
         .automation_name("Limites")
-        .content(line("Limites", BODY, palette.primary))
+        .content(content)
         .on_click(context.message(Message::ViewLimits))
         .flyout_with(
             Flyout::rich(usage_panel(state, false, palette, context))
@@ -1009,16 +1025,24 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
     const APART: &str = "apart";
     let places = state.places();
     let folders = places.folders.iter().take(MAX_FOLDERS);
-    let folders = folders.map(|(folder, label)| MenuItem::item(folder.as_str(), label.as_str()));
+    let folders = folders.map(|(folder, label)| menus::item(folder.as_str(), glyph::FOLDER, label));
     let pick = [
         MenuItem::separator("separator"),
-        MenuItem::item(PICK, "Escolher outra pasta"),
+        menus::item(PICK, glyph::OPEN_FOLDER, "Escolher outra pasta"),
     ];
     let apart = state.starts_apart();
     let copy = state.can_start_apart().then(|| {
         [
             MenuItem::separator("line"),
-            MenuItem::item(APART, checked("Trabalhar em uma cópia separada", apart)),
+            menus::item(
+                APART,
+                glyph::FORK,
+                if apart {
+                    "✓\u{2002}Trabalhar em uma cópia separada"
+                } else {
+                    "Trabalhar em uma cópia separada"
+                },
+            ),
         ]
     });
     let hint = if apart {
@@ -1034,7 +1058,13 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
     quiet_button()
         .automation_name("Pasta do projeto")
         .content(dropdown(
-            line(name, BODY, palette.primary).max_width(240.0),
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children((
+                    icon(glyph::FOLDER, palette.primary),
+                    line(name, BODY, palette.primary).max_width(240.0),
+                )),
             palette,
         ))
         .menu(Menu::new(
@@ -1049,7 +1079,7 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
 }
 
 /// Os modelos e, em um submenu, o esforço.
-fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+fn model_menu(state: &State, roomy: bool, palette: &Palette, context: &ViewContext<Chat>) -> View {
     let name = match (state.current(), state.selected_model()) {
         (Some(conversation), _) => state.model_name(conversation),
         (None, Some(model)) => &model.name,
@@ -1107,8 +1137,10 @@ fn model_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .keyed_children(
-            [keyed("model", line(name, BODY, palette.primary).max_width(200.0))]
+            roomy
+                .then(|| keyed("icon", icon(glyph::AGENT, palette.primary)))
                 .into_iter()
+                .chain([keyed("model", line(name, BODY, palette.primary).max_width(200.0))])
                 .chain(details.map(|detail| keyed(detail, line(detail, BODY, palette.secondary)))),
         );
     quiet_button()

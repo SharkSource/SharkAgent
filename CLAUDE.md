@@ -109,6 +109,8 @@ console.rs ◀───────────────Event──── (Ou
 - `AcceleratorKey` só tem algumas teclas; para as outras (o `O` de `Ctrl+O`), há o `on_preview_key_down` da janela.
 - O `TextBox` não expõe o cursor; por isso existe `caret.rs`.
 - O lado em que um `.menu()` abre também não é exposto: `menus.rs` o ajusta direto no WinUI, quando o botão recebe o foco. `winrt.rs` é a base comum dele e de `font.rs`.
+- O `MenuItem` não aceita ícone: use `menus::item` e `menus::submenu`, que anotam o ícone pelo rótulo, e `menus.rs` o põe no WinUI antes de o menu abrir. Os itens com a marca de escolhido (`checked`) ficam sem ícone.
+- Um botão com ícone e rótulo é `theme::named_button`, que segue a cor do botão e dá o nome aos leitores de tela. Ícone novo entra em `theme::glyph` e precisa existir nas duas fontes do Windows, `SegoeIcons.ttf` (11) e `segmdl2.ttf` (10).
 - Só o `TextBlock` tem `.font_family()`. Nos controles e no `RichTextBlock` a letra vem dos recursos do WinUI, que `font.rs` troca, e só vale para o que nasce depois: por isso a chave do corpo da janela inclui a letra.
 - A `NavigationView` esconde o `pane_header` quando recolhida; por isso o botão de abrir a lateral é também um item dela.
 - Um `Flyout` rico não fecha com um clique dentro dele: `menus::close_panel` o fecha.

@@ -4,7 +4,8 @@ use super::answer::{Answer, AnswerInput, counts};
 use super::chat::{Refs, change_block, code};
 use super::sidebar::signal;
 use super::theme::{
-    BODY, CAPTION, CORNER, MARGIN, Palette, READING, card, glyph, icon, line, mono, prose, quiet_button, text,
+    BODY, CAPTION, CORNER, MARGIN, Palette, READING, card, glyph, icon, line, mono, named_button, prose,
+    quiet_button, text,
 };
 use super::{Chat, Message};
 use crate::action::Stage;
@@ -409,17 +410,15 @@ fn questions(
         field(permission, "Outra resposta", &question.other, refs, context),
     ));
 
-    let answer = Button::new()
+    let answer = named_button(glyph::SEND, "Responder")
         .style(ButtonStyle::Accent)
         .min_width(96.0)
         .is_enabled(question.is_answered())
-        .content("Responder")
         .on_click(context.message(Message::Respond(id.clone())));
     let mut buttons = vec![keyed("answer", answer)];
     if form.at > 0 {
-        let back = Button::new()
+        let back = named_button(glyph::BACK, "Voltar")
             .min_width(96.0)
-            .content("Voltar")
             .on_click(context.message(Message::ShowQuestion(id.clone(), form.at - 1)));
         buttons.push(keyed("back", back));
     }

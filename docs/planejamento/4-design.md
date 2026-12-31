@@ -107,4 +107,5 @@ O app é só para computador, então não há versão de celular. Largura mínim
 - Contraste mínimo de 4,5:1 no texto.
 - Situação nunca só por cor: há também ícone ou texto.
 - Botões só com ícone têm nome para o leitor de tela e dica.
+- Ícone acompanha o texto nos itens de menu, nas conversas da lateral, nos cartões dos Ajustes e nos botões que fazem algo; nunca o substitui ali. Ficam sem ícone as escolhas com marca (✓) e os botões das janelas de confirmação. Com pouco espaço, a faixa da caixa perde primeiro os do modelo e dos limites.
 - Respeita o alto contraste e a redução de animações do Windows.

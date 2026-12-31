@@ -4,7 +4,8 @@
 use super::answer::{Answer, AnswerInput, Steps, StepsInput, fold, inset, step};
 use super::chat::change_block;
 use super::theme::{
-    BODY, CAPTION, Palette, card, glyph, icon, icon_button, line, mono, prose, quiet_button, text,
+    BODY, CAPTION, Palette, card, glyph, icon, icon_button, line, mono, named_button, prose, quiet_button,
+    text,
 };
 use super::{Chat, Message};
 use crate::action::{Action, Stage, duration};
@@ -285,8 +286,7 @@ impl Component for HelperCard {
         let mut top = vec![keyed("header", header)];
         if running {
             let on_stop = input.on_stop.clone();
-            let stop = Button::new()
-                .content("Parar")
+            let stop = named_button(glyph::STOP, "Parar")
                 .automation_name(format!("Parar {}", helper.name()))
                 .margin(Thickness::new(4.0, 0.0, 12.0, 0.0))
                 .on_click(move || on_stop.call(()))
@@ -398,8 +398,7 @@ fn task_row(
         ),
     ];
     if task.is_running() {
-        let stop = Button::new()
-            .content("Parar")
+        let stop = named_button(glyph::STOP, "Parar")
             .automation_name(format!("Parar {}", task.name))
             .on_click(context.message(Message::StopTask(task.id.clone())))
             .grid_column(2);

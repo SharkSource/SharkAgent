@@ -28,11 +28,35 @@ const PATIENCE: Duration = Duration::from_secs(15);
 
 const CLOSE: &str = "fechar";
 const FAILED: &str = "falhou";
-/// `Esc` vale também com o foco dentro da página, a menos que ela o use.
-const KEYS: &str = r#"if (window === top) addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !event.defaultPrevented && !document.fullscreenElement)
-    window.chrome.webview.postMessage("fechar");
-});"#;
+/// `Esc` vale também com o foco dentro da página, a menos que ela o use, e as teclas das abas valem
+/// sempre, como em um navegador.
+const KEYS: &str = r#"if (window === top) {
+  const send = window.chrome.webview.postMessage.bind(window.chrome.webview);
+  addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.defaultPrevented && !document.fullscreenElement) send("fechar");
+  });
+  addEventListener("keydown", (event) => {
+    if (!event.isTrusted || !event.ctrlKey || event.altKey) return;
+    const name = { t: "nova aba", w: "fechar aba", tab: event.shiftKey ? "aba anterior" : "outra aba" }[event.key.toLowerCase()];
+    if (!name || (event.shiftKey && event.key !== "Tab")) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) send(name);
+  }, true);
+}"#;
+/// `Ctrl`, para o Windows.
+const CONTROL: i32 = 0x11;
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+}
+
+/// Uma página também pode mandar essas mensagens: sem a tecla apertada, ela não mexe nas abas.
+fn holds_control() -> bool {
+    // SAFETY: só pergunta ao Windows por uma tecla.
+    unsafe { GetAsyncKeyState(CONTROL) != 0 }
+}
 
 /// O que acontece no Visor.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +76,16 @@ pub enum Happening {
     Titled(String, String),
     /// `Esc`, que a página não usou.
     Leave,
+    /// Uma tecla das abas, apertada dentro da página.
+    Tab(TabKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabKey {
+    New,
+    Close,
+    /// A do lado; `true`, a anterior.
+    Next(bool),
 }
 
 /// A pasta dos dados: um perfil para os sites, um para os que o Claude usa e outro, sem rede, para
@@ -355,6 +389,13 @@ fn events(
     events.push(web.on_web_message_received(move |message| {
         match message.try_web_message_as_string().as_deref() {
             Ok(CLOSE) => event.call(Happening::Leave),
+            Ok(name @ ("nova aba" | "fechar aba" | "outra aba" | "aba anterior")) if holds_control() => {
+                event.call(Happening::Tab(match name {
+                    "nova aba" => TabKey::New,
+                    "fechar aba" => TabKey::Close,
+                    name => TabKey::Next(name == "aba anterior"),
+                }));
+            }
             Ok(FAILED) => event.call(Happening::Failed(format!(
                 "Não foi possível mostrar {title}: o formato não é conhecido ou o arquivo está incompleto"
             ))),

@@ -734,6 +734,13 @@ impl State {
             Some(conversation) => {
                 conversation.entries = entries.collect();
                 conversation.count_changes();
+                let mut status = status;
+                if conversation.active_model == item.model {
+                    // Com o agente fechado, o histórico não diz o que ele já tinha informado.
+                    let known = std::mem::take(&mut conversation.status);
+                    status.model = known.model;
+                    status.effort = status.effort.or(known.effort);
+                }
                 (conversation.busy, conversation.status) = (busy, status);
                 conversation.active_model.clone_from(&item.model);
                 (conversation.item, conversation.outdated) = (item, false);
@@ -778,7 +785,13 @@ impl State {
             // Vale só para esta conversa.
             self.mode = Mode::Manual;
         }
-        let say = conversation.say(message);
+        let mut commands = vec![conversation.say(message)];
+        if !conversation.item.copy_of.is_empty() {
+            // É uma pasta nova: a tela ainda não sabe nada dela.
+            commands.push(Command::CheckFolder {
+                work_dir: conversation.item.work_dir.clone(),
+            });
+        }
         self.open.insert(session_id.clone(), conversation);
         self.move_tabs(&session_id);
         // Se o usuário já foi para outra tela, a conversa começa em segundo plano.
@@ -786,6 +799,6 @@ impl State {
             self.page = Page::Conversation(session_id);
             self.read_along();
         }
-        vec![say]
+        commands
     }
 }

@@ -2,11 +2,12 @@
 
 use super::sidebar::{ago, conversation_menu, project_menu};
 use super::theme::{
-    BODY, CAPTION, MARGIN, PAGE, Palette, ROW, card, code_family, glyph, group, icon, icon_button, line, row,
-    switch as toggle, text, with_fallback,
+    BODY, CAPTION, MARGIN, PAGE, Palette, ROW, card, code_family, glyph, group, icon, icon_button, line,
+    named_button, row, switch as toggle, text, with_fallback,
 };
 use super::{Chat, Message};
 use crate::adding::Step;
+use crate::menus;
 use crate::protocol::{FolderTrust, LibraryChange, Plugin, Server, Skill, SkillSource};
 use crate::state::{Check, ImportForm, Page, State, folder_name, short_path, size_label};
 use windows_reactor::*;
@@ -92,9 +93,7 @@ pub fn skills(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             "Você escolheu não confiar em {}. O que vem nesta pasta não é usado",
             folder_name(&folder.folder)
         );
-        let allow = Button::new()
-            .content("Confiar")
-            .on_click(context.message(Message::Trust(true)));
+        let allow = named_button(glyph::SHIELD, "Confiar").on_click(context.message(Message::Trust(true)));
         rows.push(keyed("off", notice(&off, vec![keyed("allow", allow)], palette)));
     }
     let intro = "Instruções prontas para uma tarefa. Escolha uma ou digite @ na mensagem; o agente também pode sugerir";
@@ -182,9 +181,9 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
     };
     let mut items = Vec::new();
     if skill.off {
-        items.push(MenuItem::item("switch", "Ligar"));
+        items.push(menus::item("switch", glyph::POWER, "Ligar"));
     } else {
-        items.push(MenuItem::item("auto", auto));
+        items.push(menus::item("auto", glyph::AGENT, auto));
     }
     let folder = folder_name(work_dir);
     if !folder.is_empty() && !skill.off {
@@ -193,24 +192,24 @@ fn skill_menu(skill: &Skill, work_dir: &str, context: &ViewContext<Chat>) -> Men
         } else {
             format!("Usar sempre em {folder} ({})", size_label(skill.size))
         };
-        items.push(MenuItem::item("always", always));
+        items.push(menus::item("always", glyph::FOLDER, &always));
     }
     if !skill.off && skill.source == SkillSource::User {
-        items.push(MenuItem::item("switch", "Desligar"));
+        items.push(menus::item("switch", glyph::POWER, "Desligar"));
     }
     if !skill.origin.is_empty() {
         items.extend([
             MenuItem::separator("origin"),
-            MenuItem::item("update", update_label(&skill.origin)),
+            menus::item("update", glyph::UPDATE, &update_label(&skill.origin)),
         ]);
     }
     let last = match skill.source {
-        SkillSource::User => Some(("remove", "Remover")),
-        SkillSource::Project => Some(("distrust", "Deixar de confiar nesta pasta")),
+        SkillSource::User => Some(("remove", glyph::DELETE, "Remover")),
+        SkillSource::Project => Some(("distrust", glyph::SHIELD, "Deixar de confiar nesta pasta")),
         SkillSource::Plugin => None,
     };
-    if let Some((key, label)) = last {
-        items.extend([MenuItem::separator("separator"), MenuItem::item(key, label)]);
+    if let Some((key, glyph, label)) = last {
+        items.extend([MenuItem::separator("separator"), menus::item(key, glyph, label)]);
     }
     let (name, auto, always, off) = (skill.name.clone(), skill.auto, skill.always, skill.off);
     Menu::new(
@@ -244,10 +243,8 @@ pub fn trust_question(
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Border {
-    let answer = |name: &str, trusted| {
-        let button = Button::new()
-            .content(name)
-            .on_click(context.message(Message::Trust(trusted)));
+    let answer = |glyph, name: &str, trusted| {
+        let button = named_button(glyph, name).on_click(context.message(Message::Trust(trusted)));
         keyed(name, button)
     };
     let question = format!("Confiar em {}?", folder_name(&folder.folder));
@@ -268,7 +265,10 @@ pub fn trust_question(
     let actions = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
-        .keyed_children([answer("Confiar", true), answer("Abrir sem isto", false)]);
+        .keyed_children([
+            answer(glyph::SHIELD, "Confiar", true),
+            answer(glyph::CLOSE, "Abrir sem isto", false),
+        ]);
     let content = StackPanel::new().spacing(12.0).children((
         text(question, BODY, palette.primary).font_weight(FontWeight::SEMI_BOLD),
         wrapped(why.to_owned(), palette.primary),
@@ -309,10 +309,10 @@ pub fn plugins(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         let (id, name) = (plugin.id.clone(), plugin.name.clone());
         let mut items = Vec::new();
         if !plugin.origin.is_empty() {
-            let update = MenuItem::item("update", update_label(&plugin.origin));
+            let update = menus::item("update", glyph::UPDATE, &update_label(&plugin.origin));
             items.extend([update, MenuItem::separator("separator")]);
         }
-        items.push(MenuItem::item("remove", "Remover"));
+        items.push(menus::item("remove", glyph::DELETE, "Remover"));
         let menu = Menu::new(
             items,
             context.callback(move |key: Key| {
@@ -400,12 +400,12 @@ fn server_row(
         Some(Check::Failed(reason)) => reason,
         _ => &about,
     };
-    let mut items = vec![MenuItem::item("check", "Testar")];
+    let mut items = vec![menus::item("check", glyph::REFRESH, "Testar")];
     if server.plugin.is_none() {
         items.extend([
-            MenuItem::item("edit", "Editar"),
+            menus::item("edit", glyph::EDIT, "Editar"),
             MenuItem::separator("separator"),
-            MenuItem::item("remove", "Remover"),
+            menus::item("remove", glyph::DELETE, "Remover"),
         ]);
     }
     let name = server.name.clone();
@@ -447,21 +447,18 @@ fn server_row(
 }
 
 pub fn server_actions(context: &ViewContext<Chat>) -> Vec<KeyedView> {
-    let add = Button::new()
+    let add = named_button(glyph::ADD, "Adicionar")
         .style(ButtonStyle::Accent)
         .automation_name("Adicionar servidor")
-        .content("Adicionar")
         .on_click(context.message(Message::EditServer(None)));
     vec![keyed("add-server", add)]
 }
 
 pub fn actions(context: &ViewContext<Chat>) -> Vec<KeyedView> {
-    let import = Button::new()
-        .content("Importar do Claude Code")
+    let import = named_button(glyph::IMPORT, "Importar do Claude Code")
         .on_click(context.message(Message::FindImports));
-    let add = Button::new()
+    let add = named_button(glyph::ADD, "Adicionar")
         .style(ButtonStyle::Accent)
-        .content("Adicionar")
         .on_click(context.message(Message::Add(Step::Start)));
     vec![keyed("import", import), keyed("add", add)]
 }

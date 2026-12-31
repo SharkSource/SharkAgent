@@ -102,7 +102,7 @@ Regras para todas as etapas:
 - **Conferir:** alterar três arquivos, voltar e comparar com o git. Repetir em uma pasta sem git. Criar uma conversa em cópia separada.
 - **Pronto:** os números mostrados antes de voltar são os que mudam de fato.
 - **Escolhas (30/12/2026):** alterações em uma aba do painel ao lado; volta em uma janela com tudo, sem nada escolhido; cópia arquivada de como a conversa estava; contexto dentro de **Limites**.
-- **Situação:** construída em 30/12/2026. Conferido com o Claude Code de verdade: alterar, ver os números e voltar, com e sem git; quatro turnos cortados de uma vez, com o Claude lembrando só do que ficou; e a medida do contexto. **Falta conferir na janela**, nos dois temas.
+- **Situação:** construída em 30/12/2026. Conferido com o Claude Code de verdade: alterar, ver os números e voltar, com e sem git; quatro turnos cortados de uma vez, com o Claude lembrando só do que ficou; e a medida do contexto. As telas foram conferidas na janela, nos dois temas, com o SDK falso. Nessa conferência: a cópia separada passou a mostrar "Da pasta (git)", o esforço continua na faixa depois de voltar, e `Ctrl+T`, `Ctrl+Tab` e `Ctrl+W` passaram a valer com o foco dentro de uma página. A pedido do usuário, os menus, a lateral, a faixa da caixa, os botões e os Ajustes ganharam ícones.
 
 ## Etapa 8 — Extensões
 

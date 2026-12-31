@@ -2,7 +2,7 @@
 
 use super::chat::Refs;
 use super::theme::{
-    BODY, CAPTION, MARGIN, Palette, code_family, glyph, icon, icon_button, line, prose, text,
+    BODY, CAPTION, MARGIN, Palette, code_family, glyph, icon, icon_button, line, named_button, prose, text,
 };
 use super::{Chat, Message};
 use super::{changes, files, tabs};
@@ -325,10 +325,10 @@ fn address_box(viewer: &Viewer, refs: &Refs, context: &ViewContext<Chat>) -> Bor
 
 /// Quem está usando a página do Claude, e o botão para trocar.
 fn driver(viewer: &Viewer, palette: &Palette, context: &ViewContext<Chat>) -> Option<Border> {
-    let (said, button, held) = match viewer.driver {
+    let (said, glyph, button, held) = match viewer.driver {
         Driver::User => return None,
-        Driver::Claude => ("O Claude está usando esta página", "Assumir", true),
-        Driver::Taken => ("Você assumiu a página", "Devolver ao Claude", false),
+        Driver::Claude => ("O Claude está usando esta página", glyph::PERSON, "Assumir", true),
+        Driver::Taken => ("Você assumiu a página", glyph::AGENT, "Devolver ao Claude", false),
     };
     let said = text(said, BODY, palette.primary).text_wrapping(TextWrapping::Wrap);
     let row = Grid::new()
@@ -337,8 +337,7 @@ fn driver(viewer: &Viewer, palette: &Palette, context: &ViewContext<Chat>) -> Op
         .children((
             icon(glyph::AGENT, palette.secondary).vertical_alignment(VerticalAlignment::Center),
             said.vertical_alignment(VerticalAlignment::Center).grid_column(1),
-            Button::new()
-                .content(button)
+            named_button(glyph, button)
                 .on_click(context.message(Message::HoldPage(held)))
                 .grid_column(2),
         ));
@@ -407,23 +406,29 @@ fn way_out(viewer: &Viewer) -> Option<(&'static str, &'static str, Message)> {
 
 /// O motivo de não haver o que mostrar e o que dá para fazer.
 fn trouble(viewer: &Viewer, problem: &str, palette: &Palette, context: &ViewContext<Chat>) -> StackPanel {
-    let button = |name: &str, message| Button::new().content(name).on_click(context.message(message));
+    let button = |glyph, name: &str, message| named_button(glyph, name).on_click(context.message(message));
     let mut actions = Vec::new();
     let can_retry = match &viewer.shown {
         Shown::File { found, .. } => found.has_view(),
         _ => true,
     };
     if can_retry {
-        actions.push(keyed("again", button("Tentar de novo", Message::ReloadViewer)));
+        actions.push(keyed(
+            "again",
+            button(glyph::REFRESH, "Tentar de novo", Message::ReloadViewer),
+        ));
     }
-    if let Some((_, name, message)) = way_out(viewer) {
-        actions.push(keyed("out", button(name, message)));
+    if let Some((glyph, name, message)) = way_out(viewer) {
+        actions.push(keyed("out", button(glyph, name, message)));
     }
     if let Shown::File { found, .. } = &viewer.shown
         && found.can_launch()
     {
         let message = Message::Reveal(found.path.clone());
-        actions.push(keyed("folder", button("Mostrar na pasta", message)));
+        actions.push(keyed(
+            "folder",
+            button(glyph::FOLDER, "Mostrar na pasta", message),
+        ));
     }
     let detail = match &viewer.shown {
         Shown::File { found, .. } => format!("{} · {}", found.name(), found.about()),

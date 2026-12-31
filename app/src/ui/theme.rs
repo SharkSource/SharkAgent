@@ -224,6 +224,37 @@ pub mod glyph {
     pub const RADIO_ON: &str = "\u{ECCB}";
     pub const BOX_OFF: &str = "\u{E739}";
     pub const BOX_ON: &str = "\u{E73A}";
+    pub const PIN: &str = "\u{E718}";
+    pub const UNPIN: &str = "\u{E77A}";
+    pub const RENAME: &str = "\u{E8AC}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const ARCHIVE: &str = "\u{E7B8}";
+    pub const UNREAD: &str = "\u{E715}";
+    pub const SEEN: &str = "\u{E8C3}";
+    pub const MOVE: &str = "\u{E8DE}";
+    pub const TAG: &str = "\u{E8EC}";
+    pub const OPEN_FOLDER: &str = "\u{E838}";
+    pub const FORK: &str = "\u{F003}";
+    pub const EXPORT: &str = "\u{EDE1}";
+    pub const IMPORT: &str = "\u{E8B5}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const VIEW: &str = "\u{E890}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const LIST: &str = "\u{EA37}";
+    pub const GAUGE: &str = "\u{EC4A}";
+    pub const FONT: &str = "\u{E8D2}";
+    pub const CODE: &str = "\u{E943}";
+    pub const THEME: &str = "\u{E790}";
+    pub const SHIELD: &str = "\u{EA18}";
+    pub const UPDATE: &str = "\u{E895}";
+    pub const PERSON: &str = "\u{E77B}";
+    pub const LIBRARY: &str = "\u{E8F1}";
+    pub const INFO: &str = "\u{E946}";
+    pub const ERASE: &str = "\u{E75C}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const SPEAKER: &str = "\u{E7F5}";
+    pub const SEND: &str = "\u{E724}";
+    pub const SHRINK: &str = RESTORE;
 }
 
 /// Todo ícone tem 16px e ocupa uma coluna de 16, para os rótulos se alinharem.
@@ -268,6 +299,23 @@ pub fn labeled(glyph: &str, name: impl AsRef<str>, color: Color) -> StackPanel {
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .children((icon(glyph, color), line(name, BODY, color)))
+}
+
+/// Botão com ícone e rótulo, que seguem a cor dele: a de destaque, a de desligado…
+pub fn named_button(glyph: &str, name: impl AsRef<str>) -> Button {
+    let name = name.as_ref();
+    let icon = FontIcon::new().glyph(glyph).font_size(16.0).width(16.0);
+    let label = TextBlock::new()
+        .text(name)
+        .font_family(face(family(), BODY))
+        .font_size(BODY)
+        .vertical_alignment(VerticalAlignment::Center);
+    Button::new().automation_name(name).content(
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((icon, label)),
+    )
 }
 
 /// Botão discreto com texto.
