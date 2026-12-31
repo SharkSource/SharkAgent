@@ -1,6 +1,6 @@
 //! O que o Claude Code tem além dele mesmo: skills, plugins, lojas, agentes e servidores MCP.
 
-use super::Brought;
+use super::{Brought, ExtraFolder, Rule};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -193,6 +193,30 @@ pub enum Extension {
     Reconnect(String),
     /// Abre o navegador para o usuário entrar.
     Login(String),
+    /// Grava regras novas, no lugar de `old`, se há uma.
+    SaveRules {
+        rules: Vec<Rule>,
+        old: Option<Rule>,
+    },
+    RemoveRule(Rule),
+    AddFolder(ExtraFolder),
+    RemoveFolder(ExtraFolder),
+    /// A janela gravou um texto, por `agent::memory`: ele não passa por aqui.
+    MemorySaved(String),
+    RemoveMemory(String),
+    /// As anotações que o Claude faz sozinho.
+    Notes(bool),
+}
+
+/// O que uma mudança muda, e que lista fazer de novo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Subject {
+    /// Skills, plugins e agentes.
+    Extensions,
+    Servers,
+    Stores,
+    Rules,
+    Memory,
 }
 
 impl Extension {
@@ -212,6 +236,42 @@ impl Extension {
             | Self::ServerSaved(name)
             | Self::Reconnect(name)
             | Self::Login(name) => format!("server:{name}"),
+            Self::SaveRules { rules, old } => {
+                let rule = old.as_ref().or(rules.first());
+                rule.map_or_else(String::new, rule_item)
+            }
+            Self::RemoveRule(rule) => rule_item(rule),
+            Self::AddFolder(extra) | Self::RemoveFolder(extra) => {
+                format!("folder:{:?}:{}", extra.scope, extra.folder)
+            }
+            Self::MemorySaved(file) | Self::RemoveMemory(file) => format!("memory:{file}"),
+            Self::Notes(_) => "notes:".to_owned(),
         }
     }
+
+    pub fn subject(&self) -> Subject {
+        match self {
+            Self::Skill { .. }
+            | Self::RemoveSkill(_)
+            | Self::RemoveAgent(_)
+            | Self::Plugin { .. }
+            | Self::InstallPlugin(_)
+            | Self::UpdatePlugin { .. }
+            | Self::RemovePlugin { .. } => Subject::Extensions,
+            Self::AddStore(_) | Self::UpdateStore(_) | Self::RemoveStore(_) => Subject::Stores,
+            Self::Server { .. }
+            | Self::RemoveServer { .. }
+            | Self::ServerSaved(_)
+            | Self::Reconnect(_)
+            | Self::Login(_) => Subject::Servers,
+            Self::SaveRules { .. } | Self::RemoveRule(_) | Self::AddFolder(_) | Self::RemoveFolder(_) => {
+                Subject::Rules
+            }
+            Self::MemorySaved(_) | Self::RemoveMemory(_) | Self::Notes(_) => Subject::Memory,
+        }
+    }
+}
+
+fn rule_item(rule: &Rule) -> String {
+    format!("rule:{:?}:{}:{}", rule.scope, rule.effect.word(), rule.text)
 }

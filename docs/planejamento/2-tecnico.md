@@ -96,6 +96,8 @@ app/src/agent/
 ├── plugins.rs, runs.rs   novos: plugins, lojas e o que eles podem executar
 ├── servers.rs            refeito: servidores do Claude Code e o formulário
 ├── rules.rs              novo: regras nos settings.json do Claude Code
+├── memory.rs             novo: os CLAUDE.md e as anotações do Claude
+├── fields.rs             novo: muda um campo e mantém os outros
 ├── sessions.rs           novo: sessões do Claude Code + marcas do app
 ├── trust.rs              novo: confiança na pasta
 ├── terminal.rs           novo: conversas abertas em um terminal
@@ -118,7 +120,7 @@ app/src/agent/
 
 ## Regras que mudam
 
-- **Antes:** o app nunca altera `~/.claude`. **Agora:** altera só a pedido do usuário, na tela, e pelo próprio Claude Code (SDK ou `claude …`). As exceções são os `CLAUDE.md`, as regras de permissão e o `skillOverrides` nos `settings.json`, gravados por `disk::replace`, e as pastas de skills e arquivos de agentes que ele instala ou apaga.
+- **Antes:** o app nunca altera `~/.claude`. **Agora:** altera só a pedido do usuário, na tela, e pelo próprio Claude Code (SDK ou `claude …`). As exceções são os `CLAUDE.md`, as anotações, as regras de permissão, o `autoMemoryEnabled` e o `skillOverrides` nos `settings.json`, gravados por `disk::replace`, e as pastas de skills e arquivos de agentes que ele instala ou apaga.
 - **Antes:** só as skills da pasta pediam confiança. **Agora:** a confiança vale para tudo o que vem na pasta. Os tipos do SDK avisam que os hooks do projeto rodam sem perguntar, então a pasta sem confiança abre só com `settingSources: ['user']`.
 
 ## Segurança
@@ -243,7 +245,7 @@ Na construção:
 | Atualização do Claude Code quebra algo | Teste de cobertura a cada versão nova e a saída "Abrir no terminal" |
 | Queda da ponte afeta todas as conversas | Religar sozinha e retomar cada uma por `resume` |
 | Conversa aberta no app e no terminal ao mesmo tempo | O app fecha a dele antes de abrir o terminal (F19) |
-| O app estragar um `settings.json` do Claude Code | Ler de novo antes de gravar, manter campos desconhecidos, recusar arquivo inválido e guardar uma cópia da versão anterior |
+| O app estragar um `settings.json` do Claude Code | Ler de novo antes de gravar, manter o texto dos campos desconhecidos, recusar arquivo inválido e gravar por inteiro ou nada |
 | Windows 10 sem o WebView2 | O Visor diz o que falta, e os arquivos abrem pelo programa do Windows. A máquina windows-2022 do teste confere |
 | Reforma longa sem versão utilizável | Cada etapa do `6-plano.md` termina com o app funcionando |
 
@@ -255,3 +257,12 @@ Na construção:
 - `mcpServerStatus` responde em cerca de 0,4 s, com os servidores ainda em `pending`; o app pergunta de novo até eles se ligarem. Os de plugin se chamam `plugin:<plugin>:<nome>`.
 - `toggleMcpServer` grava em `disabledMcpServers`, só da pasta. Não há comando para mudar um servidor: o app o retira e põe o novo; se o novo for recusado, o de antes volta.
 - `claude mcp add-json <nome> -` lê a configuração pela entrada. Dentro de uma sessão do Claude Code ele a recusa, e por isso esse passo só foi testado com um Claude Code de mentira.
+
+## Descobertas da etapa 9 (31/12/2026)
+
+- As configurações do projeto são só as da pasta aberta. As das pastas acima, até a raiz do git, não são lidas.
+- `resolveSettings({ settingSources: [] })` devolve só o que a empresa definiu, em cerca de 0,1 s e sem gastar cota.
+- Dentro de uma regra, `(`, `)` e `\` levam uma `\` antes: `Bash(node -e "f\(1\)")`. Um caminho absoluto do Windows começa com duas barras: `Read(//d/Fotos/**)`.
+- Os `CLAUDE.md` são lidos da pasta mais alta para a atual. O Claude Code não leu o `AGENTS.md`. Uma regra com `paths` no cabeçalho só entra com os arquivos que combinam.
+- As anotações ficam na pasta com o nome da raiz do git; em uma cópia separada, a do repositório principal.
+- Trocar um arquivo que outro programa está lendo dá "Acesso negado". `disk::replace` insiste por até 0,4 s.

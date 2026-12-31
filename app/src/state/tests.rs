@@ -2138,3 +2138,124 @@ fn a_separate_copy_belongs_to_its_project() {
     assert_eq!(state.work_dir, r"C:\proj");
     assert!(!state.starts_apart(), "vale só para uma");
 }
+
+fn text_of(content: &str, name: &str) -> crate::agent::memory::Text {
+    let file = std::env::temp_dir().join(format!("sharkagent-{name}-{}.md", std::process::id()));
+    std::fs::write(&file, content).unwrap();
+    let text = crate::agent::memory::load(&file).unwrap().unwrap();
+    std::fs::remove_file(file).unwrap();
+    text
+}
+
+#[test]
+fn an_unsaved_text_is_never_lost_in_silence() {
+    use crate::agent::memory::Saved;
+    let mut state = ready();
+    state.show(Page::Memory);
+    assert!(state.can_write("a.md", "a"));
+    let before = text_of("um\ndois\n", "antes");
+    state.open_text("a.md".into(), "a".into(), Ok(Some(before.clone())));
+    assert_eq!(state.page, Page::Write);
+    // O WinUI devolve o próprio texto, com o separador dele.
+    state.write("um\rdois\r".into());
+    assert!(state.unsaved().is_none() && state.save_text().is_none());
+
+    state.write("um\rtrês\r".into());
+    state.show(Page::New);
+    assert!(
+        state.unsaved().is_some(),
+        "sair da página guarda o que foi escrito"
+    );
+    assert!(!state.can_write("a.md", "a"));
+    assert_eq!(state.page, Page::Write, "volta ao mesmo texto");
+    assert!(!state.can_write("b.md", "b"));
+    assert!(matches!(&state.dialog, Some(Dialog::Discard { file, .. }) if file == "b.md"));
+    state.dialog = None;
+
+    let (_, base, content) = state.save_text().unwrap();
+    assert_eq!((base, content.as_str()), (Some(before), "um\ntrês\n"));
+    assert!(state.save_text().is_none(), "uma gravação de cada vez");
+    // O arquivo mudou enquanto isso: o usuário escolhe.
+    let theirs = text_of("um\nquatro\n", "deles");
+    state.text_saved("a.md", Ok(Saved::Changed(Some(theirs.clone()))));
+    let clash = state.writing.as_ref().unwrap().clash.as_ref().unwrap();
+    let kinds: Vec<_> = clash.blocks.iter().map(|block| block.kind).collect();
+    use crate::diff::Kind;
+    assert_eq!(kinds, [Kind::Same, Kind::Removed, Kind::Added]);
+    assert!(state.save_text().is_none(), "nada é gravado antes da escolha");
+
+    let mut other = state.writing.clone();
+    std::mem::swap(&mut state.writing, &mut other);
+    state.keep_theirs();
+    assert_eq!(state.writing.as_ref().unwrap().text, "um\rquatro\r");
+    assert!(state.unsaved().is_none());
+
+    state.writing = other;
+    let (_, base, content) = state.keep_mine().unwrap();
+    assert_eq!((base, content.as_str()), (Some(theirs), "um\ntrês\n"));
+    let commands = state.text_saved("a.md", Ok(Saved::Done(text_of("um\ntrês\n", "fim"))));
+    let saved = Extension::MemorySaved("a.md".into());
+    assert!(matches!(&commands[..], [Command::Extend { change, .. }] if *change == saved));
+    assert!(state.unsaved().is_none());
+    state.show(Page::New);
+    assert!(state.writing.is_none());
+}
+
+#[test]
+fn a_deleted_text_can_stay_deleted() {
+    use crate::agent::memory::Saved;
+    let mut state = ready();
+    let before = text_of("um\n", "apagado");
+    state.open_text("a.md".into(), "a".into(), Ok(Some(before)));
+    state.write("dois".into());
+    state.save_text().unwrap();
+    state.text_saved("a.md", Ok(Saved::Changed(None)));
+    state.keep_theirs();
+    assert!(state.writing.is_none());
+    assert_eq!(state.page, Page::Memory);
+}
+
+#[test]
+fn rules_are_grouped_and_never_repeated() {
+    use crate::agent::rules::RuleForm;
+    use crate::protocol::{Effect, Rule, RuleBook};
+    let mut state = ready();
+    let work_dir = state.work_dir.clone();
+    let commands = state.show(Page::Rules);
+    assert!(commands.contains(&Command::ListRules {
+        work_dir: work_dir.clone()
+    }));
+    let rule = |effect, text: &str| Rule {
+        effect,
+        text: text.into(),
+        scope: Scope::User,
+    };
+    let rules = vec![
+        rule(Effect::Allow, "Bash(ls)"),
+        rule(Effect::Allow, "PowerShell(ls)"),
+        rule(Effect::Deny, "Read(.env)"),
+    ];
+    let book = |rules: Vec<Rule>| Event::Rules {
+        work_dir: work_dir.clone(),
+        book: RuleBook {
+            rules,
+            ..RuleBook::default()
+        },
+        problem: None,
+    };
+    state.event(book(rules.clone()));
+    let groups = state.rule_groups().into_iter();
+    let groups: Vec<_> = groups.map(|(effect, rules)| (effect, rules.len())).collect();
+    assert_eq!(groups, [(Effect::Deny, 1), (Effect::Allow, 2)]);
+
+    let mut form = RuleForm::new(Scope::User);
+    assert!(state.rule_problem(&form).is_some(), "ainda vazio");
+    (form.text, form.whole) = ("ls".into(), false);
+    assert_eq!(state.rule_problem(&form), Some("Esta regra já existe"));
+    form.whole = true;
+    assert_eq!(state.rule_problem(&form), None);
+    assert_eq!(state.save_rule(&form).len(), 1);
+
+    let form = RuleForm::open(&rules[0]);
+    assert!(state.save_rule(&form).is_empty(), "nada mudou");
+}

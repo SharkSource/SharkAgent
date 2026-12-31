@@ -53,10 +53,12 @@ app/src/
 │   ├── skills.rs     skills e agentes: leitura, ligar, desligar e apagar
 │   ├── plugins.rs    plugins e lojas
 │   ├── servers.rs    servidores MCP: o que mostrar e o formulário
+│   ├── rules.rs      regras de permissão, pastas extras e hooks
+│   ├── memory.rs     os `CLAUDE.md` e as anotações do Claude
+│   ├── fields.rs     muda um campo do settings.json do Claude Code e mantém os outros
 │   ├── runs.rs       o que uma skill ou um plugin pode executar
 │   ├── source.rs     o que há em uma pasta ou em um repositório do GitHub
 │   ├── incoming.rs   baixar uma skill, mostrar e só então instalar ou atualizar
-│   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
 │   ├── files.rs      arquivos da pasta, para citar com @
 │   ├── git.rs        alterações de uma pasta e a cópia separada de uma conversa
@@ -427,6 +429,34 @@ O que vem **dentro de uma pasta** pede antes a sua confiança, porque pode rodar
 comandos, permissões, skills e o `CLAUDE.md` dela. Na primeira vez, um cartão mostra o que ela traz, com
 **Confiar** e **Abrir sem isto**. Sem a sua resposta, nada disso é carregado. Se os hooks, os servidores ou a
 lista de skills mudarem, o app pergunta de novo.
+
+### Regras de permissão
+
+Em **Ajustes**, a seção **Permissões** mostra as regras que valem na pasta atual: as negadas, as que perguntam
+sempre e as permitidas. À direita está a origem de cada uma. Uma regra negada ganha das outras, de qualquer
+origem.
+
+- **Adicionar** monta a regra com você e mostra o texto antes de gravar. Em **Outra, escrita à mão**, você
+  escreve no formato do Claude Code, como `Skill(revisar)`.
+- Uma regra nova de comando vale para o Bash e para o PowerShell, e por isso são gravadas duas.
+- Uma regra que o Claude Code ignoraria aparece em vermelho, com o motivo.
+- **Pasta extra** deixa o Claude trabalhar também em uma pasta de fora do projeto.
+- Os hooks só são mostrados. O menu de cada um abre o arquivo em que ele está.
+- As regras da sua empresa só podem ser lidas.
+
+O app muda só essas listas do `settings.json` do Claude Code. O resto do arquivo fica como estava.
+
+### Memória
+
+A seção **Memória** mostra o que o Claude lê no começo de uma conversa: o seu `CLAUDE.md`, os do projeto, as
+regras em `.claude/rules` e o `CLAUDE.local.md`, que é só seu. Um clique abre o texto para editar, e `Ctrl+S`
+salva. Se outro programa mudou o arquivo enquanto você escrevia, o app mostra a diferença e você escolhe qual
+versão fica.
+
+As **Anotações do Claude** são o que ele mesmo guardou sobre o projeto, só neste computador. Dá para ler,
+editar, apagar e desligar.
+
+O que você não salvou continua no editor se você for a outra tela, mas se perde ao fechar o app.
 
 ## Permissões, perguntas e planos
 

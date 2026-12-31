@@ -34,12 +34,26 @@ pub fn account_actions(state: &State, palette: &Palette, context: &ViewContext<C
     ]
 }
 
-/// O que as seções ocupam com os ícones.
-const SECTIONS_WIDTH: f64 = 510.0;
+/// O que as seções ocupam com os ícones, e só com os nomes.
+const SECTIONS_WIDTH: f64 = 740.0;
+const NAMES_WIDTH: f64 = 548.0;
 
-/// Leva às seções dos ajustes; as que mudam o Claude Code estão em `extensions`.
-/// Sem espaço, como com o Visor aberto, ficam só os nomes.
+/// Leva às seções dos ajustes; as que mudam o Claude Code estão em `extensions` e em `rules`.
+/// Sem espaço, como com o Visor aberto, ficam só os nomes, ou uma lista deles.
 pub fn sections(page: &Page, room: f64, context: &ViewContext<Chat>) -> KeyedView {
+    if room < NAMES_WIDTH {
+        let choose = |index: Option<usize>| {
+            let name = index.and_then(|index| Page::SECTIONS.get(index));
+            Message::Section(name.map(|(_, name)| (*name).to_owned()))
+        };
+        let list = ComboBox::new()
+            .automation_name("Seções dos ajustes")
+            .margin(Thickness::new(MARGIN, 0.0, MARGIN, 12.0))
+            .items_source(Page::SECTIONS.map(|(_, name)| name))
+            .selected_index(Page::SECTIONS.iter().position(|(section, _)| section == page))
+            .on_selection_changed(context.callback(choose));
+        return keyed("listed-sections", list);
+    }
     let icons = room >= SECTIONS_WIDTH;
     let items = Page::SECTIONS.iter().map(|(section, name)| {
         let item = SelectorBarItem::new().text(name).is_selected(section == page);
@@ -49,6 +63,8 @@ pub fn sections(page: &Page, room: f64, context: &ViewContext<Chat>) -> KeyedVie
             Page::Plugins => glyph::PLUGIN,
             Page::Agents => glyph::AGENT,
             Page::Servers => glyph::SERVER,
+            Page::Rules => glyph::SHIELD,
+            Page::Memory => glyph::READ,
             _ => glyph::SETTINGS,
         };
         keyed(*name, if icons { item.icon(Icon::font(glyph)) } else { item })
@@ -590,6 +606,25 @@ pub fn dialog(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
                 .is_primary_button_enabled(form.problem().is_none())
                 .content(server_form(form, folder, palette, context))
         }
+        Some(Dialog::Rule(form)) => base
+            .title(if form.old.is_some() { "Editar regra" } else { "Adicionar regra" })
+            .primary_button_text("Salvar")
+            .is_primary_button_enabled(state.rule_problem(form).is_none())
+            .content(super::rules::rule_form(form, state, palette, context)),
+        Some(Dialog::Folder(extra)) => base
+            .title("Adicionar pasta extra")
+            .primary_button_text("Adicionar")
+            .is_primary_button_enabled(true)
+            .content(super::rules::folder_form(extra, state, palette, context)),
+        Some(Dialog::Discard { name, .. }) => {
+            let open = state.writing.as_ref().map_or("", |writing| &writing.name);
+            base.title("Descartar as mudanças?")
+                .primary_button_text("Descartar")
+                .is_primary_button_enabled(true)
+                .content(explain(format!(
+                    "O que você escreveu em {open} não foi salvo. Para abrir {name}, isso se perde."
+                )))
+        }
         Some(Dialog::Rename { title, .. }) => base
             .title("Mudar o nome")
             .primary_button_text("Salvar")
@@ -632,6 +667,26 @@ fn removal(change: &Extension, name: &str) -> (&'static str, &'static str, Strin
             "Apagar agente?",
             "Apagar",
             format!("O arquivo de \"{name}\" será apagado deste computador. Não dá para desfazer."),
+        ),
+        Extension::RemoveRule(rule) => (
+            "Apagar regra?",
+            "Apagar",
+            match rule.scope {
+                Scope::Project => format!(
+                    "\"{name}\" sai do settings.json do projeto. Vale também para quem mais o usa, quando receber a mudança."
+                ),
+                _ => format!("\"{name}\" deixa de valer, também no terminal"),
+            },
+        ),
+        Extension::RemoveFolder(_) => (
+            "Remover pasta extra?",
+            "Remover",
+            format!("O Claude deixa de trabalhar em \"{name}\". Os arquivos da pasta não mudam."),
+        ),
+        Extension::RemoveMemory(_) => (
+            "Apagar arquivo?",
+            "Apagar",
+            format!("\"{name}\" será apagado deste computador. Não dá para desfazer."),
         ),
         Extension::RemoveStore(_) => (
             "Remover loja?",

@@ -269,6 +269,8 @@ impl Console {
             Event::Conversations { .. }
             | Event::Extensions { .. }
             | Event::Servers { .. }
+            | Event::Rules { .. }
+            | Event::Memory { .. }
             | Event::Store { .. }
             | Event::Extended { .. }
             | Event::Offers { .. }

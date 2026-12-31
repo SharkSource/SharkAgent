@@ -1,7 +1,7 @@
 //! O topo da página, com o título e as ações dela, e os avisos.
 
 use super::theme::{BODY, MARGIN, glyph, line, named_button};
-use super::{Chat, Message, NARROW, adding, chat, extensions, library, settings, sidebar, theme};
+use super::{Chat, Message, NARROW, adding, chat, extensions, library, rules, settings, sidebar, theme};
 use crate::state::{Link, Page};
 use std::rc::Rc;
 use windows_reactor::*;
@@ -144,6 +144,16 @@ impl Chat {
                 String::new(),
                 extensions::server_actions(state, palette, context),
             ),
+            Page::Rules => ("Ajustes", String::new(), rules::rule_actions(state, context)),
+            Page::Memory => ("Ajustes", String::new(), Vec::new()),
+            Page::Write => match &state.writing {
+                Some(writing) => (
+                    writing.name.as_str(),
+                    String::new(),
+                    rules::write_actions(writing, context),
+                ),
+                None => ("", String::new(), Vec::new()),
+            },
             Page::Store => (
                 "Adicionar plugin",
                 String::new(),
@@ -179,7 +189,12 @@ impl Chat {
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .min_height(40.0)
-            .max_width(theme::PAGE)
+            // Sem título, os botões ficam no canto, como na conversa.
+            .max_width(if state.page == Page::New {
+                f64::INFINITY
+            } else {
+                theme::PAGE
+            })
             .margin(Thickness::new(MARGIN, 16.0, MARGIN, 12.0))
             .children((
                 StackPanel::new()

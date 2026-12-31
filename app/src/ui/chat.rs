@@ -43,6 +43,8 @@ pub struct Refs {
     pub card: ElementRef<TextBox>,
     pub scroll: ElementRef<ScrollView>,
     pub search: ElementRef<TextBox>,
+    /// O editor de um texto que o Claude lê.
+    pub text: ElementRef<TextBox>,
     /// A lista da "/" e do "@".
     pub choices: ElementRef<ScrollView>,
     /// As abas do Visor e o endereço da que está aberta.

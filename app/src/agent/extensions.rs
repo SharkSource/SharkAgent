@@ -11,8 +11,8 @@ use super::incoming::{self, Adding, Staged};
 use super::log::log;
 use super::plugins::{self, Cache};
 use super::source::Tree;
-use super::{servers, skills, trust};
-use crate::protocol::{Command, Event, Extension, ReviewItem, Scope, Server, ServerStage};
+use super::{memory, rules, servers, skills, trust};
+use crate::protocol::{Command, Event, Extension, ReviewItem, Scope, Server, ServerStage, Subject};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -83,6 +83,12 @@ impl Keeper {
             }
             Command::ListServers { work_dir } => {
                 self.start("servers", async move { this.list_servers(&work_dir).await });
+            }
+            Command::ListRules { work_dir } => {
+                self.start("rules", async move { this.list_rules(work_dir).await });
+            }
+            Command::ListMemory { work_dir } => {
+                self.start("memory", async move { this.list_memory(work_dir).await });
             }
             Command::SearchStore { query } => {
                 self.start("store", async move { this.search(query).await });
@@ -233,6 +239,39 @@ impl Keeper {
         });
     }
 
+    /// O que a empresa definiu, que só o Claude Code sabe onde procurar.
+    async fn company(&self) -> Value {
+        let asked = self
+            .link
+            .sessions("resolveSettings", json!([{ "settingSources": [] }]));
+        asked.await.unwrap_or_else(|error| {
+            log(format!("configurações da empresa não informadas: {error:#}"));
+            Value::Null
+        })
+    }
+
+    async fn list_rules(&self, work_dir: String) {
+        let company = self.company().await;
+        let (paths, folder) = (self.paths.clone(), PathBuf::from(&work_dir));
+        let read = move || rules::read(&paths, &folder, &company);
+        if let Ok((book, problem)) = tokio::task::spawn_blocking(read).await {
+            self.outlet.send(Event::Rules {
+                work_dir,
+                book,
+                problem,
+            });
+        }
+    }
+
+    async fn list_memory(&self, work_dir: String) {
+        let company = self.company().await;
+        let (paths, folder) = (self.paths.clone(), PathBuf::from(&work_dir));
+        let read = move || memory::read(&paths, &folder, &company);
+        if let Ok(memory) = tokio::task::spawn_blocking(read).await {
+            self.outlet.send(Event::Memory { work_dir, memory });
+        }
+    }
+
     async fn list_servers(&self, work_dir: &str) {
         let send = |servers: Vec<Server>, problem| {
             self.outlet.send(Event::Servers {
@@ -319,18 +358,7 @@ impl Keeper {
 
     async fn extend(&self, change: Extension, work_dir: String) {
         let item = change.item();
-        let about_servers = matches!(
-            change,
-            Extension::Server { .. }
-                | Extension::RemoveServer { .. }
-                | Extension::ServerSaved(_)
-                | Extension::Reconnect(_)
-                | Extension::Login(_)
-        );
-        let about_stores = matches!(
-            change,
-            Extension::AddStore(_) | Extension::UpdateStore(_) | Extension::RemoveStore(_)
-        );
+        let subject = change.subject();
         let result = if let Extension::Login(name) = &change {
             // Sem a vez das mudanças: pode levar minutos.
             async { self.cli(&work_dir)?.login(name).await }
@@ -348,8 +376,9 @@ impl Keeper {
             let folder = Path::new(&work_dir);
             let before = trust::check(&self.paths, folder);
             let own = match &change {
-                Extension::Plugin { id, .. } => id.clone(),
-                _ => String::new(),
+                Extension::Plugin { id, .. } => vec![id.clone()],
+                Extension::SaveRules { rules, .. } => rules.iter().map(|rule| rule.text.clone()).collect(),
+                _ => Vec::new(),
             };
             let changed = self.change(change, &work_dir).await;
             if !work_dir.is_empty()
@@ -359,13 +388,25 @@ impl Keeper {
             }
             changed
         };
-        if !about_stores {
+        if subject != Subject::Stores {
             self.renew().await;
         }
         // A lista vem antes do fim: quando a tela souber que acabou, já tem o que mostrar.
-        if !about_servers && !about_stores {
-            self.stop("extensions");
-            self.list().await;
+        match subject {
+            Subject::Extensions => {
+                self.stop("extensions");
+                self.list().await;
+            }
+            Subject::Rules => {
+                self.stop("rules");
+                self.list_rules(work_dir).await;
+            }
+            Subject::Memory => {
+                self.stop("memory");
+                self.list_memory(work_dir).await;
+            }
+            // A tela pede a lista de novo.
+            Subject::Servers | Subject::Stores => {}
         }
         let (news, problem) = match result {
             Ok(news) => (news, None),
@@ -432,7 +473,29 @@ impl Keeper {
             Extension::Reconnect(name) => {
                 self.call(work_dir, "reconnectServer", json!([name])).await?;
             }
-            Extension::ServerSaved(_) | Extension::Login(_) => {}
+            Extension::SaveRules { rules, old } => {
+                self.write(move |paths| rules::save(paths, &folder, &rules, old.as_ref()))
+                    .await?;
+            }
+            Extension::RemoveRule(rule) => {
+                self.write(move |paths| rules::remove(paths, &folder, &rule))
+                    .await?;
+            }
+            Extension::AddFolder(extra) => {
+                self.write(move |paths| rules::add_folder(paths, &folder, &extra))
+                    .await?;
+            }
+            Extension::RemoveFolder(extra) => {
+                self.write(move |paths| rules::remove_folder(paths, &folder, &extra))
+                    .await?;
+            }
+            Extension::RemoveMemory(file) => {
+                let company = self.company().await;
+                self.write(move |paths| memory::remove(paths, &folder, &company, &file))
+                    .await?;
+            }
+            Extension::Notes(on) => self.write(move |paths| memory::set_notes(paths, on)).await?,
+            Extension::ServerSaved(_) | Extension::Login(_) | Extension::MemorySaved(_) => {}
         }
         Ok(None)
     }

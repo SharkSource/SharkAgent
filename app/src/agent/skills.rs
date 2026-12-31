@@ -3,14 +3,14 @@
 //! comando: por isso o app grava esse campo, e só ele.
 
 use super::config::Paths;
+use super::fields::{Fields, files};
 use super::paths::key;
 use super::source::Place;
 use super::{disk, trust};
-use crate::protocol::{AgentFile, Plugin, Skill, SkillSource, SkillUse};
+use crate::protocol::{AgentFile, Plugin, Scope, Skill, SkillSource, SkillUse};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_json::value::{RawValue, to_raw_value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -197,86 +197,16 @@ pub fn agents(paths: &Paths, work_dir: &Path, plugins: &[Plugin]) -> Vec<AgentFi
 
 // Ligar e desligar
 
-/// Um arquivo de configuração do Claude Code com os campos na ordem e no texto em que estavam.
-#[derive(Default)]
-struct Fields(Vec<(String, Box<RawValue>)>);
-
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Fields;
-
-            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-                out.write_str("um objeto")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
-                let mut fields = Vec::new();
-                while let Some(field) = map.next_entry()? {
-                    fields.push(field);
-                }
-                Ok(Fields(fields))
-            }
-        }
-        source.deserialize_map(Visitor)
-    }
+fn overrides(file: &Path) -> Result<(Fields, BTreeMap<String, Value>)> {
+    let fields = Fields::read(file)?;
+    let overrides = fields.get(OVERRIDES).unwrap_or_default();
+    Ok((fields, overrides))
 }
 
-impl Fields {
-    fn read(file: &Path) -> Result<Self> {
-        let name = name_of(file);
-        match std::fs::read_to_string(file) {
-            Ok(text) if text.trim().is_empty() => Ok(Self::default()),
-            // O erro não cita o conteúdo, que pode ter uma chave.
-            Ok(text) => serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
-                .ok()
-                .with_context(|| format!("o {name} do Claude Code não é um arquivo válido")),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("não foi possível ler o {name} do Claude Code")),
-        }
-    }
-
-    fn overrides(&self) -> BTreeMap<String, Value> {
-        let field = self.0.iter().rfind(|(name, _)| name == OVERRIDES);
-        field
-            .and_then(|(_, value)| serde_json::from_str(value.get()).ok())
-            .unwrap_or_default()
-    }
-
-    fn set_overrides(&mut self, overrides: &BTreeMap<String, Value>) -> Result<()> {
-        let value = serde_json::to_string_pretty(overrides)?.replace('\n', "\n  ");
-        let value = RawValue::from_string(value)?;
-        let at = self.0.iter().rposition(|(name, _)| name == OVERRIDES);
-        match at {
-            Some(at) if overrides.is_empty() => _ = self.0.remove(at),
-            Some(at) => self.0[at].1 = value,
-            None if overrides.is_empty() => {}
-            None => self.0.push((OVERRIDES.to_owned(), value)),
-        }
-        Ok(())
-    }
-
-    fn write(&self, file: &Path) -> Result<()> {
-        let lines: Result<Vec<_>> = self
-            .0
-            .iter()
-            .map(|(name, value)| Ok(format!("  {}: {}", to_raw_value(name)?, value.get())))
-            .collect();
-        let text = format!("{{\n{}\n}}\n", lines?.join(",\n"));
-        disk::replace(file, text)
-            .with_context(|| format!("não foi possível salvar o {} do Claude Code", name_of(file)))
-    }
-}
-
-/// Os arquivos em que o Claude Code procura, do que perde ao que ganha.
-fn files(paths: &Paths, work_dir: &Path) -> Vec<PathBuf> {
-    let mut files = vec![paths.claude.join("settings.json")];
-    if trust::is_trusted(paths, work_dir) {
-        let folder = work_dir.join(".claude");
-        files.extend(["settings.json", "settings.local.json"].map(|name| folder.join(name)));
-    }
-    files
+fn save(file: &Path, mut fields: Fields, overrides: &BTreeMap<String, Value>) -> Result<()> {
+    let value = serde_json::to_value(overrides)?;
+    fields.set(OVERRIDES, (!overrides.is_empty()).then_some(&value), 0)?;
+    fields.write(file)
 }
 
 fn read_use(value: &Value) -> SkillUse {
@@ -290,10 +220,12 @@ fn read_use(value: &Value) -> SkillUse {
 /// Como cada skill está, pela pasta dela.
 fn uses(paths: &Paths, work_dir: &Path) -> HashMap<String, SkillUse> {
     let mut uses = HashMap::new();
-    for file in files(paths, work_dir) {
+    for (_, file) in files(paths, work_dir) {
         // Um arquivo ilegível também não vale para o Claude Code.
-        let fields = Fields::read(&file).unwrap_or_default();
-        let found = fields.overrides().into_iter();
+        let found = overrides(&file)
+            .map(|(_, found)| found)
+            .unwrap_or_default()
+            .into_iter();
         uses.extend(found.map(|(id, value)| (id, read_use(&value))));
     }
     uses
@@ -302,40 +234,38 @@ fn uses(paths: &Paths, work_dir: &Path) -> HashMap<String, SkillUse> {
 /// Muda como uma skill é usada. A do usuário muda em todo lugar; a do projeto, só para ele e só ali.
 pub fn set_use(paths: &Paths, work_dir: &Path, id: &str, source: SkillSource, usage: SkillUse) -> Result<()> {
     let files = files(paths, work_dir);
-    let here = files.get(2);
+    let place = |scope| {
+        files
+            .iter()
+            .find(|(place, _)| *place == scope)
+            .map(|(_, file)| file)
+    };
+    let here = place(Scope::Local);
     // Onde já se escolheu algo só para esta pasta, é o que vale.
-    let chosen = here.filter(|file| {
-        let fields = Fields::read(file).unwrap_or_default();
-        fields.overrides().contains_key(id)
-    });
+    let chosen = here.filter(|file| overrides(file).is_ok_and(|(_, found)| found.contains_key(id)));
     let file = match source {
         SkillSource::Plugin => bail!("esta skill liga e desliga com o plugin dela"),
-        SkillSource::User => chosen.unwrap_or(&files[0]),
+        SkillSource::User => chosen.unwrap_or(&files[0].1),
         SkillSource::Project => here.context("você ainda não confia nesta pasta")?,
     };
-    let mut fields = Fields::read(file)?;
-    let mut overrides = fields.overrides();
+    let (fields, mut found) = overrides(file)?;
     let word = match usage {
         SkillUse::On => "on",
         SkillUse::Asked => "user-invocable-only",
         SkillUse::Off => "off",
     };
-    overrides.insert(id.to_owned(), word.into());
     if usage == SkillUse::On {
-        overrides.remove(id);
-        fields.set_overrides(&overrides)?;
-        fields.write(file)?;
+        found.remove(id);
+        save(file, fields, &found)?;
         // Ainda desligada: é outro arquivo que diz isso, e só um "ligada" ganha dele.
-        if uses(paths, work_dir)
-            .get(id)
-            .is_none_or(|usage| *usage == SkillUse::On)
-        {
+        let now = uses(paths, work_dir);
+        if now.get(id).is_none_or(|usage| *usage == SkillUse::On) {
             return Ok(());
         }
-        overrides.insert(id.to_owned(), word.into());
     }
-    fields.set_overrides(&overrides)?;
-    fields.write(file)
+    let (fields, mut found) = overrides(file)?;
+    found.insert(id.to_owned(), word.into());
+    save(file, fields, &found)
 }
 
 // Apagar e instalar
@@ -362,11 +292,9 @@ pub fn remove_skill(paths: &Paths, id: &str) -> Result<()> {
 /// Outra skill de mesmo nome que chegar depois não herda nada desta.
 fn forget(paths: &Paths, id: &str) -> Result<()> {
     let file = paths.claude.join("settings.json");
-    let mut fields = Fields::read(&file)?;
-    let mut overrides = fields.overrides();
-    if overrides.remove(id).is_some() {
-        fields.set_overrides(&overrides)?;
-        fields.write(&file)?;
+    let (fields, mut found) = overrides(&file)?;
+    if found.remove(id).is_some() {
+        save(&file, fields, &found)?;
     }
     let mut origins = Origins::read(paths)?;
     if origins.0.remove(id).is_some() {

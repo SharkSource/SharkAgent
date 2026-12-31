@@ -22,13 +22,15 @@ pub enum Own {
     Plugins,
     Agents,
     Servers,
+    Rules,
+    Memory,
     Changes,
     Back,
     Context,
 }
 
 /// Os nomes, com o principal em primeiro, e o que o menu diz de cada um.
-const OWN: [(&[&str], Own, &str); 18] = [
+const OWN: [(&[&str], Own, &str); 20] = [
     (
         &["clear", "new", "reset"],
         Own::New,
@@ -72,6 +74,16 @@ const OWN: [(&[&str], Own, &str); 18] = [
     (&["plugin", "plugins"], Own::Plugins, "Mostra os plugins"),
     (&["agents"], Own::Agents, "Mostra os agentes"),
     (&["mcp"], Own::Servers, "Mostra os servidores MCP"),
+    (
+        &["permissions", "allowed-tools", "hooks"],
+        Own::Rules,
+        "Mostra as regras de permissão, as pastas extras e os hooks",
+    ),
+    (
+        &["memory"],
+        Own::Memory,
+        "Mostra os CLAUDE.md e o que o Claude anotou do projeto",
+    ),
     (&["diff"], Own::Changes, "Mostra o que mudou nos arquivos"),
     (
         &["rewind", "checkpoint", "undo"],
@@ -190,7 +202,7 @@ const USELESS: [&str; 5] = [
 
 /// Os que pedem um terminal. O Claude Code não os informa, e recebidos daqui seriam só um texto
 /// para o modelo. Os que ganharem uma tela no app saem desta lista.
-const TERMINAL: [&str; 71] = [
+const TERMINAL: [&str; 68] = [
     "access",
     "add-dir",
     "android",
@@ -213,18 +225,15 @@ const TERMINAL: [&str; 71] = [
     "feedback",
     "fork",
     "help",
-    "hooks",
     "ide",
     "install-github-app",
     "install-slack-app",
     "ios",
     "keybindings",
     "logout",
-    "memory",
     "mobile",
     "notifications",
     "passes",
-    "permissions",
     "powerup",
     "privacy-settings",
     "project",
@@ -493,6 +502,8 @@ impl State {
             Own::Plugins => Page::Plugins,
             Own::Agents => Page::Agents,
             Own::Servers => Page::Servers,
+            Own::Rules => Page::Rules,
+            Own::Memory => Page::Memory,
             _ => Page::Settings,
         };
         self.show(page)

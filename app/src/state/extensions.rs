@@ -6,8 +6,8 @@ use super::places::folder_key;
 use super::{Commands, Dialog, Page, State, same_folder};
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    AgentFile, AgentItem, Catalog, Command, Event, Extension, FolderTrust, Plugin, Scope, Server,
-    ServerStage, Skill, SkillSource, SkillUse, Store, StoreItem,
+    AgentFile, AgentItem, Catalog, Command, Event, Extension, FolderTrust, Memory, Plugin, RuleBook, Scope,
+    Server, ServerStage, Skill, SkillSource, SkillUse, Store, StoreItem, Subject,
 };
 use std::collections::HashMap;
 
@@ -35,6 +35,12 @@ pub struct Extensions {
     pub servers: Vec<Server>,
     pub linking: bool,
     pub servers_problem: Option<String>,
+    pub book: RuleBook,
+    /// O que não pôde ser lido das regras.
+    pub book_problem: Option<String>,
+    pub memory: Memory,
+    /// As regras ou os textos ainda não chegaram.
+    pub reading: bool,
     pub shop: Shop,
     /// Mudanças em andamento, pelo item (`Extension::item`).
     working: HashMap<String, Extension>,
@@ -47,6 +53,16 @@ pub struct Extensions {
 impl Extensions {
     pub fn working(&self, item: &str) -> Option<&Extension> {
         self.working.get(item)
+    }
+
+    pub fn is_changing(&self, subject: Subject) -> bool {
+        self.working.values().any(|change| change.subject() == subject)
+    }
+
+    /// O que não deu certo em itens que podem já não estar na lista.
+    pub fn troubles(&self, about: &str) -> Vec<&str> {
+        let about = self.troubles.iter().filter(|(item, _)| item.starts_with(about));
+        about.map(|(_, trouble)| trouble.as_str()).collect()
     }
 
     pub fn trouble(&self, item: &str) -> Option<&str> {
@@ -110,6 +126,14 @@ impl State {
                 self.extensions.linking = true;
                 vec![Command::ListServers { work_dir }]
             }
+            Page::Rules => {
+                self.extensions.reading = true;
+                vec![Command::ListRules { work_dir }]
+            }
+            Page::Memory => {
+                self.extensions.reading = true;
+                vec![Command::ListMemory { work_dir }]
+            }
             Page::Store => self.search_store(self.extensions.shop.query.clone()),
             _ => {
                 self.extensions.listing = true;
@@ -124,6 +148,8 @@ impl State {
         extensions.skills.clear();
         extensions.agents.clear();
         extensions.servers.clear();
+        extensions.book = RuleBook::default();
+        extensions.memory = Memory::default();
     }
 
     pub fn search_store(&mut self, query: String) -> Commands {
@@ -140,6 +166,12 @@ impl State {
             return Vec::new();
         }
         self.extensions.troubles.remove(&item);
+        if matches!(change.subject(), Subject::Rules | Subject::Memory) {
+            // Estas seções mostram os problemas juntos, no alto: os de antes já foram vistos.
+            let old = ["rule:", "folder:", "memory:", "notes:"];
+            let troubles = &mut self.extensions.troubles;
+            troubles.retain(|item, _| !old.iter().any(|start| item.starts_with(start)));
+        }
         self.extensions.working.insert(item, change.clone());
         vec![Command::Extend {
             change,
@@ -265,6 +297,19 @@ impl State {
                 }
                 extensions.servers_problem = problem;
             }
+            Event::Rules {
+                work_dir,
+                book,
+                problem,
+            } if same_folder(&work_dir, &self.work_dir) => {
+                extensions.reading = false;
+                extensions.book = book;
+                extensions.book_problem = problem;
+            }
+            Event::Memory { work_dir, memory } if same_folder(&work_dir, &self.work_dir) => {
+                extensions.reading = false;
+                extensions.memory = memory;
+            }
             Event::Store {
                 query,
                 items,
@@ -291,22 +336,21 @@ impl State {
         let Some(change) = self.extensions.working.remove(item) else {
             return Vec::new();
         };
-        let about_servers = item.starts_with("server:");
+        let subject = change.subject();
         if let Some(problem) = problem {
             self.extensions.troubles.insert(item.to_owned(), problem);
             // O botão já mostrava o que se pediu.
-            return if about_servers && self.page == Page::Servers {
-                vec![Command::ListServers {
-                    work_dir: self.work_dir.clone(),
-                }]
-            } else {
-                Vec::new()
+            let work_dir = self.work_dir.clone();
+            return match subject {
+                Subject::Servers if self.page == Page::Servers => vec![Command::ListServers { work_dir }],
+                Subject::Memory if self.page == Page::Memory => vec![Command::ListMemory { work_dir }],
+                _ => Vec::new(),
             };
         }
         if let Some(news) = news {
             self.done = Some(news);
         }
-        if !item.starts_with("store:") {
+        if matches!(subject, Subject::Extensions | Subject::Servers) {
             self.catalogs_changed();
         }
         match change {
@@ -344,8 +388,8 @@ impl State {
             _ => {}
         }
         let asks = match self.page {
-            Page::Servers => about_servers,
-            Page::Store => item.starts_with("store:"),
+            Page::Servers => subject == Subject::Servers,
+            Page::Store => subject == Subject::Stores,
             _ => false,
         };
         let mut commands = if asks { self.list_extensions() } else { Vec::new() };
@@ -360,7 +404,13 @@ impl State {
                 let item = &self.current()?.item;
                 (!item.old && !item.outside).then_some(&item.work_dir)?
             }
-            Page::New | Page::Skills | Page::Plugins | Page::Agents | Page::Servers => &self.work_dir,
+            Page::New
+            | Page::Skills
+            | Page::Plugins
+            | Page::Agents
+            | Page::Servers
+            | Page::Rules
+            | Page::Memory => &self.work_dir,
             _ => return None,
         };
         self.trusts.get(&folder_key(folder))
@@ -382,7 +432,7 @@ impl State {
         let mut commands = self.check_catalog();
         let lists = matches!(
             self.page,
-            Page::Skills | Page::Plugins | Page::Agents | Page::Servers
+            Page::Skills | Page::Plugins | Page::Agents | Page::Servers | Page::Rules | Page::Memory
         );
         if changed && lists && same_folder(&trust.folder, &self.work_dir) {
             commands.extend(self.list_extensions());

@@ -63,6 +63,15 @@ export async function forkSession(id, { title, upToMessageId } = {}) {
   return { sessionId };
 }
 
+/** Só o que a empresa definiu, em um arquivo de mentira: o resto, o app lê sozinho. */
+export async function resolveSettings() {
+  const company = new URL('../../claude/empresa.json', import.meta.url);
+  const sources = existsSync(company)
+    ? [{ source: 'managed', settings: JSON.parse(readFileSync(company, 'utf8')) }]
+    : [];
+  return { effective: {}, provenance: {}, sources };
+}
+
 export function query({ prompt, options }) {
   const session_id = options.resume ?? options.sessionId;
   const state = { model: options.model ?? 'fake-a', effort: options.effort ?? 'medium' };

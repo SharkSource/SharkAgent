@@ -2,9 +2,11 @@
 //! serializáveis para que nenhum saia com uma chave; veja `agent::secrets`.
 
 mod extensions;
+mod rules;
 
 use crate::diff::Block;
 pub use extensions::*;
+pub use rules::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,6 +23,14 @@ pub enum Command {
     },
     /// Servidores MCP da pasta. Liga cada um para ver se funciona.
     ListServers {
+        work_dir: String,
+    },
+    /// Regras de permissão, pastas extras e hooks que valem na pasta.
+    ListRules {
+        work_dir: String,
+    },
+    /// Os `CLAUDE.md` e as anotações do Claude.
+    ListMemory {
         work_dir: String,
     },
     /// Procura plugins nas lojas.
@@ -826,6 +836,18 @@ pub enum Event {
         work_dir: String,
         servers: Vec<Server>,
         problem: Option<String>,
+    },
+    /// Resposta a `Command::ListRules`.
+    Rules {
+        work_dir: String,
+        book: RuleBook,
+        /// Os arquivos que não puderam ser lidos.
+        problem: Option<String>,
+    },
+    /// Resposta a `Command::ListMemory`.
+    Memory {
+        work_dir: String,
+        memory: Memory,
     },
     /// Resposta a `Command::SearchStore`.
     Store {

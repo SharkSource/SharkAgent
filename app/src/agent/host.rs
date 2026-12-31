@@ -193,6 +193,8 @@ pub async fn serve(
             Some(
                 command @ (Command::ListExtensions { .. }
                 | Command::ListServers { .. }
+                | Command::ListRules { .. }
+                | Command::ListMemory { .. }
                 | Command::SearchStore { .. }
                 | Command::Extend { .. }
                 | Command::StopExtending { .. }
@@ -620,6 +622,8 @@ impl Host {
             | Command::ReadHelper { .. }
             | Command::ListExtensions { .. }
             | Command::ListServers { .. }
+            | Command::ListRules { .. }
+            | Command::ListMemory { .. }
             | Command::SearchStore { .. }
             | Command::Extend { .. }
             | Command::StopExtending { .. }

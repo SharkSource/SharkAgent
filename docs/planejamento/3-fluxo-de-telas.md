@@ -20,8 +20,9 @@
 | **Adicionar plugin** | Página, aberta por Ajustes › Plugins: busca nas lojas e as lojas | F13 | Nova |
 | **Ajustes › Agentes** | Seção | F13 | Nova |
 | **Ajustes › MCP** | Seção | F14 | Muda |
-| **Ajustes › Permissões** | Seção | F4, F15 | Nova, com regras e hooks |
-| **Ajustes › Memória** | Seção | F15 | Nova, com os `CLAUDE.md` |
+| **Ajustes › Permissões** | Seção | F4, F15 | Nova, com regras, pastas extras e hooks. Regra e pasta são criadas em um diálogo |
+| **Ajustes › Memória** | Seção | F15 | Nova, com os `CLAUDE.md` e as anotações do Claude |
+| **Editor de texto** | Página, aberta por Ajustes › Memória | F15 | Nova |
 
 Só um painel à direita fica aberto por vez.
 
@@ -144,8 +145,8 @@ Uma janela com o número de arquivos e linhas afetados e o nome de cada um. Opç
 | **Ajustes › Conta** | "Nenhuma conta conectada" e "Entrar" | Situação "verificando" | Motivo do Claude Code | Não se aplica |
 | **Ajustes › Skills, Plugins, Agentes** | O que são e "Adicionar" | Item com progresso | Motivo no próprio item | Item definido pela empresa: só leitura |
 | **Ajustes › MCP** | O que é e "Adicionar" | "Conectando" | Motivo no item e "Religar" | "Precisa de login" e "Entrar" |
-| **Ajustes › Permissões** | "Nenhuma regra" | Barra fina | Arquivo inválido: mostra o local e abre no editor | Regra da empresa: só leitura |
-| **Ajustes › Memória** | "Nenhum CLAUDE.md" e "Criar" | Barra fina | Arquivo mudou no disco: compara antes de gravar | Só leitura |
+| **Ajustes › Permissões** | "Nenhuma regra" | "Procurando" | Arquivo inválido: diz qual e não o altera. Regra que o Claude Code ignoraria: motivo em vermelho | Regra da empresa: só leitura |
+| **Ajustes › Memória** | Cada arquivo que falta, com "Criar" | "Procurando" | Arquivo mudou no disco: mostra a diferença e pergunta qual versão fica | O da empresa: só leitura |
 
 ## Conversa aberta no terminal
 

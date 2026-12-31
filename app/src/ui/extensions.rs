@@ -18,14 +18,14 @@ use std::rc::Rc;
 use windows_reactor::*;
 
 /// Aguarda algo que começou por aqui.
-fn ring() -> KeyedView {
+pub(super) fn ring() -> KeyedView {
     keyed(
         "ring",
         ProgressRing::new().is_active(true).width(16.0).height(16.0),
     )
 }
 
-fn status(content: &str, color: Color) -> KeyedView {
+pub(super) fn status(content: &str, color: Color) -> KeyedView {
     let status = text(content, CAPTION, color).vertical_alignment(VerticalAlignment::Center);
     keyed("status", status)
 }
@@ -38,11 +38,11 @@ fn controls(controls: Vec<KeyedView>) -> StackPanel {
 }
 
 /// Um motivo toma o lugar da descrição: é o que o usuário precisa resolver.
-fn reason(message: &str, palette: &Palette) -> TextBlock {
+pub(super) fn reason(message: &str, palette: &Palette) -> TextBlock {
     line(message, CAPTION, palette.removed)
 }
 
-fn waiting(what: &str, palette: &Palette) -> KeyedView {
+pub(super) fn waiting(what: &str, palette: &Palette) -> KeyedView {
     let row = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(12.0)
@@ -54,7 +54,7 @@ fn waiting(what: &str, palette: &Palette) -> KeyedView {
     keyed("waiting", row)
 }
 
-fn problem(message: &str) -> KeyedView {
+pub(super) fn problem(message: &str) -> KeyedView {
     let bar = InfoBar::new()
         .severity(InfoBarSeverity::Error)
         .is_open(true)
@@ -65,7 +65,7 @@ fn problem(message: &str) -> KeyedView {
 }
 
 /// O usuário disse que não confia na pasta: o que ela traz não aparece.
-fn untrusted(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Option<KeyedView> {
+pub(super) fn untrusted(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Option<KeyedView> {
     let folder = state.folder().filter(|folder| folder.trusted == Some(false))?;
     let off = format!(
         "Você escolheu não confiar em {}. O que vem nesta pasta não é usado",
@@ -86,12 +86,12 @@ fn file_items() -> [MenuItem; 2] {
     ]
 }
 
-fn open(file: &str) -> Message {
+pub(super) fn open(file: &str) -> Message {
     links::open(&links::file(file, None));
     Message::Nothing
 }
 
-fn reveal(file: &str) -> Message {
+pub(super) fn reveal(file: &str) -> Message {
     super::files::reveal(file);
     Message::Nothing
 }
@@ -216,7 +216,7 @@ fn skill_menu(skill: &Skill, context: &ViewContext<Chat>) -> Menu {
     )
 }
 
-fn ask(change: Extension, name: &str) -> Message {
+pub(super) fn ask(change: Extension, name: &str) -> Message {
     Message::Ask(Dialog::Remove {
         change,
         name: name.to_owned(),
@@ -320,7 +320,7 @@ fn plugin_row(state: &State, plugin: &Plugin, palette: &Palette, context: &ViewC
 }
 
 /// Uma linha que abre algo, com os controles e o menu dela à direita, fora do botão.
-fn line_with(
+pub(super) fn line_with(
     row: impl Into<View>,
     mut side: Vec<KeyedView>,
     name: &str,

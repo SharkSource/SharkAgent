@@ -1,15 +1,17 @@
 //! O que acontece na janela e as mudanças que não pedem nada ao agente.
 
-use super::{Chat, LAYOUT_DELAY, NARROW, RESIZE_DELAY, SPEAKERS_PACE, files, settings, tabs, theme};
+use super::{Chat, LAYOUT_DELAY, NARROW, RESIZE_DELAY, SPEAKERS_PACE, files, rules, settings, tabs, theme};
 use crate::adding::Step;
 use crate::agent::attach;
 use crate::agent::config::Paths;
+use crate::agent::memory::{self, Saved, Text};
+use crate::agent::rules::{RuleForm, RuleKind};
 use crate::agent::servers::ServerForm;
 use crate::content::Found;
 use crate::dictation::Heard;
 use crate::links::{self, Target};
 use crate::markdown::is_site;
-use crate::protocol::{Event, Extension, ItemChange, Mode, Place, Scope, SkillSource, SkillUse};
+use crate::protocol::{Event, Extension, ItemChange, Mode, Place, Rule, Scope, SkillSource, SkillUse};
 use crate::settings::Theme;
 use crate::state::{self, Dialog, Dictation, File, Page, Part, ProjectChange, Reply, Talk};
 use crate::update;
@@ -202,6 +204,30 @@ pub(super) enum Message {
     ServerScope(Option<usize>),
     /// Programa ou endereço, pela posição na lista.
     ServerKind(Option<usize>),
+    NewRule,
+    EditRule(Rule),
+    /// O efeito, a ação e onde vale, pela posição nas listas do formulário.
+    RuleEffect(Option<usize>),
+    RuleKind(Option<usize>),
+    RulePlace(Option<usize>),
+    RuleWhole(bool),
+    /// Escolhe uma pasta de fora do projeto.
+    PickExtra,
+    PickExtraOver(isize),
+    ExtraPicked(String),
+    /// Liga ou desliga as anotações do Claude.
+    SetNotes(bool),
+    /// Abre um texto no editor, pelo caminho e pelo nome a mostrar.
+    OpenText(String, String),
+    TextRead(String, String, Result<Option<Text>, String>),
+    WriteText(String),
+    SaveText,
+    TextSaved(String, Result<Saved, String>),
+    DiscardText,
+    /// Qual versão fica quando o arquivo mudou no disco.
+    KeepMine,
+    KeepTheirs,
+    KeepWriting,
     /// Um de `protocol::EFFORTS`.
     Effort(String),
     /// Um dos estilos de resposta do Claude Code.
@@ -281,6 +307,20 @@ fn checked(files: Vec<String>) -> Message {
 }
 
 impl Chat {
+    /// Grava um texto direto no disco: pelos canais, `redact` trocaria uma parte dele.
+    fn store_text(&self, draft: Option<state::Unsaved>, context: &ComponentContext<Self>) {
+        let Some((file, before, content)) = draft else {
+            return;
+        };
+        _ = context.spawn_background(move |_| {
+            let saved = memory::save(&file, before.as_ref(), &content);
+            Message::TextSaved(
+                file.display().to_string(),
+                saved.map_err(|error| format!("{error:#}")),
+            )
+        });
+    }
+
     /// Mensagens que só mudam a tela, sem nada a pedir ao agente.
     pub(super) fn change(&mut self, message: Message, context: &ComponentContext<Self>) {
         let state = &mut self.state;
@@ -395,6 +435,63 @@ impl Chat {
                     form.fields.clear();
                 }
             }
+            Message::NewRule => state.new_rule(),
+            Message::EditRule(rule) => state.dialog = Some(Dialog::Rule(RuleForm::open(&rule))),
+            Message::RuleEffect(Some(index)) => {
+                if let Some(Dialog::Rule(form)) = &mut state.dialog {
+                    form.effect = rules::effect_at(index);
+                }
+            }
+            Message::RuleKind(Some(index)) => {
+                if let Some(Dialog::Rule(form)) = &mut state.dialog {
+                    form.set_kind(RuleKind::ALL[index.min(RuleKind::ALL.len() - 1)]);
+                }
+            }
+            Message::RulePlace(Some(index)) => {
+                let place = rules::PLACES[index.min(rules::PLACES.len() - 1)];
+                match &mut state.dialog {
+                    Some(Dialog::Rule(form)) => form.scope = place,
+                    Some(Dialog::Folder(extra)) => extra.scope = place,
+                    _ => {}
+                }
+            }
+            Message::RuleWhole(whole) => {
+                if let Some(Dialog::Rule(form)) = &mut state.dialog {
+                    form.whole = whole;
+                }
+            }
+            Message::PickExtra => {
+                _ = context.run_window(|window| Message::PickExtraOver(window.as_raw() as isize));
+            }
+            Message::PickExtraOver(window) => {
+                let start = state.work_dir.clone();
+                _ = context.spawn_background(move |_| {
+                    match crate::picker::folder(window, &start, "Escolher pasta extra") {
+                        Some(folder) => Message::ExtraPicked(folder),
+                        None => Message::Nothing,
+                    }
+                });
+            }
+            Message::ExtraPicked(folder) => state.new_folder(folder),
+            Message::OpenText(file, name) => {
+                if state.can_write(&file, &name) {
+                    _ = context.spawn_background(move |_| {
+                        let read = memory::load(file.as_ref()).map_err(|error| format!("{error:#}"));
+                        Message::TextRead(file, name, read)
+                    });
+                }
+            }
+            Message::TextRead(file, name, read) => state.open_text(file, name, read),
+            Message::WriteText(text) => state.write(text),
+            Message::SaveText => {
+                let draft = state.save_text();
+                self.store_text(draft, context);
+            }
+            Message::KeepMine => {
+                let draft = state.keep_mine();
+                self.store_text(draft, context);
+            }
+            Message::KeepWriting => state.keep_writing(),
             Message::CaretToEnd => crate::caret::to_end(self.window as _),
             Message::PickFiles => {
                 _ = context.run_window(|window| Message::PickFilesOver(window.as_raw() as isize));
@@ -492,6 +589,7 @@ impl Chat {
                 Some(Dialog::Section { name, .. }) => *name = text,
                 Some(Dialog::Server(form)) => form.name = text,
                 Some(Dialog::Store(source)) => *source = text,
+                Some(Dialog::Rule(form)) => form.text = text,
                 _ => {}
             },
             Message::FormUrl(text) => {

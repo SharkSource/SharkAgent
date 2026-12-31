@@ -11,6 +11,7 @@ mod files;
 mod header;
 mod library;
 mod message;
+mod rules;
 mod settings;
 mod sidebar;
 mod speech;
@@ -203,6 +204,9 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::Remove { change, .. } => return state.extend(change),
         Dialog::Plugin { plugin, .. } => return state.set_plugin(&plugin.id, plugin.scope, true),
         Dialog::Store(source) => return state.extend(Extension::AddStore(source)),
+        Dialog::Rule(form) => return state.save_rule(&form),
+        Dialog::Folder(extra) => return state.extend(Extension::AddFolder(extra)),
+        Dialog::Discard { .. } => return state.discard_text(),
         // Leva tempo: veja `Message::DialogClosed`.
         Dialog::Server(form) => {
             state.extensions.saving = Some(form);
@@ -282,6 +286,7 @@ impl Component for Chat {
                 card: ElementRef::new(),
                 scroll: ElementRef::new(),
                 search: ElementRef::new(),
+                text: ElementRef::new(),
                 choices: ElementRef::new(),
                 tabs: ElementRef::new(),
                 address: ElementRef::new(),
@@ -451,6 +456,10 @@ impl Component for Chat {
             Message::SearchStore(query) if query == state.extensions.shop.query => Vec::new(),
             Message::SearchStore(query) => state.search_store(query),
             Message::Extend(change) => state.extend(change),
+            Message::SetNotes(on) => state.set_notes(on),
+            Message::DiscardText => state.discard_text(),
+            Message::KeepTheirs => state.keep_theirs(),
+            Message::TextSaved(file, result) => state.text_saved(&file, result),
             Message::DraftAgent => {
                 self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
                 state.draft_agent()
@@ -487,6 +496,11 @@ impl Component for Chat {
                 }]
             }
             Message::DialogClosed(result) => match state.dialog.take() {
+                Some(Dialog::Discard { file, name }) if result == ContentDialogResult::Primary => {
+                    let commands = state.discard_text();
+                    self.change(Message::OpenText(file, name), context);
+                    commands
+                }
                 Some(dialog) if result == ContentDialogResult::Primary => {
                     let commands = accept(state, dialog);
                     if let Some(form) = state.extensions.saving.clone() {
@@ -641,6 +655,7 @@ impl Component for Chat {
         let page_key = sidebar::tag(&state.page) + if loaded { "+" } else { "" };
         let input = match state.page {
             Page::Search => self.refs.search.clone(),
+            Page::Write => self.refs.text.clone(),
             _ => self.refs.input.clone(),
         };
         context.use_effect("page-shown", page_key.clone(), move || {
@@ -669,6 +684,12 @@ impl Component for Chat {
             Page::Plugins => extensions::plugins(state, palette, context),
             Page::Agents => extensions::agents(state, palette, context),
             Page::Servers => extensions::servers(state, palette, context),
+            Page::Rules => rules::rules(state, palette, context),
+            Page::Memory => rules::memory(state, palette, context),
+            Page::Write => match &state.writing {
+                Some(writing) => rules::write(writing, palette, &self.refs.text, context),
+                None => Grid::new(),
+            },
             Page::Store => extensions::store(state, palette, context),
             Page::Add => match &state.adding {
                 Some(adding) => adding::view(adding, palette, context),
@@ -737,6 +758,7 @@ impl Component for Chat {
             && state.dialog.is_none()
             && deciding(state).is_none();
         let has_viewer = state.viewer().is_some();
+        let writing = state.page == Page::Write && state.dialog.is_none();
         // Só o `Border` oferece as teclas antes de elas chegarem ao campo com o foco.
         let body = Border::new()
             .grid_row(1)
@@ -750,6 +772,7 @@ impl Component for Chat {
                 let message = match info.key {
                     // O windows-reactor não tem o O entre os atalhos.
                     VirtualKey::O if control && !back => Message::NextDisplay,
+                    VirtualKey::S if control && !back && writing => Message::SaveText,
                     VirtualKey::ESCAPE if can_leave => Message::LeaveViewer,
                     _ => return false,
                 };

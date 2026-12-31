@@ -121,6 +121,8 @@ Regras para todas as etapas:
 - **Depende de:** etapas 4 e 8.
 - **Conferir:** criar e apagar uma regra em cada origem. Editar um `CLAUDE.md` que mudou no disco enquanto estava aberto.
 - **Pronto:** nenhuma edição apaga campos que o app não conhece.
+- **Escolhas (31/12/2026):** regras agrupadas pelo efeito, com a origem à direita; um formulário monta a regra e a mostra antes de gravar, e também aceita uma escrita à mão; o `CLAUDE.md` é editado no app, com a diferença se ele mudou no disco; as anotações do Claude podem ser lidas, editadas, apagadas e desligadas; hooks só são mostrados.
+- **Situação:** construída em 31/12/2026. Regras criadas, trocadas e apagadas nas três origens, com o resto do arquivo igual. Com o Claude Code de verdade, uma regra e um `CLAUDE.md` gravados pelo app foram seguidos. **Limites:** o que não foi salvo no editor se perde ao fechar o app; `claudeMdExcludes` não é levado em conta; as regras da empresa só foram testadas com um exemplo.
 
 ## Etapa 10 — Dados antigos
 

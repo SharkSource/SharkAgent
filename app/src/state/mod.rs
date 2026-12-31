@@ -10,16 +10,18 @@ mod decision;
 mod draft;
 mod extensions;
 mod places;
+mod rules;
 mod speech;
 #[cfg(test)]
 mod tests;
 mod viewer;
 
 use crate::adding::Adding;
+use crate::agent::rules::RuleForm;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
-    Account, Catalog, Command, ConversationItem, Event, Extension, FolderTrust, HistoryEntry, ItemChange,
-    Limit, Mode, Plugin, Status, replaces,
+    Account, Catalog, Command, ConversationItem, Event, Extension, ExtraFolder, FolderTrust, HistoryEntry,
+    ItemChange, Limit, Mode, Plugin, Status, replaces,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +39,7 @@ use draft::{Cited, append, cited, title};
 pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
 pub use extensions::Extensions;
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
+pub use rules::{Unsaved, Writing};
 pub use speech::{Dictation, Reading, Talk};
 pub use viewer::{Driver, Errand, Task as PageTask, Viewer};
 
@@ -53,6 +56,12 @@ pub enum Page {
     Agents,
     /// Servidores MCP.
     Servers,
+    /// Regras de permissão, pastas extras e hooks.
+    Rules,
+    /// Os `CLAUDE.md` e as anotações do Claude.
+    Memory,
+    /// O editor de um desses textos.
+    Write,
     /// Procurar plugins para instalar.
     Store,
     /// Adicionar skills; veja `crate::adding`.
@@ -65,13 +74,15 @@ pub enum Page {
 
 impl Page {
     /// As seções dos ajustes, na ordem em que aparecem.
-    pub const SECTIONS: [(Self, &'static str); 6] = [
+    pub const SECTIONS: [(Self, &'static str); 8] = [
         (Self::Settings, "Geral"),
         (Self::Account, "Conta"),
         (Self::Skills, "Skills"),
         (Self::Plugins, "Plugins"),
         (Self::Agents, "Agentes"),
         (Self::Servers, "MCP"),
+        (Self::Rules, "Permissões"),
+        (Self::Memory, "Memória"),
     ];
 
     pub fn is_section(&self) -> bool {
@@ -127,6 +138,14 @@ pub enum Dialog {
     /// Endereço de uma loja nova.
     Store(String),
     Server(ServerForm),
+    Rule(RuleForm),
+    /// Uma pasta de fora do projeto, e onde ela vale.
+    Folder(ExtraFolder),
+    /// Abrir outro arquivo perderia o que foi escrito.
+    Discard {
+        file: String,
+        name: String,
+    },
     Back(Back),
     /// O que ocupa o contexto e os limites do plano.
     Context,
@@ -140,6 +159,7 @@ impl Dialog {
             | Self::DeleteProject { .. }
             | Self::RemoveKey
             | Self::Remove { .. }
+            | Self::Discard { .. }
             | Self::Back(_) => true,
             Self::Rename { .. }
             | Self::Section { .. }
@@ -147,6 +167,8 @@ impl Dialog {
             | Self::Plugin { .. }
             | Self::Store(_)
             | Self::Server(_)
+            | Self::Rule(_)
+            | Self::Folder(_)
             | Self::Context => false,
         }
     }
@@ -163,6 +185,8 @@ pub struct State {
     pub marks: Vec<ProjectMark>,
     pub open: HashMap<String, Conversation>,
     pub extensions: Extensions,
+    /// O texto aberto no editor, também enquanto a tela é outra, se não foi salvo.
+    pub writing: Option<Writing>,
     /// O que cada pasta traz e se o usuário confia nela, por `folder_key`.
     trusts: HashMap<String, FolderTrust>,
     /// O que o Claude Code oferece em cada pasta, por `folder_key`; vazio enquanto ele não responde.
@@ -251,6 +275,7 @@ impl State {
             marks: Vec::new(),
             open: HashMap::new(),
             extensions: Extensions::default(),
+            writing: None,
             trusts: HashMap::new(),
             catalogs: HashMap::new(),
             files: None,
@@ -349,6 +374,9 @@ impl State {
             // As abas ficam, escondidas, até a conversa delas voltar.
             self.viewers.retain(|viewer| !viewer.whole);
         }
+        if page != Page::Write && self.unsaved().is_none() {
+            self.writing = None;
+        }
         self.page = page;
         self.unfolded.clear();
         self.refresh_page();
@@ -370,9 +398,13 @@ impl State {
                 }
                 commands
             }
-            Page::Skills | Page::Plugins | Page::Agents | Page::Servers | Page::Store => {
-                self.list_extensions()
-            }
+            Page::Skills
+            | Page::Plugins
+            | Page::Agents
+            | Page::Servers
+            | Page::Rules
+            | Page::Memory
+            | Page::Store => self.list_extensions(),
             Page::Account => self.check_account(),
             Page::New => {
                 let mut commands = self.check_limits();
@@ -382,7 +414,7 @@ impl State {
                 });
                 commands
             }
-            Page::Search | Page::Projects | Page::Add | Page::Settings => Vec::new(),
+            Page::Search | Page::Projects | Page::Add | Page::Write | Page::Settings => Vec::new(),
         }
     }
 
@@ -448,6 +480,8 @@ impl State {
             }
             event @ (Event::Extensions { .. }
             | Event::Servers { .. }
+            | Event::Rules { .. }
+            | Event::Memory { .. }
             | Event::Store { .. }
             | Event::Extended { .. }) => return self.extensions_event(event),
             Event::Catalog { work_dir, catalog } => self.set_catalog(&work_dir, catalog),

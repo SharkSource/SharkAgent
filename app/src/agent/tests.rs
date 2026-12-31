@@ -6,10 +6,10 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    AgentFile, Answer, Answers, BackFiles, Call, Catalog, Command, ConversationItem, Display, Event,
-    Extension, FolderTrust, HistoryEntry, ItemChange, Mode, Offer, Origin, PLAN, PageAsk, PageReply,
-    PageState, PageTrouble, Place, Plugin, QUESTIONS, ReviewItem, Scope, Server, ServerStage, Skill,
-    SkillSource, SkillUse, Source, Task, TaskStage, Terms, Tune,
+    AgentFile, Answer, Answers, BackFiles, Call, Catalog, Command, ConversationItem, Display, Effect, Event,
+    Extension, ExtraFolder, FolderTrust, HistoryEntry, ItemChange, Memory, MemoryKind, Mode, Offer, Origin,
+    PLAN, PageAsk, PageReply, PageState, PageTrouble, Place, Plugin, QUESTIONS, ReviewItem, Rule, RuleBook,
+    Scope, Server, ServerStage, Skill, SkillSource, SkillUse, Source, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1254,6 +1254,234 @@ async fn skills_and_agents_are_those_of_claude_code() {
     let remove = Extension::RemoveAgent(found.agents[0].file.clone());
     assert_eq!(fixture.extend(remove).await, Ok(None));
     assert!(!agent.exists() && fixture.claude("agents/LEIAME.md").exists());
+}
+
+impl Fixture {
+    async fn rules(&mut self) -> RuleBook {
+        self.send(Command::ListRules {
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.until(|event| match event {
+            Event::Rules { book, problem, .. } => {
+                assert_eq!(*problem, None);
+                Some(book.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn memory(&mut self) -> Memory {
+        self.send(Command::ListMemory {
+            work_dir: self.work_dir.display().to_string(),
+        });
+        self.until(|event| match event {
+            Event::Memory { memory, .. } => Some(memory.clone()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn rules_change_in_each_place_and_nothing_else_does() {
+    let mut fixture = Fixture::new();
+    let own = r#"{
+  "futuro": { "b": 1.50, "a": [ 1 ] },
+  "permissions": { "defaultMode": "plan", "novo": [1,  2], "allow": ["Read"] }
+}"#;
+    write(fixture.claude("settings.json"), own);
+    let project = fixture.work_dir.join(".claude/settings.json");
+    let hooks =
+        r#"{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "limpa.cmd" } ] } ] } }"#;
+    write(project.clone(), hooks);
+    let company = r#"{ "permissions": { "deny": ["Read(.env)"] } }"#;
+    write(fixture.claude("empresa.json"), company);
+    let rule = |scope, effect, text: &str| Rule {
+        effect,
+        text: text.into(),
+        scope,
+    };
+
+    // Sem confiança, a pasta não é lida nem mudada.
+    let book = fixture.rules().await;
+    let company = rule(Scope::Other, Effect::Deny, "Read(.env)");
+    let read = rule(Scope::User, Effect::Allow, "Read");
+    assert_eq!(book.rules, [company.clone(), read.clone()]);
+    assert!(book.hooks.is_empty());
+    let save = |rules: &[Rule], old: Option<&Rule>| Extension::SaveRules {
+        rules: rules.to_vec(),
+        old: old.cloned(),
+    };
+    let early = rule(Scope::Project, Effect::Allow, "Bash(ls)");
+    let refused = fixture.extend(save(&[early], None)).await;
+    assert!(refused.unwrap_err().contains("ainda não confia"));
+    fixture.trust_folder().await;
+    assert_eq!(fixture.rules().await.hooks[0].runs, "limpa.cmd");
+
+    for (scope, file) in [
+        (Scope::User, fixture.claude("settings.json")),
+        (Scope::Project, project.clone()),
+        (Scope::Local, fixture.work_dir.join(".claude/settings.local.json")),
+    ] {
+        let before = std::fs::read_to_string(&file).ok();
+        let new = [
+            rule(scope, Effect::Allow, "Bash(npm test:*)"),
+            rule(scope, Effect::Allow, "PowerShell(npm test:*)"),
+        ];
+        assert_eq!(fixture.extend(save(&new, None)).await, Ok(None));
+        let book = fixture.rules().await;
+        assert!(new.iter().all(|rule| book.rules.contains(rule)), "{scope:?}");
+        let other = rule(scope, Effect::Deny, "Bash(npm publish)");
+        assert_eq!(
+            fixture
+                .extend(save(std::slice::from_ref(&other), Some(&new[0])))
+                .await,
+            Ok(None)
+        );
+        for rule in [&other, &new[1]] {
+            let gone = Extension::RemoveRule(rule.clone());
+            assert_eq!(fixture.extend(gone.clone()).await, Ok(None));
+            assert!(fixture.extend(gone).await.is_err(), "só uma vez");
+        }
+        let after = std::fs::read_to_string(&file).unwrap();
+        match before {
+            Some(before) => {
+                let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+                assert_eq!(value(&after), value(&before), "{scope:?}");
+            }
+            None => assert_eq!(after.split_whitespace().collect::<String>(), "{}"),
+        }
+    }
+    let text = std::fs::read_to_string(fixture.claude("settings.json")).unwrap();
+    for kept in [r#"{ "b": 1.50, "a": [ 1 ] }"#, "[1,  2]"] {
+        assert!(text.contains(kept), "o texto dos outros campos não muda: {text}");
+    }
+
+    let extra = ExtraFolder {
+        folder: r"D:\Fotos".into(),
+        scope: Scope::Local,
+    };
+    assert_eq!(
+        fixture.extend(Extension::AddFolder(extra.clone())).await,
+        Ok(None)
+    );
+    assert_eq!(fixture.rules().await.folders, std::slice::from_ref(&extra));
+    assert_eq!(fixture.extend(Extension::RemoveFolder(extra)).await, Ok(None));
+    assert!(fixture.rules().await.folders.is_empty());
+
+    let refused = fixture.extend(Extension::RemoveRule(company)).await;
+    assert!(refused.unwrap_err().contains("da sua empresa"));
+    // Mudar a pasta pelo app não é motivo para perguntar de novo.
+    assert!(super::trust::is_trusted(&paths(&fixture.root), &fixture.work_dir));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_file_is_told_and_never_replaced() {
+    let mut fixture = Fixture::new();
+    write(fixture.claude("settings.json"), "{ quebrado");
+    fixture.send(Command::ListRules {
+        work_dir: fixture.work_dir.display().to_string(),
+    });
+    let problem = fixture
+        .until(|event| match event {
+            Event::Rules { problem, .. } => Some(problem.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(problem.unwrap().contains("settings.json"));
+    let new = Extension::SaveRules {
+        rules: vec![Rule {
+            text: "Read".into(),
+            ..Rule::default()
+        }],
+        old: None,
+    };
+    assert!(fixture.extend(new).await.is_err());
+    assert!(fixture.extend(Extension::Notes(false)).await.is_err());
+    let text = std::fs::read_to_string(fixture.claude("settings.json")).unwrap();
+    assert_eq!(text, "{ quebrado");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn shows_what_claude_reads_and_what_it_noted() {
+    let mut fixture = Fixture::new();
+    write(fixture.claude("CLAUDE.md"), "Fale pouco.\n");
+    write(fixture.root.join("CLAUDE.md"), "De cima\n");
+    write(
+        fixture.work_dir.join(".claude/rules/api/rotas.md"),
+        "---\npaths: src/**\n---\nRotas\n",
+    );
+    // Só textos não pedem confiança; um hook, sim.
+    let hooks =
+        r#"{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "limpa.cmd" } ] } ] } }"#;
+    write(fixture.work_dir.join(".claude/settings.json"), hooks);
+    // A pasta dos testes fica dentro da do usuário, que pode ter as instruções dele.
+    let home = super::config::home().join(".claude");
+    let shown = |memory: &Memory| -> Vec<(MemoryKind, String, bool)> {
+        let files = memory
+            .files
+            .iter()
+            .filter(|file| file.kind != MemoryKind::Company && !Path::new(&file.file).starts_with(&home));
+        files
+            .map(|file| (file.kind, file.name.clone(), file.exists))
+            .collect()
+    };
+    let memory = fixture.memory().await;
+    let own = (MemoryKind::User, "CLAUDE.md".to_owned(), true);
+    assert_eq!(
+        shown(&memory),
+        std::slice::from_ref(&own),
+        "a pasta espera a confiança"
+    );
+    assert!(memory.notes.on);
+
+    let notes = PathBuf::from(&memory.notes.folder);
+    assert!(notes.starts_with(fixture.claude("projects")));
+    write(
+        notes.join("MEMORY.md"),
+        "- [Porta](porta.md) — a do servidor\n- [Outra](outra.md)\n",
+    );
+    write(
+        notes.join("porta.md"),
+        "---\nname: porta\ndescription: A porta é 4000\n---\nx\n",
+    );
+    fixture.trust_folder().await;
+    let memory = fixture.memory().await;
+    let above = format!(r"{}\CLAUDE.md", fixture.root.display());
+    let expected = [
+        own,
+        (MemoryKind::Project, above, true),
+        (MemoryKind::Project, "CLAUDE.md".to_owned(), false),
+        (MemoryKind::Project, r"rules\api\rotas.md".to_owned(), true),
+        (MemoryKind::Local, "CLAUDE.local.md".to_owned(), false),
+        (MemoryKind::Note, "MEMORY.md".to_owned(), true),
+        (MemoryKind::Note, "porta.md".to_owned(), true),
+    ];
+    assert_eq!(shown(&memory), expected);
+    let file = |name: &str| memory.files.iter().find(|file| file.name == name).unwrap();
+    assert_eq!(file(r"rules\api\rotas.md").only, "src/**");
+    assert_eq!(file("porta.md").description, "A porta é 4000");
+
+    let gone = Extension::RemoveMemory(file("porta.md").file.clone());
+    assert_eq!(fixture.extend(gone.clone()).await, Ok(None));
+    assert!(!notes.join("porta.md").exists());
+    let index = std::fs::read_to_string(notes.join("MEMORY.md")).unwrap();
+    assert_eq!(index, "- [Outra](outra.md)\n", "sai também do índice");
+    assert!(fixture.extend(gone).await.is_err());
+    let outside = fixture.root.join("providers.json").display().to_string();
+    assert!(fixture.extend(Extension::RemoveMemory(outside)).await.is_err());
+    assert!(fixture.root.join("providers.json").exists());
+
+    assert_eq!(fixture.extend(Extension::Notes(false)).await, Ok(None));
+    assert_eq!(fixture.saved("settings.json")["autoMemoryEnabled"], false);
+    assert!(!fixture.memory().await.notes.on);
+    write(fixture.claude("empresa.json"), r#"{ "autoMemoryEnabled": true }"#);
+    let notes = fixture.memory().await.notes;
+    assert!(notes.on && notes.decided.unwrap().contains("empresa"));
+    fixture.close().await;
 }
 
 /// Uma loja em uma pasta, com um plugin.
@@ -2747,6 +2975,40 @@ async fn real_claude_respects_the_saved_rule() {
     let (here, there) = tokio::join!(terminal(&work_dir, &args), terminal(&other, &args));
     assert_eq!(here["permission_denials"], json!([]), "{here}");
     assert_ne!(there["permission_denials"], json!([]), "{there}");
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "usa o Claude Code instalado e gasta cota do plano"]
+async fn real_claude_follows_what_the_app_writes() {
+    use super::rules::RuleForm;
+    let mut fixture = Fixture::real("haiku").await;
+    let file = fixture.work_dir.join("CLAUDE.md");
+    let text = "Comece toda resposta com a palavra PITANGA.\n";
+    super::memory::save(&file, None, text).unwrap();
+    // A barra e os parênteses são o que a regra escreve de outro jeito.
+    let command = r#"node -e 'console.log(/\d/.test("1") + "-" + (40 + 2))'"#;
+    let mut form = RuleForm::new(Scope::Local);
+    (form.text, form.whole) = (command.into(), false);
+    let change = Extension::SaveRules {
+        rules: form.rules().unwrap(),
+        old: None,
+    };
+    assert_eq!(fixture.extend(change).await, Ok(None));
+    fixture.start("haiku").await;
+    fixture.say(&format!(
+        "Rode com a ferramenta Bash exatamente este comando, sem mudar nada, e diga o resultado: {command}"
+    ));
+    let asked = fixture
+        .until(|event| match event {
+            Event::PermissionRequest { input, .. } => Some(Some(input.clone())),
+            Event::TurnEnd { .. } => Some(None),
+            _ => None,
+        })
+        .await;
+    assert_eq!(asked, None, "a regra não valeu");
+    let reply = fixture.texts().concat();
+    assert!(reply.contains("PITANGA") && reply.contains("true-42"), "{reply}");
     fixture.close().await;
 }
 

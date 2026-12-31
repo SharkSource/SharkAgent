@@ -98,8 +98,9 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | Plugins e lojas | Ajustes › Plugins | `claude plugin list` | `claude plugin …` |
 | Skills | Ajustes › Skills | Pastas `skills` | Campo `skillOverrides` do `settings.json` |
 | Servidores MCP | Ajustes › MCP | SDK (`mcpServerStatus`) | `claude mcp …`; ligar e desligar, SDK |
-| Regras e hooks | Ajustes › Permissões | SDK (`resolveSettings`) | Campo `permissions` do `settings.json`; hooks no editor |
-| `CLAUDE.md` | Ajustes › Memória | Arquivo | Arquivo, por `disk::replace` |
+| Regras, pastas extras e hooks | Ajustes › Permissões | `settings.json` de cada origem; os da empresa, SDK (`resolveSettings`) | Campo `permissions` do `settings.json`; hooks não se alteram pelo app |
+| `CLAUDE.md` e `.claude/rules` | Ajustes › Memória | Arquivo | Arquivo, por `disk::replace` |
+| Anotações do Claude | Ajustes › Memória | `~/.claude/projects/<projeto>/memory` | Arquivo; ligar e desligar, `autoMemoryEnabled` do `settings.json` |
 | Conta | Primeiro uso, Ajustes › Conta | SDK (`accountInfo`) | `claude auth …` |
 
 ## Índices
