@@ -11,8 +11,8 @@ use super::incoming::{self, Adding, Staged};
 use super::log::log;
 use super::plugins::{self, Cache};
 use super::source::Tree;
-use super::{memory, rules, servers, skills, trust};
-use crate::protocol::{Command, Event, Extension, ReviewItem, Scope, Server, ServerStage, Subject};
+use super::{memory, migration, rules, servers, skills, trust};
+use crate::protocol::{Command, Event, Extension, OldId, ReviewItem, Scope, Server, ServerStage, Subject};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -90,6 +90,7 @@ impl Keeper {
             Command::ListMemory { work_dir } => {
                 self.start("memory", async move { this.list_memory(work_dir).await });
             }
+            Command::ListOld => self.start("old", async move { this.list_old().await }),
             Command::SearchStore { query } => {
                 self.start("store", async move { this.search(query).await });
             }
@@ -263,6 +264,14 @@ impl Keeper {
         }
     }
 
+    async fn list_old(&self) {
+        let paths = self.paths.clone();
+        let read = move || (migration::list(&paths), migration::keys(&paths));
+        if let Ok((items, keys)) = tokio::task::spawn_blocking(read).await {
+            self.outlet.send(Event::Old { items, keys });
+        }
+    }
+
     async fn list_memory(&self, work_dir: String) {
         let company = self.company().await;
         let (paths, folder) = (self.paths.clone(), PathBuf::from(&work_dir));
@@ -388,7 +397,7 @@ impl Keeper {
             }
             changed
         };
-        if subject != Subject::Stores {
+        if !matches!(subject, Subject::Stores | Subject::Old) {
             self.renew().await;
         }
         // A lista vem antes do fim: quando a tela souber que acabou, já tem o que mostrar.
@@ -407,6 +416,7 @@ impl Keeper {
             }
             // A tela pede a lista de novo.
             Subject::Servers | Subject::Stores => {}
+            Subject::Old => self.list_old().await,
         }
         let (news, problem) = match result {
             Ok(news) => (news, None),
@@ -444,6 +454,10 @@ impl Keeper {
                     Some(version) => format!("Atualizado para a versão {version}"),
                     None => "Já é a versão mais recente".to_owned(),
                 }));
+            }
+            Extension::RemovePlugin { id, scope } if id.ends_with(plugins::LOOSE) => {
+                ensure!(scope == Scope::User, "este plugin não foi adicionado por você");
+                self.write(move |paths| plugins::remove_loose(paths, &id)).await?;
             }
             Extension::RemovePlugin { id, scope } => {
                 plugins::remove(&self.cli_to_change(work_dir, scope)?, &id, scope).await?;
@@ -495,6 +509,16 @@ impl Keeper {
                     .await?;
             }
             Extension::Notes(on) => self.write(move |paths| memory::set_notes(paths, on)).await?,
+            Extension::BringOld(items) => {
+                let brought = self.bring_old(&items).await;
+                // O que já foi levado muda na lista, mesmo que o resto não tenha dado certo.
+                self.list_old().await;
+                return brought.map(Some);
+            }
+            Extension::EraseOldKeys => {
+                self.write(migration::erase_keys).await?;
+                return Ok(Some("As chaves antigas foram apagadas".to_owned()));
+            }
             Extension::ServerSaved(_) | Extension::Login(_) | Extension::MemorySaved(_) => {}
         }
         Ok(None)
@@ -503,6 +527,28 @@ impl Keeper {
     async fn write(&self, work: impl FnOnce(&Paths) -> Result<()> + Send + 'static) -> Result<()> {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || work(&paths)).await?
+    }
+
+    /// Um que falhe não impede os outros.
+    async fn bring_old(&self, items: &[OldId]) -> Result<String> {
+        let cli = self.cli("")?;
+        let mut problems = Vec::new();
+        for item in items {
+            if let Err(error) = migration::bring(&self.paths, &cli, item).await {
+                problems.push(format!("{}: {error:#}", item.id));
+            }
+        }
+        let done = items.len() - problems.len();
+        ensure!(
+            problems.is_empty(),
+            "{done} de {} foram copiados. {}",
+            items.len(),
+            problems.join("; ")
+        );
+        Ok(match done {
+            1 => "Um item foi copiado para o Claude Code".to_owned(),
+            done => format!("{done} itens foram copiados para o Claude Code"),
+        })
     }
 
     async fn call(&self, work_dir: &str, method: &str, args: Value) -> Result<()> {

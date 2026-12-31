@@ -34,10 +34,7 @@ pub fn is_secret_name(name: &str) -> bool {
 /// Registra o valor de uma variável ou de um cabeçalho. Só fica de fora o que claramente não
 /// é uma chave: esconder um caminho ou "production" atrapalharia as conversas.
 pub fn register_field(name: &str, value: &str) {
-    let drive = value.get(1..3).is_some_and(|start| matches!(start, ":\\" | ":/"));
-    let is_path = drive || value.starts_with(['/', '.', '~']);
-    let is_word = value.len() <= 32 && value.chars().all(|c| c.is_alphabetic() || "/-+".contains(c));
-    if !is_secret_name(name) && (is_path || is_word) {
+    if !is_secret_field(name, value) {
         return;
     }
     register(value);
@@ -45,6 +42,13 @@ pub fn register_field(name: &str, value: &str) {
     if let Some((_, token)) = value.split_once(' ') {
         register(token);
     }
+}
+
+pub fn is_secret_field(name: &str, value: &str) -> bool {
+    let drive = value.get(1..3).is_some_and(|start| matches!(start, ":\\" | ":/"));
+    let is_path = drive || value.starts_with(['/', '.', '~']);
+    let is_word = value.len() <= 32 && value.chars().all(|c| c.is_alphabetic() || "/-+".contains(c));
+    is_secret_name(name) || !is_path && !is_word
 }
 
 pub fn redact(text: &str) -> String {

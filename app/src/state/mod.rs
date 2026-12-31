@@ -9,6 +9,7 @@ mod conversation;
 mod decision;
 mod draft;
 mod extensions;
+mod old;
 mod places;
 mod rules;
 mod speech;
@@ -38,6 +39,7 @@ pub use decision::{Form, Kind, MODES, Permission, Reply, Row, place_name};
 use draft::{Cited, append, cited, title};
 pub use draft::{Draft, File, Kind as ChoiceKind, Mention};
 pub use extensions::Extensions;
+pub use old::joined;
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use rules::{Unsaved, Writing};
 pub use speech::{Dictation, Reading, Talk};
@@ -64,6 +66,8 @@ pub enum Page {
     Write,
     /// Procurar plugins para instalar.
     Store,
+    /// O que uma versão 1.x deixou.
+    Old,
     /// Adicionar skills; veja `crate::adding`.
     Add,
     /// A seção geral dos ajustes.
@@ -414,6 +418,10 @@ impl State {
                 });
                 commands
             }
+            Page::Old => {
+                self.extensions.old.seen = true;
+                vec![Command::ListOld]
+            }
             Page::Search | Page::Projects | Page::Add | Page::Write | Page::Settings => Vec::new(),
         }
     }
@@ -451,6 +459,7 @@ impl State {
                 return vec![
                     Command::CheckAccount,
                     Command::ListConversations,
+                    Command::ListOld,
                     Command::CheckFolder {
                         work_dir: self.work_dir.clone(),
                     },
@@ -482,6 +491,7 @@ impl State {
             | Event::Servers { .. }
             | Event::Rules { .. }
             | Event::Memory { .. }
+            | Event::Old { .. }
             | Event::Store { .. }
             | Event::Extended { .. }) => return self.extensions_event(event),
             Event::Catalog { work_dir, catalog } => self.set_catalog(&work_dir, catalog),

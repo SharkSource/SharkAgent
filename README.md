@@ -49,6 +49,7 @@ app/src/
 │   ├── export.rs     conversa em Markdown
 │   ├── store.rs      conversas das versões 1.x, só para ler
 │   ├── extensions.rs o que os Ajustes mostram e mudam no Claude Code
+│   ├── migration.rs  dados da versão 1.x: cópia de segurança, o que levar ao Claude Code e as chaves
 │   ├── cli.rs        os comandos `claude plugin` e `claude mcp`
 │   ├── skills.rs     skills e agentes: leitura, ligar, desligar e apagar
 │   ├── plugins.rs    plugins e lojas
@@ -162,6 +163,14 @@ só abre na mesma conta do mesmo computador: em outro, cole a chave de novo.
 **Quem vem da 1.x:** os outros provedores que estiverem no arquivo ficam como estão e não são usados. As
 conversas feitas com o Claude continuam, com o nome, a seção e a fixação. As dos outros provedores, em
 `%APPDATA%\SharkAgent\conversations`, podem ser lidas e copiadas, mas não continuadas.
+
+- **Cópia de segurança:** na primeira vez, o app copia as preferências, as conversas e o `providers.json`
+  antigos para `%APPDATA%\SharkAgent\backup-1.x`.
+- **Skills, plugins e servidores:** em **Ajustes › Geral › Dados da versão 1.x**, você marca o que copiar para o
+  Claude Code. As skills e os plugins chegam desligados; os servidores passam a valer em todas as pastas. O que
+  já existe lá não é trocado, e os arquivos antigos ficam como estão.
+- **Chaves antigas:** na mesma página, **Apagar chaves** tira as dos outros provedores e as dos servidores do
+  `providers.json`, do `mcp.json` e da cópia de segurança. A do Claude fica.
 
 ## Conversas
 
@@ -293,7 +302,7 @@ conversa:
 Uma imagem copiada, como uma captura de tela, é gravada em `%APPDATA%\SharkAgent\pasted`, reduzida se passar do
 limite. As que têm mais de 30 dias são apagadas quando você cola outra.
 
-O `providers.json`, o `mcp.json` das versões 1.x e o `.claude.json` são recusados, porque podem ter chaves.
+O `providers.json` e a cópia dele, o `mcp.json` das versões 1.x e o `.claude.json` são recusados, porque podem ter chaves.
 
 ## Ver o conteúdo
 

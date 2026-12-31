@@ -3,6 +3,7 @@
 //! que tinham outros provedores: o que há neles é preservado e não é usado. A tela de ajustes
 //! grava por aqui, sem passar a chave pelos canais de mensagens.
 
+use super::migration::backup;
 use super::source::GitHub;
 use super::{disk, protect, secrets};
 use anyhow::{Context, Result, bail};
@@ -187,6 +188,16 @@ pub fn save_key(path: &Path, key: Option<&str>) -> Result<()> {
     if let Some(key) = key {
         secrets::register(key);
     }
+    // A de antes não pode sobrar na cópia de segurança.
+    let kept = backup(path).join(path.file_name().unwrap_or_default());
+    if kept.is_file() {
+        change(&kept, |items| {
+            let at = claude(items.iter().enumerate()).map(|(index, _)| index);
+            if let Some(index) = at {
+                items[index]["apiKey"] = "".into();
+            }
+        })?;
+    }
     change(path, |items| {
         let at = claude(items.iter().enumerate()).map(|(index, _)| index);
         let at = at.unwrap_or_else(|| {
@@ -194,6 +205,41 @@ pub fn save_key(path: &Path, key: Option<&str>) -> Result<()> {
             items.len() - 1
         });
         items[at]["apiKey"] = key.unwrap_or_default().into();
+    })
+}
+
+/// Os provedores das versões 1.x que ainda têm uma chave, pelo nome.
+pub fn other_keys(path: &Path) -> Vec<String> {
+    let Ok(Some(file)) = read(path) else {
+        return Vec::new();
+    };
+    let items = file["providers"].as_array().into_iter().flatten().enumerate();
+    let ours = claude(items.clone()).map(|(index, _)| index);
+    items
+        .filter(|(index, item)| Some(*index) != ours && has_key(item))
+        .map(|(_, item)| {
+            let name = item["name"].as_str().or(item["id"].as_str());
+            name.unwrap_or("Outro provedor").to_owned()
+        })
+        .collect()
+}
+
+fn has_key(item: &Value) -> bool {
+    item["apiKey"].as_str().is_some_and(|key| !key.is_empty())
+}
+
+/// Apaga as chaves deles. A do Claude fica.
+pub fn erase_other_keys(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    change(path, |items| {
+        let ours = claude(items.iter().enumerate()).map(|(index, _)| index);
+        for (index, item) in items.iter_mut().enumerate() {
+            if Some(index) != ours && has_key(item) {
+                item["apiKey"] = "".into();
+            }
+        }
     })
 }
 

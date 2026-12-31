@@ -21,6 +21,7 @@
 | **Ajustes › Agentes** | Seção | F13 | Nova |
 | **Ajustes › MCP** | Seção | F14 | Muda |
 | **Ajustes › Permissões** | Seção | F4, F15 | Nova, com regras, pastas extras e hooks. Regra e pasta são criadas em um diálogo |
+| **Dados da versão 1.x** | Página, aberta por Ajustes › Geral e pelo aviso do Início | F21 | Nova. Marca o que copiar para o Claude Code e apaga as chaves antigas |
 | **Ajustes › Memória** | Seção | F15 | Nova, com os `CLAUDE.md` e as anotações do Claude |
 | **Editor de texto** | Página, aberta por Ajustes › Memória | F15 | Nova |
 
@@ -60,7 +61,7 @@ Uma lista de verificação, que some quando tudo está certo:
 2. **Versão aceita.** Se for antiga: botão "Atualizar", que roda `claude update`.
 3. **Conta conectada.** Se não: "Entrar", que roda o login do Claude Code no navegador.
 4. **Ponte pronta.** Baixa o SDK, com progresso.
-5. **Dados da versão antiga.** Só aparece se houver: mostra o que será levado e deixa marcar.
+5. **Dados da versão antiga.** Só aparece se houver: leva à página Dados da versão 1.x. Até a etapa 11, um aviso no Início, que some quando é visto ou fechado, faz esse papel.
 
 ## Início
 
@@ -146,6 +147,7 @@ Uma janela com o número de arquivos e linhas afetados e o nome de cada um. Opç
 | **Ajustes › Skills, Plugins, Agentes** | O que são e "Adicionar" | Item com progresso | Motivo no próprio item | Item definido pela empresa: só leitura |
 | **Ajustes › MCP** | O que é e "Adicionar" | "Conectando" | Motivo no item e "Religar" | "Precisa de login" e "Entrar" |
 | **Ajustes › Permissões** | "Nenhuma regra" | "Procurando" | Arquivo inválido: diz qual e não o altera. Regra que o Claude Code ignoraria: motivo em vermelho | Regra da empresa: só leitura |
+| **Dados da versão 1.x** | "Não há dados da versão 1.x neste computador" | "Copiando" no botão | Diz quantos foram copiados e o motivo de cada um que não foi | Item que o Claude Code já tem, ou incompleto: não pode ser marcado |
 | **Ajustes › Memória** | Cada arquivo que falta, com "Criar" | "Procurando" | Arquivo mudou no disco: mostra a diferença e pergunta qual versão fica | O da empresa: só leitura |
 
 ## Conversa aberta no terminal

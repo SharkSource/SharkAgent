@@ -132,6 +132,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut paths = agent::config::Paths::from_env();
+    paths.window = !console;
+    if !console && !cfg!(debug_assertions) {
+        // Sem console não há onde mostrar o diagnóstico.
+        _ = agent::log::to_file(&paths.providers.with_file_name("sharkagent.log"));
+    }
+    // Antes de qualquer gravação desta versão.
+    agent::migration::keep(&paths);
     let settings = settings::load();
     let last = Some(PathBuf::from(&settings.work_dir)).filter(|folder| !console && folder.is_dir());
     let work_dir = match args.work_dir.or(last) {
@@ -140,12 +148,6 @@ fn main() -> Result<()> {
     };
     let work_dir = std::path::absolute(work_dir)?.to_string_lossy().into_owned();
 
-    let mut paths = agent::config::Paths::from_env();
-    paths.window = !console;
-    if !console && !cfg!(debug_assertions) {
-        // Sem console não há onde mostrar o diagnóstico.
-        _ = agent::log::to_file(&paths.providers.with_file_name("sharkagent.log"));
-    }
     let runtime = tokio::runtime::Runtime::new()?;
     let agent = {
         let _guard = runtime.enter();

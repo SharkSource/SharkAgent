@@ -131,6 +131,8 @@ Regras para todas as etapas:
 - **Depende de:** etapas 3 e 8.
 - **Conferir:** rodar sobre uma cópia dos dados reais, por `SHARKAGENT_CONFIG` e `CLAUDE_CONFIG_DIR`, duas vezes seguidas.
 - **Pronto:** nada some, nada se repete e nenhum arquivo antigo muda.
+- **Escolhas (31/12/2026):** um aviso no Início, até ser visto, e uma linha em Ajustes › Geral levam à página; skills e plugins chegam desligados; um botão apaga as chaves dos outros provedores e dos servidores, com confirmação.
+- **Situação:** construída em 31/12/2026. Conferida duas vezes seguidas com dados fictícios nos formatos da 0.1.0 e da 1.1.0, com os arquivos antigos iguais byte a byte, porque neste computador não havia dados da 1.x. Um plugin da biblioteca vai para `~/.claude/skills`, que o Claude Code lê sem loja; ligar e desligar assim foi conferido com o de verdade. **Limites:** um servidor copiado vale em todas as pastas; copiar um servidor só foi testado com um Claude Code de mentira.
 
 ## Etapa 11 — Primeiro uso, voz e avisos
 

@@ -2,8 +2,9 @@
 //! ele dá e, para dizer o que cada um traz, a pasta em que ele o pôs.
 
 use super::cli::Cli;
+use super::config::Paths;
 use super::runs::{self, read_json};
-use super::skills::{SkillFile, texts};
+use super::skills::{SkillFile, remove_folder, texts};
 use crate::protocol::{Brought, Plugin, Scope, Store, StoreItem};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -15,6 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub const SHOWN: usize = 60;
 /// A loja que já vem com o Claude Code e tem quase tudo: sem uma busca, as outras vêm antes.
 const GENERAL: &str = "anthropic-plugin-directory";
+/// O fim do id de um plugin que é só uma pasta em `~/.claude/skills`, sem loja.
+pub const LOOSE: &str = "@skills-dir";
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
@@ -156,6 +159,19 @@ pub async fn remove(cli: &Cli, id: &str, at: Scope) -> Result<()> {
     let args = ["plugin", "uninstall", "--json", "-s", scope(at)?, "--", id];
     cli.ask(&args).await?;
     Ok(())
+}
+
+/// Um sem loja sai com a pasta dele: o Claude Code não o remove.
+pub fn remove_loose(paths: &Paths, id: &str) -> Result<()> {
+    let folders = std::fs::read_dir(paths.claude.join("skills"));
+    let mut folders = folders.into_iter().flatten().flatten().map(|entry| entry.path());
+    let folder = folders.find(|folder| {
+        let manifest = read_json(&folder.join(".claude-plugin").join("plugin.json"));
+        let name = manifest["name"].as_str().unwrap_or_default();
+        !name.is_empty() && id.strip_suffix(LOOSE) == Some(name)
+    });
+    let folder = folder.context("este plugin não está mais no Claude Code")?;
+    remove_folder(&folder).context("não foi possível apagar o plugin")
 }
 
 /// Devolve a versão nova, se havia uma.

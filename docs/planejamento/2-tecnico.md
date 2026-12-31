@@ -168,7 +168,7 @@ app/src/agent/
 ## Backup
 
 - As conversas são do Claude Code e ficam em `~/.claude/projects`.
-- Antes da migração, o app copia os próprios arquivos para `%APPDATA%\SharkAgent\backup-1.x`.
+- Antes da migração, o app copia os próprios arquivos para `%APPDATA%\SharkAgent\backup-1.x`: as preferências, as conversas e o `providers.json`, que são os que ela pode regravar. A biblioteca e o `mcp.json` só são lidos, e as chaves deste não ganham uma cópia.
 - O código antigo fica na marca `antes-da-reforma`.
 
 ## Custos

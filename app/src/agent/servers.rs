@@ -70,6 +70,12 @@ fn find(paths: &Paths, work_dir: &Path, name: &str, scope: Scope) -> Option<Valu
     Some(config)
 }
 
+/// O que o Claude Code aceita como nome.
+pub fn is_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !name.is_empty() && name.chars().all(allowed)
+}
+
 pub async fn remove(cli: &Cli, name: &str, scope: Scope) -> Result<()> {
     let scope = scope
         .word()
@@ -78,7 +84,7 @@ pub async fn remove(cli: &Cli, name: &str, scope: Scope) -> Result<()> {
     Ok(())
 }
 
-async fn add(cli: &Cli, name: &str, scope: Scope, config: &Value) -> Result<()> {
+pub async fn add(cli: &Cli, name: &str, scope: Scope, config: &Value) -> Result<()> {
     let scope = scope.word().context("não dá para guardar um servidor aqui")?;
     // Pela entrada: na linha de comando, as chaves ficariam à vista de outros programas.
     let args = ["mcp", "add-json", "-s", scope, "--", name, "-"];
@@ -93,7 +99,7 @@ fn arguments(config: &Value) -> impl Iterator<Item = &str> {
 
 /// Além das variáveis e dos cabeçalhos, há servidores que recebem a chave como argumento
 /// ou no endereço.
-fn hide_secrets(config: &Value) {
+pub fn hide_secrets(config: &Value) {
     for field in ["env", "headers"] {
         for (name, value) in config[field].as_object().into_iter().flatten() {
             secrets::register_field(name, value.as_str().unwrap_or_default());
@@ -110,6 +116,105 @@ fn hide_secrets(config: &Value) {
         option = if word.starts_with('-') { word } else { "" };
     }
     hide_url(config["url"].as_str().unwrap_or_default());
+}
+
+/// Esvazia o que `hide_secrets` esconde. Diz se havia algo.
+pub fn strip_secrets(config: &mut Value) -> bool {
+    let mut found = false;
+    let mut empty = |value: &mut Value, with: String| {
+        found |= !with.is_empty() || value.as_str().is_some_and(|text| !text.is_empty());
+        *value = with.into();
+    };
+    for field in ["env", "headers"] {
+        for (name, value) in config
+            .get_mut(field)
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            if secrets::is_secret_field(name, value.as_str().unwrap_or_default()) {
+                empty(value, String::new());
+            }
+        }
+    }
+    let mut option = String::new();
+    for value in config
+        .get_mut("args")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let word = value.as_str().unwrap_or_default().to_owned();
+        let named = word.split_once('=').filter(|(name, _)| name.starts_with('-'));
+        if let Some((name, secret)) = named {
+            if secrets::is_secret_name(name) && !secret.is_empty() {
+                empty(value, format!("{name}="));
+            }
+        } else if secrets::is_secret_name(&option) && !word.starts_with('-') {
+            empty(value, String::new());
+        } else if let Some(url) = strip_url(&word) {
+            empty(value, url);
+        }
+        // Em "--chave=valor", o que vem depois já é outra coisa.
+        option = if word.starts_with('-') && !word.contains('=') {
+            word
+        } else {
+            String::new()
+        };
+    }
+    if let Some(url) = config["url"].as_str().and_then(strip_url) {
+        empty(&mut config["url"], url);
+    }
+    found
+}
+
+/// O endereço sem a senha e sem o valor dos campos que `hide_url` esconde; nada, se não os tem.
+fn strip_url(text: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(text).ok()?;
+    let mut found = url.password().is_some();
+    let fields: Vec<_> = url
+        .query_pairs()
+        .map(|(name, value)| {
+            let secret = secrets::is_secret_name(&name) && !value.is_empty();
+            found |= secret;
+            let value = if secret { String::new() } else { value.into_owned() };
+            (name.into_owned(), value)
+        })
+        .collect();
+    if !found {
+        return None;
+    }
+    _ = url.set_password(None);
+    if !fields.is_empty() {
+        url.query_pairs_mut().clear().extend_pairs(fields);
+    }
+    Some(url.to_string())
+}
+
+/// O campo que ficou vazio, por exemplo depois de `strip_secrets`: sem ele, o servidor não abre.
+pub fn missing(config: &Value) -> Option<String> {
+    let mut fields = ["env", "headers"]
+        .into_iter()
+        .flat_map(|field| config[field].as_object().into_iter().flatten());
+    if let Some((name, _)) = fields.find(|(_, value)| *value == "") {
+        return Some(name.clone());
+    }
+    let mut option = "";
+    for word in arguments(config) {
+        match word.split_once('=') {
+            _ if word.is_empty() && !option.is_empty() => return Some(option.to_owned()),
+            Some((name, "")) if name.starts_with('-') => return Some(name.to_owned()),
+            _ => option = if word.starts_with('-') { word } else { "" },
+        }
+    }
+    let texts = arguments(config).chain(config["url"].as_str());
+    texts
+        .filter_map(|text| reqwest::Url::parse(text).ok())
+        .find_map(|url| {
+            let mut fields = url.query_pairs();
+            let empty = fields.find(|(name, value)| secrets::is_secret_name(name) && value.is_empty());
+            empty.map(|(name, _)| name.into_owned())
+        })
 }
 
 fn hide_url(text: &str) {
@@ -237,8 +342,7 @@ impl ServerForm {
     /// Por que ainda não dá para salvar.
     pub fn problem(&self) -> Option<String> {
         let (name, target) = (self.name.trim(), self.target.trim());
-        let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        if name.is_empty() || !name.chars().all(allowed) {
+        if !is_name(name) {
             return Some("O nome só pode ter letras sem acento, números, hífen e sublinhado".into());
         }
         if self.taken.iter().any(|taken| taken.eq_ignore_ascii_case(name)) {
@@ -410,6 +514,45 @@ mod tests {
             ),
         ] {
             assert_eq!(address(&config), expected);
+        }
+    }
+
+    #[test]
+    fn stripped_servers_keep_everything_but_the_keys() {
+        let kept = json!({
+            "command": "npx", "args": ["-y", "pacote", "https://h.com/x?lang=pt"],
+            "env": { "PASTA": "C:\\dados", "NODE_ENV": "production" },
+        });
+        let mut same = kept.clone();
+        assert!(!strip_secrets(&mut same) && same == kept);
+        assert_eq!(missing(&kept), None);
+        for (config, expected, name) in [
+            (
+                json!({ "command": "a", "env": { "API_KEY": "x1", "PASTA": "D:\\x" } }),
+                json!({ "command": "a", "env": { "API_KEY": "", "PASTA": "D:\\x" } }),
+                Some("API_KEY"),
+            ),
+            (
+                json!({ "command": "a", "args": ["--token", "x1", "--key=x2", "fim"] }),
+                json!({ "command": "a", "args": ["--token", "", "--key=", "fim"] }),
+                Some("--token"),
+            ),
+            (
+                json!({ "url": "https://u:p@h.com/mcp?key=x1&lang=pt" }),
+                json!({ "url": "https://u@h.com/mcp?key=&lang=pt" }),
+                Some("key"),
+            ),
+            (
+                json!({ "command": "pg", "args": ["postgres://u:p@h/db"] }),
+                json!({ "command": "pg", "args": ["postgres://u@h/db"] }),
+                None,
+            ),
+        ] {
+            let mut config = config;
+            assert!(strip_secrets(&mut config));
+            assert_eq!(config, expected);
+            assert_eq!(missing(&config).as_deref(), name);
+            assert!(!strip_secrets(&mut config), "não sobrou nada");
         }
     }
 

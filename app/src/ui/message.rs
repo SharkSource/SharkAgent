@@ -11,7 +11,7 @@ use crate::content::Found;
 use crate::dictation::Heard;
 use crate::links::{self, Target};
 use crate::markdown::is_site;
-use crate::protocol::{Event, Extension, ItemChange, Mode, Place, Rule, Scope, SkillSource, SkillUse};
+use crate::protocol::{Event, Extension, ItemChange, Mode, OldId, Place, Rule, Scope, SkillSource, SkillUse};
 use crate::settings::Theme;
 use crate::state::{self, Dialog, Dictation, File, Page, Part, ProjectChange, Reply, Talk};
 use crate::update;
@@ -137,6 +137,10 @@ pub(super) enum Message {
     /// Abre o campo da chave de API.
     EditKey,
     AskRemoveKey,
+    ChooseOld(OldId, bool),
+    BringOld,
+    /// O usuário fechou o aviso dos dados da versão 1.x.
+    OldSeen,
     FormName(String),
     FormUrl(String),
     FormKey(String),
@@ -583,6 +587,8 @@ impl Chat {
                 });
             }
             Message::EditKey => state.dialog = Some(Dialog::Key(String::new())),
+            Message::ChooseOld(id, on) => state.extensions.old.choose(id, on),
+            Message::OldSeen => state.extensions.old.seen = true,
             Message::AskRemoveKey => state.dialog = Some(Dialog::RemoveKey),
             Message::FormName(text) => match &mut state.dialog {
                 Some(Dialog::Rename { title, .. }) => *title = text,

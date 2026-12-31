@@ -91,5 +91,5 @@ Não foram confirmadas. Corrija o que estiver errado.
 ## Perguntas abertas
 
 1. **Regras da Anthropic para a versão pública.** A [página legal](https://code.claude.com/docs/en/legal-and-compliance) permite que cada pessoa entre com a própria assinatura no Claude Code sem modificações. Mas diz que quem cria produtos com o Agent SDK deve usar chave de API, e que não se pode oferecer o login do Claude.ai dentro de outro app. O nosso caso (SDK de um lado, Claude Code instalado do outro) não está descrito. Convém perguntar à Anthropic antes de publicar a 2.0. Para uso próprio, o plano segue sem isso.
-2. O que fazer com o cadastro de provedores antigo, que guarda chaves (cifradas pelo Windows desde a 1.0.0)? O plano só para de usá-lo. Apagar depende de você.
+2. O que fazer com o cadastro de provedores antigo, que guarda chaves (cifradas pelo Windows desde a 1.0.0)? **Resolvida em 31/12/2026:** o arquivo fica, e um botão em Dados da versão 1.x apaga as chaves, com confirmação.
 3. **Microsoft Store.** A 1.0.0 trouxe um pacote para a loja. A ponte baixa o SDK no primeiro uso, e ainda falta conferir se as regras da loja aceitam isso. A 2.0 sai também pela loja?

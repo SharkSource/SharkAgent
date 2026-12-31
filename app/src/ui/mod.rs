@@ -11,6 +11,7 @@ mod files;
 mod header;
 mod library;
 mod message;
+mod old;
 mod rules;
 mod settings;
 mod sidebar;
@@ -251,6 +252,7 @@ impl Component for Chat {
         state.marks = settings.projects.clone();
         state.mode = settings.mode;
         state.can_unask = settings.bypass_allowed;
+        state.extensions.old.seen = settings.old_seen;
         let chat = Self {
             bridge: bridge.clone(),
             state,
@@ -334,6 +336,7 @@ impl Component for Chat {
                 commands
             }
             Message::Open(page) => state.show(page),
+            Message::BringOld => state.bring_old(),
             Message::Navigate(Some(tag)) if tag.starts_with(sidebar::PROJECT) => {
                 self.peeking = false;
                 // A pasta não fica selecionada: quem está aberta é a conversa nova.
@@ -549,6 +552,9 @@ impl Component for Chat {
             let marks = self.state.marks.clone();
             self.change_settings(|settings| settings.projects = marks);
         }
+        if self.state.extensions.old.seen {
+            self.change_settings(|settings| settings.old_seen = true);
+        }
         if self.state.page != Page::Settings {
             self.speakers_timer = None;
         } else if self.speakers_timer.is_none() {
@@ -691,6 +697,7 @@ impl Component for Chat {
                 None => Grid::new(),
             },
             Page::Store => extensions::store(state, palette, context),
+            Page::Old => old::view(state, palette, context),
             Page::Add => match &state.adding {
                 Some(adding) => adding::view(adding, palette, context),
                 None => Grid::new(),

@@ -64,7 +64,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | `panel_width` | Novo: largura do painel à direita |
 | `bypass_allowed` | Novo: mostra "Sem perguntas" no seletor. Desligado por padrão |
 | `notifications` | Novo: avisos do Windows |
-| `migrated` | Novo: versão da última migração feita |
+| `old_seen` | Novo: o aviso sobre os dados da versão 1.x já foi visto. O que já foi copiado não é anotado: o app olha o que o Claude Code tem |
 
 ### Demais
 
@@ -76,7 +76,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | `voice\`, `dictation\`, `update\` | Continuam iguais |
 | `viewer\` | Dados do Visor: `web` (cache e cookies dos sites abertos nele), `claude` (os dos sites que o Claude usa), `local` (perfil sem rede, do conteúdo do computador) e `images` (imagens da internet que o usuário carregou). Separado do Edge; Ajustes › Geral tem "Limpar dados do Visor" |
 | `sharkagent.log` | Diagnóstico, sem conteúdo de conversa nem chaves |
-| `backup-1.x\` | Cópia feita antes da migração |
+| `backup-1.x\` | Cópia das preferências, das conversas e do `providers.json`, feita uma vez, antes de a 2.0 gravar algo |
 
 ### Antigos: só leitura
 
@@ -84,7 +84,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 |---|---|
 | `conversations\*.json` — CONVERSA_ANTIGA | Do Claude: viram marcas, se a sessão ainda existir. As outras continuam na lista, só para ler |
 | `library\`, `mcp.json` | Oferecidos para copiar ao Claude Code. Um nome que já existe lá não é trocado: o app mostra e pula |
-| `providers.json` | Só a entrada `claude-code` é lida, por causa da chave opcional, que `protect.rs` decifra. O arquivo não é alterado |
+| `providers.json` | Só a entrada `claude-code` é lida, por causa da chave opcional, que `protect.rs` decifra. As chaves dos outros só são apagadas a pedido, na página Dados da versão 1.x, e também da cópia |
 
 ## Dados do Claude Code
 

@@ -11,7 +11,7 @@ use super::theme::{
     with_fallback,
 };
 use super::work::{self, FullStep, FullStepInput, HelperCard, HelperInput, Thought, ThoughtInput};
-use super::{Chat, Message, library};
+use super::{Chat, Message, library, old};
 use crate::agent::paths::is_remote;
 use crate::content::{self, size};
 use crate::diff::{Block, Kind};
@@ -173,6 +173,7 @@ pub fn new_conversation(
                 .max_width(READING)
                 .margin(Thickness::xy(MARGIN, 0.0))
                 .children((
+                    Grid::new().keyed_children(old::hint(state, palette, context)),
                     title,
                     composer(state, focused, palette, refs, context),
                     status_bar(state, roomy, palette, context),

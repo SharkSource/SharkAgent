@@ -2,10 +2,12 @@
 //! serializáveis para que nenhum saia com uma chave; veja `agent::secrets`.
 
 mod extensions;
+mod old;
 mod rules;
 
 use crate::diff::Block;
 pub use extensions::*;
+pub use old::*;
 pub use rules::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +35,8 @@ pub enum Command {
     ListMemory {
         work_dir: String,
     },
+    /// O que uma versão 1.x deixou e pode ir para o Claude Code.
+    ListOld,
     /// Procura plugins nas lojas.
     SearchStore {
         query: String,
@@ -848,6 +852,12 @@ pub enum Event {
     Memory {
         work_dir: String,
         memory: Memory,
+    },
+    /// Resposta a `Command::ListOld`.
+    Old {
+        items: Vec<OldItem>,
+        /// De quem são as chaves que ficaram nos arquivos antigos.
+        keys: Vec<String>,
     },
     /// Resposta a `Command::SearchStore`.
     Store {

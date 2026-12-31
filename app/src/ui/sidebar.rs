@@ -41,6 +41,7 @@ pub fn tag(page: &Page) -> String {
         Page::Memory => "memory".into(),
         Page::Write => "write".into(),
         Page::Store => "store".into(),
+        Page::Old => "old".into(),
         Page::Add => "add".into(),
         Page::Settings => "settings".into(),
         Page::Account => "account".into(),

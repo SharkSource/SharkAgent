@@ -1,7 +1,7 @@
 // Os comandos `claude plugin …` e `claude mcp …` de mentira, com as respostas do Claude Code 2.1.358.
 // O primeiro argumento é a pasta de configuração, que faz o papel da `~/.claude`.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const [home, ...rest] = process.argv.slice(2);
@@ -42,6 +42,13 @@ const offers = () =>
   Object.entries(stores).flatMap(([store, path]) =>
     read(join(path, '.claude-plugin/marketplace.json')).plugins.map((plugin) => ({ ...plugin, store, path })),
   );
+// Uma pasta de skills com um manifesto é um plugin, ligado se nada disser o contrário.
+const loose = () => {
+  const skills = join(home, 'skills');
+  const folders = existsSync(skills) ? readdirSync(skills).map((name) => join(skills, name)) : [];
+  const manifest = (path) => read(join(path, '.claude-plugin/plugin.json')).name;
+  return folders.filter(manifest).map((path) => ({ id: `${manifest(path)}@skills-dir`, path }));
+};
 const version = (path) => read(join(path, '.claude-plugin/plugin.json')).version ?? 'unknown';
 
 function plugin([act, id], { scope = 'user' }) {
@@ -60,7 +67,14 @@ function plugin([act, id], { scope = 'user' }) {
       installPath: one.path,
     }));
     const inside = { id: 'cc-plugin-verbs@builtin', version: 'unknown', scope: 'user', enabled: true };
-    const all = [...own, { ...inside, displayName: 'Verbos', summary: 'O que aparece durante a espera' }];
+    const free = loose().map(({ id, path }) => ({
+      id,
+      version: version(path),
+      scope: 'user',
+      enabled: enabled[id] !== false,
+      installPath: path,
+    }));
+    const all = [...own, ...free, { ...inside, displayName: 'Verbos', summary: 'O que aparece durante a espera' }];
     const others = offers().filter((one) => !installed[`${one.name}@${one.store}`]);
     const available = others.map(({ name, description, store }) => ({
       pluginId: `${name}@${store}`,
@@ -78,6 +92,10 @@ function plugin([act, id], { scope = 'user' }) {
     change(fake, (all) => ((all.installed ??= {})[id] = { scope, path, version: version(path) }));
     change(settings(scope), (all) => ((all.enabledPlugins ??= {})[id] = true));
     return answer();
+  }
+  if (id.endsWith('@skills-dir')) {
+    if (!loose().some((one) => one.id === id)) refuse(`Plugin "${id}" not found`);
+    if (act === 'uninstall') refuse(`it cannot be uninstalled. Delete the directory to remove it`);
   }
   if (act === 'enable' || act === 'disable') {
     const on = act === 'enable';

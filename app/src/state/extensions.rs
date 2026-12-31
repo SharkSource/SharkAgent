@@ -2,6 +2,7 @@
 //! usuário muda ali.
 
 use super::draft::Cited;
+use super::old::Old;
 use super::places::folder_key;
 use super::{Commands, Dialog, Page, State, same_folder};
 use crate::agent::servers::ServerForm;
@@ -39,6 +40,8 @@ pub struct Extensions {
     /// O que não pôde ser lido das regras.
     pub book_problem: Option<String>,
     pub memory: Memory,
+    /// O que uma versão 1.x deixou.
+    pub old: Old,
     /// As regras ou os textos ainda não chegaram.
     pub reading: bool,
     pub shop: Shop,
@@ -306,6 +309,7 @@ impl State {
                 extensions.book = book;
                 extensions.book_problem = problem;
             }
+            Event::Old { items, keys } => extensions.old.set(items, keys),
             Event::Memory { work_dir, memory } if same_folder(&work_dir, &self.work_dir) => {
                 extensions.reading = false;
                 extensions.memory = memory;

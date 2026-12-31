@@ -262,6 +262,10 @@ pub fn view(
             clear,
         ),
     ));
+    if !state.extensions.old.is_empty() {
+        rows.push(keyed("old-title", group("Versão anterior", 24.0)));
+        rows.push(keyed("old", super::old::row(palette, context)));
+    }
     rows.push(keyed("version", group("Versão", 24.0)));
     let alone = switch(
         "Atualizar sozinho",
@@ -351,7 +355,7 @@ pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
     ])
 }
 
-fn cards(rows: Vec<KeyedView>) -> Grid {
+pub(super) fn cards(rows: Vec<KeyedView>) -> Grid {
     Grid::new().children((ScrollView::new().content(
         StackPanel::new()
             .spacing(4.0)
@@ -435,7 +439,7 @@ fn fonts<const COUNT: usize>(
 }
 
 /// Cartão com título e descrição à esquerda e os controles à direita.
-fn setting(
+pub(super) fn setting(
     palette: &Palette,
     glyph: &str,
     title: &str,
@@ -677,6 +681,13 @@ fn removal(change: &Extension, name: &str) -> (&'static str, &'static str, Strin
                 ),
                 _ => format!("\"{name}\" deixa de valer, também no terminal"),
             },
+        ),
+        Extension::EraseOldKeys => (
+            "Apagar as chaves antigas?",
+            "Apagar",
+            format!(
+                "As chaves de {name} saem dos arquivos da versão 1.x e da cópia de segurança. A do Claude fica. Um servidor sem a chave não pode mais ser copiado. Não dá para desfazer."
+            ),
         ),
         Extension::RemoveFolder(_) => (
             "Remover pasta extra?",

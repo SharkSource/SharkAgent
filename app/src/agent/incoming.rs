@@ -380,11 +380,16 @@ fn place(from: &Path, to: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
         other => return other,
     }
+    copy_whole(from, to)?;
+    std::fs::remove_dir_all(from)
+}
+
+/// Copia para o lado do destino e só então dá o nome.
+pub fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
     let beside = to.with_file_name(format!(".sharkagent-{}", uuid()));
     copy(from, &beside)
         .and_then(|()| std::fs::rename(&beside, to))
-        .inspect_err(|_| _ = std::fs::remove_dir_all(&beside))?;
-    std::fs::remove_dir_all(from)
+        .inspect_err(|_| _ = std::fs::remove_dir_all(&beside))
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {

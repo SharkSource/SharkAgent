@@ -195,6 +195,7 @@ pub async fn serve(
                 | Command::ListServers { .. }
                 | Command::ListRules { .. }
                 | Command::ListMemory { .. }
+                | Command::ListOld
                 | Command::SearchStore { .. }
                 | Command::Extend { .. }
                 | Command::StopExtending { .. }
@@ -624,6 +625,7 @@ impl Host {
             | Command::ListServers { .. }
             | Command::ListRules { .. }
             | Command::ListMemory { .. }
+            | Command::ListOld
             | Command::SearchStore { .. }
             | Command::Extend { .. }
             | Command::StopExtending { .. }

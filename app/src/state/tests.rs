@@ -3,9 +3,9 @@
 use super::*;
 use crate::action::Stage;
 use crate::protocol::{
-    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, Extension, ModelItem, Origin,
-    PLAN, Place, QUESTIONS, Scope, Server, ServerStage, Skill, SkillSource, SkillUse, StoreItem, Task,
-    TaskStage, Terms, Tune,
+    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, Extension, ModelItem, OldId,
+    OldItem, OldKind, Origin, PLAN, Place, QUESTIONS, Scope, Server, ServerStage, Skill, SkillSource,
+    SkillUse, StoreItem, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -2258,4 +2258,66 @@ fn rules_are_grouped_and_never_repeated() {
 
     let form = RuleForm::open(&rules[0]);
     assert!(state.save_rule(&form).is_empty(), "nada mudou");
+}
+
+#[test]
+fn old_data_is_offered_once_and_only_what_can_be_copied() {
+    let item = |kind, id: &str, on, present| OldItem {
+        id: OldId { kind, id: id.into() },
+        name: id.into(),
+        on,
+        present,
+        ..OldItem::default()
+    };
+    let list = |copied| Event::Old {
+        items: vec![
+            item(OldKind::Skill, "medir", true, copied),
+            item(OldKind::Skill, "parada", false, false),
+            item(OldKind::Skill, "repetida", true, true),
+            OldItem {
+                problem: Some("quebrado".into()),
+                ..item(OldKind::Plugin, "kit", true, false)
+            },
+            item(OldKind::Server, "notas", true, copied),
+        ],
+        keys: Vec::new(),
+    };
+    let mut state = State::new("C:/a".into());
+    let asked = state.event(Event::Ready);
+    assert!(asked.iter().any(|command| matches!(command, Command::ListOld)));
+    assert!(state.extensions.old.is_empty() && state.extensions.old.notice().is_none());
+    state.event(list(false));
+    let notice = "A versão antiga do SharkAgent deixou 2 skills e 1 servidor neste computador";
+    assert_eq!(state.extensions.old.notice().as_deref(), Some(notice));
+    state.show(Page::Old);
+    assert_eq!(state.extensions.old.notice(), None, "já viu");
+
+    let id = |kind, id: &str| OldId { kind, id: id.into() };
+    state.extensions.old.choose(id(OldKind::Skill, "medir"), false);
+    state.event(list(false));
+    assert_eq!(state.extensions.old.chosen(), 1, "a escolha continua");
+    state.extensions.old.choose(id(OldKind::Skill, "medir"), true);
+    let commands = state.bring_old();
+    let [
+        Command::Extend {
+            change: Extension::BringOld(items),
+            ..
+        },
+    ] = &commands[..]
+    else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(
+        items[..],
+        [id(OldKind::Skill, "medir"), id(OldKind::Server, "notas")]
+    );
+    assert!(state.bring_old().is_empty(), "um clique a mais não repete");
+    state.event(list(true));
+    state.event(Event::Extended {
+        item: "old:".into(),
+        problem: None,
+        news: None,
+    });
+    assert_eq!(state.extensions.old.chosen(), 0);
+    assert!(state.bring_old().is_empty());
 }

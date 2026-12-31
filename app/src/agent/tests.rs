@@ -12,6 +12,7 @@ use crate::protocol::{
     Scope, Server, ServerStage, Skill, SkillSource, SkillUse, Source, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -1042,6 +1043,229 @@ async fn adopts_the_conversations_of_the_old_version() {
     fixture.restart().await;
     fixture.send(Command::ListConversations);
     assert_eq!(fixture.conversations().await[0].session_id, "perdida");
+    fixture.close().await;
+}
+
+/// O que a versão 1.1.0 deixaria em um computador.
+fn old_data(fixture: &Fixture) {
+    let root = &fixture.root;
+    let library = root.join("library");
+    write(
+        library.join("skills/medir/SKILL.md"),
+        "---\nname: medir\ndescription: Mede\n---\nMeça.",
+    );
+    write(library.join("skills/medir/ajuda/medir.py"), "print(1)");
+    write(library.join("skills/parada/SKILL.md"), "Pare.");
+    write(library.join("skills/repetida/SKILL.md"), "A antiga.");
+    write(library.join("skills/sem-texto/leia.txt"), "não é skill");
+    let manifest = json!({ "name": "kit", "description": "Caixa", "version": "1.0.0" });
+    let kit = library.join("plugins/kit-antigo");
+    write(kit.join(".claude-plugin/plugin.json"), &manifest.to_string());
+    write(
+        kit.join("skills/contar/SKILL.md"),
+        "---\ndescription: Conta\n---\nConte.",
+    );
+    write(library.join("plugins/quebrado/leia.txt"), "sem manifesto");
+    let github = json!({ "owner": "dono", "repo": "skills", "reference": "main", "path": "medir" });
+    let choices = json!({
+        "plugins": ["kit-antigo"], "off": ["parada"], "auto": ["medir"],
+        "skill_origins": { "medir": { "github": github }, "parada": { "claude": "parada" } },
+    });
+    write(library.join("library.json"), &choices.to_string());
+    let servers = json!({
+        "mcpServers": {
+            "notas": { "url": "https://exemplo.test/mcp", "headers": { "Authorization": "Bearer chave-antiga-123" } },
+            "com espaço": { "command": "npx", "args": ["-y", "pacote"] },
+        },
+        "disabledMcpServers": { "base": { "command": "npx", "args": ["-y", "base"], "env": { "API_KEY": "outra-chave-456" } } },
+    });
+    write(root.join("mcp.json"), &servers.to_string());
+    let work_dir = fixture.work_dir.display().to_string();
+    let entries = json!([
+        { "role": "user", "text": "oi", "files": ["C:\\fora\\nota.txt"] },
+        { "role": "tool", "name": "read_file", "input": { "path": "a.txt" } },
+        { "role": "tool", "name": "run_command", "input": { "command": "dir" }, "denied": true },
+        { "role": "error", "text": "caiu" },
+        { "role": "agent", "text": "Pronto" },
+    ]);
+    // Como a 1.1.0 gravava, e como a 0.1.0, que tinha menos campos.
+    let last = json!({
+        "session_id": "de-outro", "title": "Com outro provedor", "provider": "openai", "model": "gpt",
+        "work_dir": work_dir, "pinned": true, "section": "Estudos", "archived": false, "unread": false,
+        "updated_at": 2, "entries": entries, "state": { "messages": [] },
+        "status": { "model": "GPT", "effort": "high" },
+    });
+    let first = json!({
+        "session_id": "primeira", "title": "Da primeira versão", "provider": "ollama", "model": "llama",
+        "work_dir": work_dir, "pinned": false, "updated_at": 1, "entries": entries,
+    });
+    for conversation in [last, first] {
+        let id = conversation["session_id"].as_str().unwrap();
+        write(
+            root.join(format!("conversations/{id}.json")),
+            &conversation.to_string(),
+        );
+    }
+    write(
+        root.join("settings.json"),
+        r#"{"provider":"openai","theme":"dark"}"#,
+    );
+    let providers = json!({ "providers": [
+        { "id": "openai", "type": "openai", "name": "OpenAI", "apiKey": "sk-antiga-0123456789" },
+        { "id": "claude", "type": "claude-code", "name": "Claude", "apiKey": API_KEY },
+    ] });
+    write(root.join("providers.json"), &providers.to_string());
+}
+
+/// Todos os arquivos antigos e o que há neles.
+fn old_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for folder in ["library", "conversations"] {
+        super::runs::list(&root.join(folder), &format!("{folder}/"), &mut files).unwrap();
+    }
+    for name in ["mcp.json", "providers.json", "settings.json"] {
+        files.insert(name.to_owned(), root.join(name));
+    }
+    let read = |(name, file): (String, PathBuf)| (name, std::fs::read(file).unwrap());
+    files.into_iter().map(read).collect()
+}
+
+#[tokio::test]
+async fn what_the_old_version_left_goes_to_claude_code_once() {
+    let mut fixture = Fixture::new();
+    old_data(&fixture);
+    write(fixture.claude("skills/repetida/SKILL.md"), "A do usuário.");
+    super::migration::keep(&paths(&fixture.root));
+    let before = old_files(&fixture.root);
+    let old = |event: &Event| match event {
+        Event::Old { items, .. } => Some(items.clone()),
+        _ => None,
+    };
+
+    fixture.send(Command::ListOld);
+    let items = fixture.until(old).await;
+    let found: Vec<_> = items
+        .iter()
+        .map(|item| (item.name.as_str(), item.on, item.present, item.problem.is_some()))
+        .collect();
+    let expected = [
+        ("medir", true, false, false),
+        ("parada", false, false, false),
+        ("repetida", true, true, false),
+        ("kit", true, false, false),
+        ("quebrado", false, false, true),
+        ("base", false, false, false),
+        ("com espaço", true, false, true),
+        ("notas", true, false, false),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(items[0].runs.len(), 1, "o script aparece antes");
+
+    let all: Vec<_> = items.iter().map(|item| item.id.clone()).collect();
+    let good: Vec<_> = items
+        .iter()
+        .filter(|item| !item.present && item.problem.is_none())
+        .map(|item| item.id.clone())
+        .collect();
+    let news = fixture.extend(Extension::BringOld(good)).await.unwrap();
+    assert_eq!(news.as_deref(), Some("5 itens foram copiados para o Claude Code"));
+    let listed = fixture.list().await;
+    let off = |name: &str| {
+        let skill = listed.skills.iter().find(|skill| skill.name == name);
+        skill.unwrap().usage == SkillUse::Off
+    };
+    assert!(
+        off("medir") && off("parada") && !off("repetida"),
+        "chegam desligadas"
+    );
+    let medir = listed.skills.iter().find(|skill| skill.name == "medir").unwrap();
+    assert_eq!(medir.origin, "github.com/dono/skills");
+    assert!(fixture.claude("skills/medir/ajuda/medir.py").is_file());
+    let kit = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == "kit@skills-dir")
+        .unwrap();
+    assert!(!kit.on, "chega desligado");
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(fixture.claude(".claude.json")).unwrap()).unwrap();
+    assert_eq!(state["mcpServers"]["notas"]["type"], "http");
+    assert_eq!(
+        state["mcpServers"]["notas"]["headers"]["Authorization"],
+        "Bearer chave-antiga-123"
+    );
+    assert_eq!(state["mcpServers"]["base"]["env"]["API_KEY"], "outra-chave-456");
+    let text = std::fs::read_to_string(fixture.claude("skills/repetida/SKILL.md")).unwrap();
+    assert_eq!(text, "A do usuário.");
+
+    // De novo, com o app reaberto: nada se repete e nada antigo mudou.
+    fixture.restart().await;
+    super::migration::keep(&paths(&fixture.root));
+    fixture.send(Command::ListOld);
+    let again = fixture.until(old).await;
+    assert!(again.iter().all(|item| item.present || item.problem.is_some()));
+    let refused = fixture.extend(Extension::BringOld(all)).await.unwrap_err();
+    assert!(refused.starts_with("0 de 8 foram copiados"), "{refused}");
+    assert!(!refused.contains("chave"), "{refused}");
+    assert_eq!(fixture.list().await.skills, listed.skills);
+    fixture.send(Command::ListConversations);
+    let conversations = fixture.conversations().await;
+    let kept: Vec<_> = conversations
+        .iter()
+        .map(|item| (item.title.as_str(), item.section.as_str(), item.pinned, item.old))
+        .collect();
+    let expected = [
+        ("Com outro provedor", "Estudos", true, true),
+        ("Da primeira versão", "", false, true),
+    ];
+    assert_eq!(kept, expected);
+    for id in ["de-outro", "primeira"] {
+        fixture.session = id.into();
+        let entries = fixture.history().await;
+        assert_eq!(entries.len(), 5, "{id}: {entries:?}");
+        assert!(
+            matches!(&entries[2], HistoryEntry::Tool(call) if call.denied),
+            "{entries:?}"
+        );
+    }
+    assert_eq!(old_files(&fixture.root), before);
+
+    // As chaves antigas só saem a pedido, também da cópia de segurança.
+    let keys = |event: &Event| match event {
+        Event::Old { keys, .. } => Some(keys.clone()),
+        _ => None,
+    };
+    fixture.send(Command::ListOld);
+    assert_eq!(fixture.until(keys).await, ["OpenAI", "base", "notas"]);
+    let copy = super::migration::backup(&fixture.root.join("providers.json"));
+    let providers = [fixture.root.join("providers.json"), copy.join("providers.json")];
+    assert!(
+        providers
+            .iter()
+            .all(|file| config::other_keys(file) == ["OpenAI"])
+    );
+    fixture.extend(Extension::EraseOldKeys).await.unwrap();
+    fixture.send(Command::ListOld);
+    assert!(fixture.until(keys).await.is_empty());
+    assert!(providers.iter().all(|file| config::other_keys(file).is_empty()));
+    assert_eq!(
+        config::load(&providers[0]).unwrap().api_key.as_deref(),
+        Some(API_KEY)
+    );
+    let servers = std::fs::read_to_string(fixture.root.join("mcp.json")).unwrap();
+    assert!(!servers.contains("chave-") && servers.contains("https://exemplo.test/mcp"));
+    config::save_key(&providers[0], None).unwrap();
+    assert_eq!(config::load(&providers[1]).unwrap().api_key, None, "nem na cópia");
+    let before = old_files(&fixture.root);
+
+    // Sem loja, o plugin sai com a pasta dele.
+    let remove = Extension::RemovePlugin {
+        id: "kit@skills-dir".into(),
+        scope: Scope::User,
+    };
+    assert_eq!(fixture.extend(remove).await, Ok(None));
+    assert!(!fixture.claude("skills/kit-antigo").exists());
+    assert_eq!(old_files(&fixture.root), before);
     fixture.close().await;
 }
 

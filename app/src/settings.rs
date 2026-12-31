@@ -56,6 +56,8 @@ pub struct Settings {
     pub voice_speedup: u32,
     /// Saída de som da voz; nada é a padrão do Windows.
     pub speaker: Option<Speaker>,
+    /// O aviso sobre os dados da versão 1.x já foi visto.
+    pub old_seen: bool,
     /// O usuário não quer que o app se atualize sozinho.
     pub updates_off: bool,
 }

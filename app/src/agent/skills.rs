@@ -279,14 +279,17 @@ pub fn remove_skill(paths: &Paths, id: &str) -> Result<()> {
     check_name(id)?;
     let folder = folder(paths, id);
     ensure!(folder.join("SKILL.md").is_file(), "esta skill não existe mais");
-    if folder.is_symlink() {
-        // Só o atalho: a pasta de verdade é de outro lugar.
-        std::fs::remove_dir(&folder)
-    } else {
-        std::fs::remove_dir_all(&folder)
-    }
-    .context("não foi possível apagar a skill")?;
+    remove_folder(&folder).context("não foi possível apagar a skill")?;
     forget(paths, id)
+}
+
+/// De um atalho sai só ele: a pasta de verdade é de outro lugar.
+pub fn remove_folder(folder: &Path) -> std::io::Result<()> {
+    if folder.is_symlink() {
+        std::fs::remove_dir(folder)
+    } else {
+        std::fs::remove_dir_all(folder)
+    }
 }
 
 /// Outra skill de mesmo nome que chegar depois não herda nada desta.

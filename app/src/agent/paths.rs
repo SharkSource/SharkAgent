@@ -2,6 +2,7 @@
 
 use super::config::servers_file;
 use super::disk::temporary;
+use super::migration::backup;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -11,8 +12,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 const CLAUDE: [&str; 2] = [".claude.json", ".credentials.json"];
 
 /// Os arquivos com chaves: o providers.json e o mcp.json das versões 1.x, ao lado dele, a cópia que
-/// existe enquanto cada um é gravado, e os do Claude Code.
-pub struct Protected([String; 4]);
+/// existe enquanto cada um é gravado, a que a 2.0 guardou, e os do Claude Code.
+pub struct Protected([String; 5]);
 
 impl Protected {
     pub fn new(providers: &Path) -> Result<Self> {
@@ -20,8 +21,9 @@ impl Protected {
         let [providers, servers] = files.map(|file| canonical(&file));
         let (providers, servers) = (providers?, servers?);
         let copies = (temporary(&providers), temporary(&servers));
+        let kept = backup(&providers).join(providers.file_name().unwrap_or_default());
         Ok(Self(
-            [providers, servers, copies.0, copies.1].map(|file| key(&file)),
+            [providers, servers, copies.0, copies.1, kept].map(|file| key(&file)),
         ))
     }
 
@@ -209,6 +211,7 @@ mod tests {
         for path in [
             r"C:\Dados\sharkagent\PROVIDERS.json",
             r"C:\dados\SharkAgent\mcp.json",
+            r"C:\dados\SharkAgent\backup-1.x\providers.json",
             r"C:\dados\SharkAgent\mcp.json.tmp",
             r"C:\Users\a\.claude.json",
             r"C:\Users\a\.claude\backups\.claude.json.backup.1",

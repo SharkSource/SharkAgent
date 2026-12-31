@@ -1,6 +1,6 @@
 //! O que o Claude Code tem além dele mesmo: skills, plugins, lojas, agentes e servidores MCP.
 
-use super::{Brought, ExtraFolder, Rule};
+use super::{Brought, ExtraFolder, OldId, Rule};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -206,6 +206,10 @@ pub enum Extension {
     RemoveMemory(String),
     /// As anotações que o Claude faz sozinho.
     Notes(bool),
+    /// Copia o que uma versão 1.x deixou.
+    BringOld(Vec<OldId>),
+    /// Apaga as chaves que só as versões 1.x usavam.
+    EraseOldKeys,
 }
 
 /// O que uma mudança muda, e que lista fazer de novo.
@@ -217,6 +221,8 @@ pub enum Subject {
     Stores,
     Rules,
     Memory,
+    /// O que ficou das versões 1.x e o Claude Code não vê.
+    Old,
 }
 
 impl Extension {
@@ -246,6 +252,8 @@ impl Extension {
             }
             Self::MemorySaved(file) | Self::RemoveMemory(file) => format!("memory:{file}"),
             Self::Notes(_) => "notes:".to_owned(),
+            Self::BringOld(_) => "old:".to_owned(),
+            Self::EraseOldKeys => "old-keys:".to_owned(),
         }
     }
 
@@ -257,7 +265,8 @@ impl Extension {
             | Self::Plugin { .. }
             | Self::InstallPlugin(_)
             | Self::UpdatePlugin { .. }
-            | Self::RemovePlugin { .. } => Subject::Extensions,
+            | Self::RemovePlugin { .. }
+            | Self::BringOld(_) => Subject::Extensions,
             Self::AddStore(_) | Self::UpdateStore(_) | Self::RemoveStore(_) => Subject::Stores,
             Self::Server { .. }
             | Self::RemoveServer { .. }
@@ -268,6 +277,7 @@ impl Extension {
                 Subject::Rules
             }
             Self::MemorySaved(_) | Self::RemoveMemory(_) | Self::Notes(_) => Subject::Memory,
+            Self::EraseOldKeys => Subject::Old,
         }
     }
 }

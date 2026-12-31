@@ -9,6 +9,7 @@ use super::theme::{
 };
 use super::{Chat, Message};
 use crate::adding::Step;
+use crate::agent::plugins::LOOSE;
 use crate::protocol::{
     AgentFile, Extension, Plugin, Scope, Server, ServerStage, Skill, SkillSource, SkillUse, StoreItem,
 };
@@ -290,8 +291,11 @@ fn plugin_row(state: &State, plugin: &Plugin, palette: &Palette, context: &ViewC
     let content = entry_with(palette, glyph::PLUGIN, title, about, Grid::new()).height(ROW);
     let mut items = vec![menus::item("view", glyph::VIEW, "Ver o que traz")];
     if !plugin.builtin && scope != Scope::Other {
+        // Sem loja, não há onde procurar.
+        if !plugin.id.ends_with(LOOSE) {
+            items.push(menus::item("update", glyph::UPDATE, "Procurar atualização"));
+        }
         items.extend([
-            menus::item("update", glyph::UPDATE, "Procurar atualização"),
             menus::item("reveal", glyph::OPEN_FOLDER, "Mostrar na pasta"),
             MenuItem::separator("last"),
             menus::item("remove", glyph::DELETE, "Remover"),
