@@ -5,7 +5,7 @@ use super::theme::{
     BODY, CAPTION, MARGIN, Palette, code_family, glyph, icon, icon_button, line, prose, text,
 };
 use super::{Chat, Message};
-use super::{files, tabs};
+use super::{changes, files, tabs};
 use crate::media::Place;
 use crate::state::{Driver, State, Viewer};
 use crate::viewer::web::{Web, WebInput};
@@ -60,7 +60,12 @@ pub fn view(
     // As que não estão à vista continuam vivas, embaixo da que está.
     let contents = state.viewers.iter().filter_map(|viewer| {
         let on_top = shown.is_some_and(|shown| shown.serial == viewer.serial);
-        let content = content(viewer, on_top, dark, palette, context)?;
+        let content = if viewer.shown == Shown::Changes {
+            // Não tem uma página a manter viva.
+            on_top.then(|| changes::view(state, palette, context))?.into()
+        } else {
+            content(viewer, on_top, dark, palette, context)?
+        };
         let layer = Grid::new()
             .is_hit_test_visible(on_top)
             .opacity(if on_top { 1.0 } else { 0.0 })
@@ -81,7 +86,7 @@ pub fn view(
                 StackPanel::new()
                     .children((
                         strip_row(strip, full, palette, context),
-                        bar(viewer, palette, refs, context),
+                        bar(state, viewer, palette, refs, context),
                     ))
                     .into()
             };
@@ -225,7 +230,13 @@ fn strip_row(strip: StackPanel, full: bool, palette: &Palette, context: &ViewCon
 }
 
 /// Embaixo das abas: o endereço de um site, com o que fazer nele, ou o nome de um arquivo.
-fn bar(viewer: &Viewer, palette: &Palette, refs: &Refs, context: &ViewContext<Chat>) -> Border {
+fn bar(
+    state: &State,
+    viewer: &Viewer,
+    palette: &Palette,
+    refs: &Refs,
+    context: &ViewContext<Chat>,
+) -> Border {
     let mut left = Vec::new();
     let is_site = viewer.shown.is_site();
     if is_site && !viewer.is_blank() {
@@ -244,6 +255,8 @@ fn bar(viewer: &Viewer, palette: &Palette, refs: &Refs, context: &ViewContext<Ch
     }
     let middle: View = if is_site {
         address_box(viewer, refs, context).grid_column(1).into()
+    } else if viewer.shown == Shown::Changes {
+        changes::bar(state, palette, context).grid_column(1).into()
     } else {
         let hint = match &viewer.shown {
             Shown::File { found, .. } => found.path.clone(),
@@ -388,7 +401,7 @@ fn way_out(viewer: &Viewer) -> Option<(&'static str, &'static str, Message)> {
             "Mostrar na pasta",
             Message::Reveal(found.path.clone()),
         )),
-        Shown::Code { .. } | Shown::Drawing { .. } => None,
+        Shown::Code { .. } | Shown::Drawing { .. } | Shown::Changes => None,
     }
 }
 

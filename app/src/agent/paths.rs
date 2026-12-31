@@ -140,6 +140,12 @@ fn without_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Se os dois textos são a mesma pasta.
+pub fn same(a: &str, b: &str) -> bool {
+    let plain = |path: &str| key(Path::new(&path.replace('/', "\\")));
+    plain(a) == plain(b)
+}
+
 /// Forma de comparação: o Windows não diferencia maiúsculas.
 pub fn key(path: &Path) -> String {
     let text = path.to_string_lossy();

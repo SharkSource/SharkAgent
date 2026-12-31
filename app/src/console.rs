@@ -141,6 +141,7 @@ impl Console {
             mode: Mode::Manual,
             style: None,
             fast: false,
+            apart: false,
         });
         self.state = State::Waiting;
     }
@@ -289,6 +290,12 @@ impl Console {
             | Event::Reading { .. }
             | Event::Withdrawn { .. }
             | Event::Page { .. }
+            | Event::Back { .. }
+            | Event::WentBack { .. }
+            | Event::Context { .. }
+            | Event::Changes { .. }
+            | Event::Copied { .. }
+            | Event::CopyKept { .. }
             | Event::Exited => {}
         }
     }

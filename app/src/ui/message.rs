@@ -11,7 +11,7 @@ use crate::links::{self, Target};
 use crate::markdown::is_site;
 use crate::protocol::{Event, ItemChange, LibraryChange, Mode, Place};
 use crate::settings::Theme;
-use crate::state::{self, Dialog, Dictation, File, Page, ProjectChange, Reply, Talk};
+use crate::state::{self, Dialog, Dictation, File, Page, Part, ProjectChange, Reply, Talk};
 use crate::update;
 use crate::viewer::Shown;
 use crate::viewer::web::{self, Happening};
@@ -201,6 +201,19 @@ pub(super) enum Message {
     /// Liga ou desliga o modo rápido.
     Fast(bool),
     ViewLimits,
+    /// Mostra a aba das alterações.
+    ViewChanges,
+    /// Só as desta conversa, ou todas as da pasta.
+    ChangesOf(bool),
+    /// Abre ou fecha as linhas de um arquivo.
+    Unfold(String),
+    /// "Voltar até aqui", pela mensagem.
+    AskBack(String),
+    BackChoice(Part),
+    /// Resume a conversa.
+    Compact,
+    /// A próxima conversa trabalha em uma cópia do projeto.
+    Apart(bool),
     /// Só desenha de novo, para o tempo que falta andar.
     Tick,
     /// Escolhe a pasta de onde adicionar.
@@ -346,6 +359,9 @@ impl Chat {
                 }
             }
             Message::CloseMention => state.close_mention(),
+            Message::Unfold(path) => state.unfold(path),
+            Message::BackChoice(part) => state.choose_back(part),
+            Message::Apart(apart) => state.set_apart(apart),
             Message::AskRemoveSkill(name) => state.dialog = Some(Dialog::RemoveSkill(name)),
             Message::AskRemovePlugin(id, name) => state.dialog = Some(Dialog::RemovePlugin { id, name }),
             Message::AskRemoveServer(name) => state.dialog = Some(Dialog::RemoveServer(name)),

@@ -5,17 +5,17 @@
 use super::bridge::Link;
 use super::claude::{MADE_UP, NOTHING};
 use super::config::Paths;
-use super::disk;
 use super::log::log;
 use super::store::{CLAUDE, Conversation};
+use super::{disk, paths};
 use crate::protocol::{
-    Answers, Call, ConversationItem, Display, HistoryEntry, Mode, PLAN, QUESTIONS, Status, find_call,
-    keep_answers, opens_helper,
+    Answers, Call, ConversationItem, Display, HistoryEntry, Mode, PLAN, QUESTIONS, Status, edits_files,
+    find_call, keep_answers, opens_helper,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,9 +67,44 @@ pub struct Mark {
     pub mode: Mode,
     #[serde(skip_serializing_if = "Display::is_brief")]
     pub display: Display,
+    /// A cópia separada em que ela trabalha.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Copy>,
+    /// O usuário voltou a conversa, e o Claude Code só vai saber na próxima mensagem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+    /// As ações desfeitas, pelo `Call::id`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub undone: BTreeSet<String>,
     /// Nome dado em uma versão 1.x. Vale enquanto o Claude Code não tiver um.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Copy {
+    pub folder: String,
+    /// O projeto copiado.
+    pub of: String,
+}
+
+/// Até onde a conversa vale, pelos UUIDs das mensagens dela.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    /// A última que fica.
+    pub keep: String,
+    /// A última que havia. Se já não for a última, alguém continuou a conversa depois, aqui ou no
+    /// terminal, e o corte não vale mais.
+    pub last: String,
+}
+
+impl Cut {
+    /// Quantas mensagens ficam.
+    fn holds(&self, messages: &[Value]) -> Option<usize> {
+        let is_last = messages.last()?["uuid"] == self.last;
+        let at = messages.iter().position(|message| message["uuid"] == self.keep);
+        at.filter(|_| is_last).map(|at| at + 1)
+    }
 }
 
 /// O que a lista do Claude Code diz de uma conversa.
@@ -143,6 +178,19 @@ impl Sessions {
         self.marks.get(id).cloned().unwrap_or_default()
     }
 
+    /// O projeto de que a pasta é uma cópia separada.
+    pub fn copied_from(&self, folder: &str) -> Option<String> {
+        let mut copies = self.marks.values().filter_map(|mark| mark.copy.as_ref());
+        let copy = copies.find(|copy| paths::same(&copy.folder, folder))?;
+        Some(copy.of.clone())
+    }
+
+    /// Alguma conversa trabalha nesta cópia.
+    pub fn uses(&self, copy: &Copy) -> bool {
+        let copies = self.marks.values().filter_map(|mark| mark.copy.as_ref());
+        copies.into_iter().any(|other| other.folder == copy.folder)
+    }
+
     pub fn is_marked(&self, id: &str) -> bool {
         self.marks.contains_key(id)
     }
@@ -156,14 +204,16 @@ impl Sessions {
         let mark = self.mark(id);
         let names = [&known.name, &mark.title, &known.summary];
         let name = names.into_iter().find(|name| !name.trim().is_empty());
+        let work_dir = Some(mark.work_dir).filter(|folder| !folder.is_empty());
+        let work_dir = work_dir.unwrap_or_else(|| known.work_dir.clone());
+        let copy = mark.copy.filter(|copy| paths::same(&copy.folder, &work_dir));
         Some(ConversationItem {
             session_id: id.to_owned(),
             title: name.map_or_else(|| "Conversa sem título".into(), |name| title_of(name)),
             provider: CLAUDE.into(),
             model: mark.model,
-            work_dir: Some(mark.work_dir)
-                .filter(|folder| !folder.is_empty())
-                .unwrap_or_else(|| known.work_dir.clone()),
+            work_dir,
+            copy_of: copy.map(|copy| copy.of).unwrap_or_default(),
             pinned: mark.pinned,
             section: mark.section,
             archived: known.archived,
@@ -199,16 +249,10 @@ impl Sessions {
         let mut item = self
             .item(id)
             .context("esta conversa não existe mais no Claude Code")?;
-        let messages = self
-            .link
-            .sessions(
-                "getSessionMessages",
-                json!([id, { "includeSystemMessages": true }]),
-            )
-            .await
-            .context("não foi possível ler esta conversa no Claude Code")?;
-        let History { entries, model } = history(messages.as_array().map_or(&[], Vec::as_slice));
         let mark = self.mark(id);
+        let (messages, cut) = self.messages(id).await?;
+        let History { mut entries, model } = history(&messages);
+        undo(&mut entries, &|call| mark.undone.contains(&call.id));
         let status = Status {
             model: model_name(&model),
             effort: mark.effort,
@@ -222,9 +266,65 @@ impl Sessions {
         Ok(Conversation {
             item,
             entries,
-            state: json!({ "sessionId": id }),
+            state: resumable(id, cut.as_ref()),
             status,
         })
+    }
+
+    /// As mensagens que ainda valem e, se o usuário voltou a conversa, o corte.
+    async fn messages(&self, id: &str) -> Result<(Vec<Value>, Option<Cut>)> {
+        let messages = self
+            .link
+            .sessions(
+                "getSessionMessages",
+                json!([id, { "includeSystemMessages": true }]),
+            )
+            .await
+            .context("não foi possível ler esta conversa no Claude Code")?;
+        let Value::Array(mut messages) = messages else {
+            return Ok((Vec::new(), None));
+        };
+        let cut = self.mark(id).cut;
+        let kept = cut.as_ref().and_then(|cut| cut.holds(&messages));
+        if let Some(kept) = kept {
+            messages.truncate(kept);
+        }
+        Ok((messages, cut.filter(|_| kept.is_some())))
+    }
+
+    /// Como retomar uma conversa que o Claude Code já guarda.
+    pub async fn resume(&mut self, id: &str) -> Result<Value> {
+        if self.mark(id).cut.is_none() {
+            return Ok(resumable(id, None));
+        }
+        let (_, cut) = self.messages(id).await?;
+        if cut.is_none() {
+            // Já há algo depois do corte: a conversa seguiu.
+            self.change(id, |mark| mark.cut = None)?;
+        }
+        Ok(resumable(id, cut.as_ref()))
+    }
+
+    /// O corte para voltar a antes de uma mensagem; nada, se ela é a primeira.
+    pub async fn cut_before(&self, id: &str, message: &str) -> Result<Option<Cut>> {
+        let (messages, before) = self.messages(id).await?;
+        let uuid = |message: &Value| message["uuid"].as_str().map(str::to_owned);
+        let own = messages
+            .iter()
+            .filter(|message| message["parent_tool_use_id"].is_null());
+        let own: Vec<_> = own.collect();
+        let at = own.iter().position(|other| other["uuid"] == message);
+        let at = at.context("o Claude Code não guarda mais este ponto da conversa")?;
+        // Um aviso antes dela não é uma conversa a continuar.
+        let has_talk = own[..at].iter().any(|message| message["type"] == "assistant");
+        let keep = own[..at].iter().rev().find_map(|message| uuid(message));
+        let last = before
+            .map(|cut| cut.last)
+            .or_else(|| messages.last().and_then(uuid));
+        Ok(keep
+            .filter(|_| has_talk)
+            .zip(last)
+            .map(|(keep, last)| Cut { keep, last }))
     }
 
     pub async fn rename(&self, id: &str, title: &str) -> Result<()> {
@@ -245,12 +345,17 @@ impl Sessions {
     }
 
     /// Copia a conversa em outra, que começa igual e segue separada. Devolve a nova.
-    pub async fn fork(&mut self, id: &str) -> Result<String> {
+    pub async fn fork(&mut self, id: &str, reason: &str) -> Result<String> {
         let title = self.item(id).map(|item| item.title).unwrap_or_default();
-        let title = format!("{title} (cópia)");
+        let title = format!("{title} ({reason})");
+        let mut options = json!({ "title": title });
+        let state = self.resume(id).await?;
+        if let Some(at) = state["at"].as_str() {
+            options["upToMessageId"] = at.into();
+        }
         let answer = self
             .link
-            .sessions("forkSession", json!([id, { "title": title }]))
+            .sessions("forkSession", json!([id, options]))
             .await
             .context("não foi possível ramificar a conversa")?;
         let copy = answer["sessionId"]
@@ -262,6 +367,7 @@ impl Sessions {
             unread: false,
             used: true,
             title: String::new(),
+            cut: None,
             ..self.mark(id)
         };
         self.change(&copy, |new| *new = mark)?;
@@ -279,6 +385,27 @@ impl Sessions {
         }
         self.change(id, |mark| *mark = Mark::default())
     }
+}
+
+/// O estado de uma conversa que o Claude Code já guarda.
+fn resumable(id: &str, cut: Option<&Cut>) -> Value {
+    json!({ "sessionId": id, "at": cut.map(|cut| &cut.keep) })
+}
+
+/// Marca como desfeitas as ações que mudaram arquivos e que atendem à condição, também as dos
+/// subagentes. Devolve o `Call::id` delas.
+pub fn undo(entries: &mut [HistoryEntry], which: &dyn Fn(&Call) -> bool) -> Vec<String> {
+    let mut undone = Vec::new();
+    for entry in entries {
+        let HistoryEntry::Tool(call) = entry else { continue };
+        // Também o subagente: o que ele fez pode ainda não ter sido lido.
+        if (edits_files(&call.name) || opens_helper(&call.name)) && which(call) {
+            call.undone = true;
+            undone.push(call.id.clone());
+        }
+        undone.extend(undo(&mut call.inside, which));
+    }
+    undone
 }
 
 fn read_marks(file: &Path) -> Result<BTreeMap<String, Mark>> {
@@ -455,7 +582,11 @@ fn translate<'a>(messages: impl Iterator<Item = &'a Value>) -> History {
                 _ => {}
             }
         }
-        entries.extend(said_by_user(&said.join("\n\n"), images));
+        let mut said = said_by_user(&said.join("\n\n"), images);
+        if let Some(HistoryEntry::User { id, .. }) = &mut said {
+            *id = text(&message["uuid"]);
+        }
+        entries.extend(said);
     }
     History { entries, model }
 }
@@ -621,7 +752,10 @@ fn said_by_user(text: &str, images: usize) -> Option<HistoryEntry> {
     if text.starts_with(INTERRUPTED) {
         return Some(notice("Resposta interrompida"));
     }
-    let user = |text: String, files| Some(HistoryEntry::User { text, files });
+    let user = |text: String, files| {
+        let id = String::new();
+        Some(HistoryEntry::User { id, text, files })
+    };
     if let Some(command) = tag(text, "command-name") {
         let request = tag(text, "command-args").unwrap_or_default();
         // Também é assim que ele anota uma troca feita pelo menu do app.
@@ -691,6 +825,7 @@ mod tests {
 
     fn user(text: &str, files: &[&str]) -> HistoryEntry {
         HistoryEntry::User {
+            id: String::new(),
             text: text.into(),
             files: files.iter().map(|file| (*file).into()).collect(),
         }

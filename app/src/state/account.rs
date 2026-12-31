@@ -125,7 +125,9 @@ impl State {
 
     /// O usuário abriu o painel de limites.
     pub fn view_limits(&mut self) -> Commands {
-        self.ask_limits(LIMITS_AGE_OPEN)
+        let mut commands = self.ask_limits(LIMITS_AGE_OPEN);
+        commands.extend(self.check_context());
+        commands
     }
 
     /// Por que não há limites a mostrar.

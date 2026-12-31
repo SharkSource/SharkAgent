@@ -449,7 +449,7 @@ pub fn said(said: &Said, stage: Stage, work_dir: &str, palette: &Palette) -> Vie
             let title = match stage {
                 Stage::Waiting => "Plano",
                 Stage::Done => "Plano aprovado",
-                Stage::Denied | Stage::Failed => "Plano não aprovado",
+                Stage::Denied | Stage::Failed | Stage::Undone => "Plano não aprovado",
             };
             let plan = AnswerInput::quiet(plan.clone(), work_dir.to_owned(), *palette);
             (title, View::component::<Answer>(plan))
@@ -458,7 +458,7 @@ pub fn said(said: &Said, stage: Stage, work_dir: &str, palette: &Palette) -> Vie
             let title = match stage {
                 Stage::Waiting => "O Claude espera sua resposta",
                 Stage::Done => "Perguntas do Claude",
-                Stage::Denied | Stage::Failed => "Você preferiu não responder",
+                Stage::Denied | Stage::Failed | Stage::Undone => "Você preferiu não responder",
             };
             let questions = questions.iter().enumerate().map(|(index, (question, answer))| {
                 let mut lines = vec![keyed("question", prose(question, BODY, palette.secondary))];

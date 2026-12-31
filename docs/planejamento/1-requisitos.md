@@ -45,9 +45,9 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 | F6 | **Menu `/` e citações `@`** | 1 | `/` no início lista comandos e skills, com descrição e filtro. `@` cita arquivos da pasta e agentes. As setas, `Enter`, `Tab` e `Esc` funcionam. |
 | F7 | **Modelo e estilo** | 1 | Modelo, esforço, modo rápido e estilo de resposta mudam sem abrir outra conversa e valem na mensagem seguinte. |
 | F8 | **Sessões** | 1 | A lateral mostra as sessões do Claude Code, inclusive as criadas no terminal: todas as deste computador, em qualquer pasta. As feitas por programas aparecem só em Procurar. Dá para retomar, renomear, ramificar, exportar, arquivar, apagar, fixar e agrupar. Várias trabalham ao mesmo tempo, em abas. |
-| F9 | **Alterações** | 1 | Um painel mostra os arquivos alterados e as linhas, por conversa ou por pasta (git). Dá para abrir o arquivo no editor. |
+| F9 | **Alterações** | 1 | Uma aba do Visor mostra os arquivos alterados e as linhas, por conversa ou por pasta (git). Dá para ver o arquivo e, dali, abri-lo no Windows. |
 | F10 | **Voltar a um ponto** | 2 | Em qualquer mensagem do usuário, dá para restaurar os arquivos, a conversa ou os dois. Antes, o app mostra quantos arquivos e linhas mudam. |
-| F11 | **Contexto e uso** | 2 | `/context` abre um painel com o que ocupa a memória do modelo. "Limites" mostra 5 horas e semanal. Compactar está a um clique dentro do painel. |
+| F11 | **Contexto e uso** | 2 | "Limites" mostra o que ocupa a memória do modelo e os limites de 5 horas e semanal. Compactar está a um clique dentro dele. `/context` abre o mesmo em uma janela. |
 | F12 | **Tarefas em segundo plano** | 2 | Subagentes e comandos em segundo plano aparecem em um painel, com situação e botão de parar. Interromper a resposta não os encerra. |
 | F13 | **Skills, plugins e agentes** | 2 | O app lista os do Claude Code, liga, desliga, instala, atualiza e remove, inclusive de lojas. O resultado aparece igual em `claude plugin list`. |
 | F14 | **Servidores MCP** | 2 | O app lista os do Claude Code com a situação de cada um. Dá para adicionar, testar, entrar com login, religar, desligar e remover. |

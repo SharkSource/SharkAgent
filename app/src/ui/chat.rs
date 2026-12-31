@@ -1,6 +1,7 @@
 //! Conversa nova e conversa em andamento.
 
 use super::answer::{Answer, AnswerInput, Steps, StepsInput, Voice};
+use super::changes;
 use super::decision;
 use super::files::{Files, FilesInput, file_glyph};
 use super::sidebar;
@@ -32,7 +33,7 @@ const FILES_PER_ROW: usize = 3;
 /// Altura das imagens anexadas.
 const PICTURE: f64 = 64.0;
 /// Largura do painel de limites.
-const PANEL: f64 = 240.0;
+const PANEL: f64 = 280.0;
 
 pub struct Refs {
     pub input: ElementRef<TextBox>,
@@ -101,7 +102,7 @@ pub fn about(
         .menu(sidebar::conversation_menu(&state.places(), item, context));
     let folder = labeled(
         glyph::FOLDER,
-        state.project_name(&item.work_dir),
+        state.folder_label(&item.work_dir),
         palette.secondary,
     );
     let mut parts = vec![
@@ -117,11 +118,14 @@ pub fn about(
         keyed(
             "browser",
             Border::new()
-                .grid_column(3)
+                .grid_column(4)
                 .content(browser_button(state, palette, context)),
         ),
-        keyed("options", Border::new().grid_column(4).content(options)),
+        keyed("options", Border::new().grid_column(5).content(options)),
     ];
+    if let Some(changes) = changes::button(state, conversation, palette, context) {
+        parts.push(keyed("changes", Border::new().grid_column(3).content(changes)));
+    }
     if let Some(tasks) = work::tasks_button(conversation, palette, context) {
         parts.push(keyed("tasks", Border::new().grid_column(2).content(tasks)));
     }
@@ -129,6 +133,7 @@ pub fn about(
         .columns([
             GridLength::Auto,
             GridLength::STAR,
+            GridLength::Auto,
             GridLength::Auto,
             GridLength::Auto,
             GridLength::Auto,
@@ -310,13 +315,27 @@ fn history(
                     live: last && conversation.busy,
                 })
             }
-            Entry::User { text, files } => card()
-                .corner_radius(OVERLAY_CORNER)
-                .padding(Thickness::xy(12.0, 8.0))
-                .margin(Thickness::new(96.0, 8.0, 0.0, 8.0))
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .content(said(text, files, work_dir, palette))
-                .into(),
+            Entry::User { id, text, files } => {
+                let message = card()
+                    .corner_radius(OVERLAY_CORNER)
+                    .padding(Thickness::xy(12.0, 8.0))
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .content(said(text, files, work_dir, palette));
+                let back = conversation.can_go_back(id).then(|| {
+                    let button = quiet_button()
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .automation_name("Voltar até aqui")
+                        .content(line("Voltar até aqui", CAPTION, palette.secondary))
+                        .on_click(context.message(Message::AskBack(id.clone())))
+                        .tooltip("Volta os arquivos ou a conversa para antes desta mensagem");
+                    keyed("back", button)
+                });
+                StackPanel::new()
+                    .spacing(2.0)
+                    .margin(Thickness::new(96.0, 8.0, 0.0, 8.0))
+                    .keyed_children([keyed("message", message)].into_iter().chain(back))
+                    .into()
+            }
             // Componente próprio: só a resposta que mudou é interpretada de novo.
             Entry::Agent(content) => View::component::<Answer>(AnswerInput {
                 text: content.clone(),
@@ -844,7 +863,7 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
     let folder: View = match state.current() {
         Some(conversation) => {
             let folder = &conversation.item.work_dir;
-            line(state.project_name(folder), BODY, palette.secondary)
+            line(state.folder_label(folder), BODY, palette.secondary)
                 .margin(Thickness::xy(8.0, 0.0))
                 .tooltip(folder)
         }
@@ -879,6 +898,24 @@ fn status_bar(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
 
 /// Abre o painel com os limites do plano; fora dele, nada do uso aparece.
 fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    quiet_button()
+        .automation_name("Limites")
+        .content(line("Limites", BODY, palette.primary))
+        .on_click(context.message(Message::ViewLimits))
+        .flyout_with(
+            Flyout::rich(usage_panel(state, false, palette, context))
+                .placement(FlyoutPlacement::BottomEdgeAlignedRight),
+        )
+        .tooltip("Contexto da conversa e limites de uso")
+}
+
+/// O que ocupa o contexto da conversa e, embaixo, os limites do plano.
+pub fn usage_panel(
+    state: &State,
+    in_dialog: bool,
+    palette: &Palette,
+    context: &ViewContext<Chat>,
+) -> StackPanel {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |time| time.as_secs());
     let limits: Vec<_> = state
@@ -923,16 +960,19 @@ fn limits_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) 
     let none = limits
         .is_empty()
         .then(|| keyed("none", prose(state.no_limits(), BODY, palette.secondary)));
-    let panel = StackPanel::new().width(PANEL).spacing(16.0).children((
+    let current = state.current().filter(|current| current.can_write());
+    let used = current.map(|current| {
+        let usage = changes::usage(current, PANEL, in_dialog, palette, context);
+        keyed("context", usage)
+    });
+    let limits = StackPanel::new().spacing(16.0).children((
         title,
         StackPanel::new().spacing(16.0).keyed_children(rows.chain(none)),
     ));
-    quiet_button()
-        .automation_name("Limites")
-        .content(line("Limites", BODY, palette.primary))
-        .on_click(context.message(Message::ViewLimits))
-        .flyout_with(Flyout::rich(panel).placement(FlyoutPlacement::BottomEdgeAlignedRight))
-        .tooltip("Limites de uso")
+    StackPanel::new()
+        .width(PANEL)
+        .spacing(24.0)
+        .keyed_children(used.into_iter().chain([keyed("limits", limits)]))
 }
 
 /// Verde, amarelo e vermelho, conforme falta menos para acabar.
@@ -966,6 +1006,7 @@ fn meter(used: u8, palette: &Palette) -> Border {
 /// Projetos conhecidos e o seletor de pastas do Windows.
 fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
     const PICK: &str = "pick";
+    const APART: &str = "apart";
     let places = state.places();
     let folders = places.folders.iter().take(MAX_FOLDERS);
     let folders = folders.map(|(folder, label)| MenuItem::item(folder.as_str(), label.as_str()));
@@ -973,8 +1014,21 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         MenuItem::separator("separator"),
         MenuItem::item(PICK, "Escolher outra pasta"),
     ];
-    let name = match state.project_name(&state.work_dir) {
+    let apart = state.starts_apart();
+    let copy = state.can_start_apart().then(|| {
+        [
+            MenuItem::separator("line"),
+            MenuItem::item(APART, checked("Trabalhar em uma cópia separada", apart)),
+        ]
+    });
+    let hint = if apart {
+        "Uma pasta e um ramo do git só desta conversa, a partir do último commit. O que ainda não está em um commit não vai junto"
+    } else {
+        &state.work_dir
+    };
+    let name = match state.folder_label(&state.work_dir) {
         folder if folder.is_empty() => "Escolher pasta".to_owned(),
+        folder if apart => format!("{folder}, cópia separada"),
         folder => folder,
     };
     quiet_button()
@@ -984,13 +1038,14 @@ fn folder_menu(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
             palette,
         ))
         .menu(Menu::new(
-            folders.chain(pick),
-            context.callback(|key: Key| match key.as_str() {
+            folders.chain(pick).chain(copy.into_iter().flatten()),
+            context.callback(move |key: Key| match key.as_str() {
+                Some(APART) => Message::Apart(!apart),
                 Some(PICK) | None => Message::PickFolder,
                 Some(folder) => Message::Folder(Some(folder.to_owned())),
             }),
         ))
-        .tooltip(&state.work_dir)
+        .tooltip(hint)
 }
 
 /// Os modelos e, em um submenu, o esforço.

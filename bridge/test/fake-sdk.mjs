@@ -3,7 +3,8 @@
 // deste arquivo: uma por arquivo, com o que a lista mostra (`info`) e as mensagens.
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const wait = (time) => new Promise((done) => setTimeout(done, time));
 
@@ -47,8 +48,10 @@ export async function deleteSession(id) {
   read(id);
   rmSync(file(id));
 }
-export async function forkSession(id, { title } = {}) {
-  const { info, messages } = read(id);
+export async function forkSession(id, { title, upToMessageId } = {}) {
+  const { info, messages: all } = read(id);
+  const end = all.findIndex((message) => message.uuid === upToMessageId);
+  const messages = end < 0 ? all : all.slice(0, end + 1);
   const sessionId = randomUUID();
   write(sessionId, { info: { ...info, sessionId, customTitle: title }, messages });
   return { sessionId };
@@ -59,6 +62,8 @@ export function query({ prompt, options }) {
   const state = { model: options.model ?? 'fake-a', effort: options.effort ?? 'medium' };
   const { outputStyle = 'default', fastMode = false } = options.settings ?? {};
   const settings = { outputStyle, fastMode };
+  // Só vale quando a próxima mensagem chega, como no Claude Code.
+  let at = options.resumeSessionAt;
   let mode = options.permissionMode ?? 'default';
   let stop = () => {};
   let closed = false;
@@ -88,11 +93,11 @@ export function query({ prompt, options }) {
   };
   const tasks = new Map();
 
-  function save(type, content, { helper, parent_tool_use_id = null } = {}) {
+  function save(type, content, { helper, parent_tool_use_id = null, uuid = randomUUID() } = {}) {
     const message = { role: type, content, ...(type === 'assistant' && { model: state.model }) };
     change(session_id, (session) => {
       session.info.lastModified = Date.now();
-      const saved = { type, uuid: randomUUID(), session_id, message, parent_tool_use_id };
+      const saved = { type, uuid, session_id, message, parent_tool_use_id };
       if (helper) ((session.helpers ??= {})[helper] ??= []).push(saved);
       else session.messages.push(saved);
     });
@@ -259,8 +264,18 @@ export function query({ prompt, options }) {
       const info = { sessionId: session_id, firstPrompt: message, cwd: options.cwd, programmatic: true };
       write(session_id, { info, messages: [] });
     }
+    if (at) {
+      const last = at;
+      change(session_id, ({ messages }) => {
+        messages.length = messages.findIndex((message) => message.uuid === last) + 1;
+      });
+      at = undefined;
+    }
     // A resposta que ele começa sozinho não tem uma mensagem.
-    if (!alone) save('user', content);
+    if (!alone) save('user', content, { uuid });
+    if (uuid && options.enableFileCheckpointing) {
+      change(session_id, (session) => (session.points ??= []).push({ uuid, writes: [] }));
+    }
     yield { type: 'system', subtype: 'init', model: state.model, permissionMode: mode, session_id };
     let stopped = false;
     const interrupted = new Promise((done) => (interrupt = done)).then(() => (stopped = true));
@@ -289,7 +304,23 @@ export function query({ prompt, options }) {
     else if (word === 'opcoes') yield* text(JSON.stringify(options, (k, v) => (k === 'env' ? undefined : v)));
     else if (word === 'chave') yield* text(options.env.ANTHROPIC_API_KEY ?? 'nenhuma');
     else if (word === 'grava') yield* tool('Write', { file_path: 'a.txt' });
-    else if (word === 'roda') {
+    else if (word === 'escreve') {
+      // Um arquivo por linha, com o texto depois do nome: `escreve a.txt um`.
+      for (const line of said.split('\n')) {
+        const [, name, written] = line.match(/^(\S+) ?(.*)$/);
+        const file_path = join(options.cwd, name);
+        const before = existsSync(file_path) ? readFileSync(file_path, 'utf8') : null;
+        change(session_id, ({ points }) => points.at(-1).writes.push({ path: file_path, before }));
+        writeFileSync(file_path, `${written}\n`);
+        const id = randomUUID();
+        const use = { type: 'tool_use', id, name: 'Write', input: { file_path, content: `${written}\n` } };
+        save('assistant', [use]);
+        yield { type: 'assistant', message: { content: [use] }, parent_tool_use_id: null };
+        const done = before === null ? 'File created successfully at:' : 'The file has been updated:';
+        yield result(id, `${done} ${file_path}`);
+      }
+      yield* text('gravei');
+    } else if (word === 'roda') {
       const rules = [{ toolName: 'Bash', ruleContent: `${said.split(' ')[0]} *` }];
       const suggestions = [{ type: 'addRules', rules, behavior: 'allow', destination: 'localSettings' }];
       yield* tool('Bash', { command: said }, { suggestions, decisionReason: 'This command requires approval' });
@@ -354,7 +385,7 @@ export function query({ prompt, options }) {
       while (!inbox.length && !stopped) await wait(5);
       yield result(id, 'saída de um');
       for (const { uuid, content } of stopped ? [] : inbox.splice(0)) {
-        save('user', content);
+        save('user', content, { uuid });
         uuids.push(uuid);
         lifecycle(uuid, 'started');
         yield* text(`li ${content}. `);
@@ -441,6 +472,42 @@ export function query({ prompt, options }) {
       return { still_queued: inbox.map(({ uuid }) => uuid), cancelled };
     },
     cancelAsyncMessage: async (uuid) => cancel(uuid),
+    rewindFiles: async (uuid, { dryRun = false } = {}) => {
+      const { points = [] } = read(session_id);
+      const from = points.findIndex((point) => point.uuid === uuid);
+      if (from < 0) return { canRewind: false, error: 'No file checkpoint found for this message.' };
+      const first = new Map();
+      for (const { path, before } of points.slice(from).flatMap(({ writes }) => writes)) {
+        if (!first.has(path)) first.set(path, before);
+      }
+      const now = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null);
+      const changed = [...first].filter(([path, before]) => now(path) !== before);
+      const lines = (text) => (text ? text.trimEnd().split('\n').length : 0);
+      const sum = (count) => changed.reduce((total, one) => total + count(...one), 0);
+      if (!dryRun) {
+        for (const [path, before] of changed) before === null ? rmSync(path) : writeFileSync(path, before);
+        return { canRewind: true, skippedLinks: 0 };
+      }
+      return {
+        canRewind: true,
+        filesChanged: changed.map(([path]) => path),
+        insertions: sum((path, before) => lines(before)),
+        deletions: sum((path) => lines(now(path))),
+      };
+    },
+    getContextUsage: async () => ({
+      categories: [
+        { id: 'system_tools', name: 'System tools', tokens: 15000, kind: 'used' },
+        { id: 'messages', name: 'Messages', tokens: 62000, kind: 'used' },
+        { id: 'skills', name: 'Skills', tokens: 0, kind: 'used' },
+        { id: 'free_space', name: 'Free space', tokens: 290000, kind: 'free' },
+        { id: 'novo', name: 'Something new', tokens: 10, kind: 'used' },
+      ],
+      totalTokens: 77010,
+      maxTokens: 400000,
+      autoCompactThreshold: 367000,
+      isAutoCompactEnabled: true,
+    }),
     stopTask: async (id) => tasks.get(id)?.end('stopped'),
     setModel: async (model) => void (state.model = model),
     setPermissionMode: async (asked) => {

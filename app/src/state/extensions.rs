@@ -166,7 +166,7 @@ impl State {
     }
 
     /// A pasta da tela: a da conversa ou a da próxima.
-    pub(super) fn folder_here(&self) -> &str {
+    pub fn folder_here(&self) -> &str {
         self.current()
             .map_or(&self.work_dir, |current| &current.item.work_dir)
     }

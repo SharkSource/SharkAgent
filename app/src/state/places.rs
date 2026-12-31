@@ -107,6 +107,27 @@ impl State {
             .unwrap_or_else(|| folder_name(folder))
     }
 
+    /// A cópia separada de um projeto, se a pasta for uma. Devolve o projeto.
+    pub(super) fn copy_at(&self, folder: &str) -> Option<&str> {
+        let open = self.open.values().map(|conversation| &conversation.item);
+        let mut copies = open.chain(&self.list).filter(|item| !item.copy_of.is_empty());
+        let item = copies.find(|item| same_folder(&item.work_dir, folder))?;
+        Some(&item.copy_of)
+    }
+
+    /// O nome da pasta para um lugar só; nas listas, com `ConversationItem::project`.
+    pub fn folder_label(&self, folder: &str) -> String {
+        match self.copy_at(folder) {
+            Some(project) => format!("{}, cópia separada", self.project_name(project)),
+            None => self.project_name(folder),
+        }
+    }
+
+    /// Marca ou desmarca que a próxima conversa trabalhe em uma cópia separada.
+    pub fn set_apart(&mut self, apart: bool) {
+        self.apart = apart;
+    }
+
     /// Pastas com conversas, da usada mais recentemente para a mais antiga. A pasta atual
     /// e as que o usuário organizou entram mesmo sem conversas.
     pub fn projects(&self) -> Vec<Project> {
@@ -130,7 +151,7 @@ impl State {
         let own = self.list.iter();
         let own = own.filter(|item| !item.automatic && !item.work_dir.is_empty());
         for item in own {
-            let at = find(&mut projects, &item.work_dir);
+            let at = find(&mut projects, item.project());
             projects[at].conversations += usize::from(!item.archived);
         }
         for mark in &self.marks {
@@ -210,6 +231,7 @@ impl State {
     /// Troca a pasta da próxima conversa; as skills do projeto dependem dela.
     pub fn set_folder(&mut self, work_dir: String) -> Commands {
         self.work_dir.clone_from(&work_dir);
+        self.apart = false;
         self.error = None;
         let check = Command::CheckFolder {
             work_dir: work_dir.clone(),
@@ -248,7 +270,7 @@ impl State {
     /// Conversas da pasta, com as arquivadas.
     fn inside(&self, folder: &str) -> Vec<ConversationItem> {
         let items = self.list.iter();
-        let items = items.filter(|item| !item.automatic && same_folder(&item.work_dir, folder));
+        let items = items.filter(|item| !item.automatic && same_folder(item.project(), folder));
         items.cloned().collect()
     }
 
@@ -293,7 +315,7 @@ impl State {
             commands.extend(self.delete(item.session_id));
         }
         self.list
-            .retain(|item| item.automatic || !same_folder(&item.work_dir, folder));
+            .retain(|item| item.automatic || !same_folder(item.project(), folder));
         self.marks.retain(|mark| !same_folder(&mark.folder, folder));
         commands.extend(self.leave(folder));
         commands
@@ -326,8 +348,13 @@ impl State {
     }
 
     pub fn ask_delete(&mut self, session_id: String) {
-        let title = self.find(&session_id).map(|item| item.title.clone());
-        self.dialog = title.map(|title| Dialog::Delete { session_id, title });
+        let item = self.find(&session_id);
+        let item = item.map(|item| (item.title.clone(), !item.copy_of.is_empty()));
+        self.dialog = item.map(|(title, copy)| Dialog::Delete {
+            session_id,
+            title,
+            copy,
+        });
     }
 
     /// Com o nome digitado em um diálogo; vazio, não muda nada.

@@ -1,5 +1,6 @@
 //! Uma conversa aberta: mensagens, ações do agente e pedidos de permissão.
 
+use super::changes::Changed;
 use super::decision::{Kind, Permission};
 use super::draft::clean;
 use super::{Commands, Dictation, Draft, Link, State};
@@ -8,8 +9,8 @@ use crate::agent::paths::is_remote;
 use crate::agent::{now, uuid};
 use crate::content;
 use crate::protocol::{
-    Answers, Call, Command, ConversationItem, Display, HistoryEntry, ItemChange, PLAN, QUESTIONS, RETRYING,
-    Status, Task, TaskStage, Terms, keep_answers, opens_helper,
+    Answers, Call, Command, Context as Usage, ConversationItem, Display, HistoryEntry, ItemChange, PLAN,
+    QUESTIONS, RETRYING, Status, Task, TaskStage, Terms, edits_files, keep_answers, opens_helper,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -25,6 +26,8 @@ const SHOWN: usize = 60;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     User {
+        /// O UUID da mensagem; vazio se o Claude Code não o informou.
+        id: String,
         text: String,
         files: Vec<String>,
     },
@@ -45,7 +48,7 @@ pub enum Entry {
 pub struct Step {
     /// `Call::id`.
     pub id: String,
-    name: String,
+    pub(super) name: String,
     input: Value,
     pub action: Rc<Action>,
     pub stage: Stage,
@@ -105,6 +108,7 @@ impl Step {
             stage: match call {
                 Call { denied: true, .. } => Stage::Denied,
                 Call { failed: true, .. } => Stage::Failed,
+                Call { undone: true, .. } => Stage::Undone,
                 _ => Stage::Done,
             },
             id: call.id,
@@ -142,6 +146,8 @@ impl Helper {
             HistoryEntry::Agent { text } if own => self.said = text,
             HistoryEntry::Tool(mut call) => {
                 let inside = std::mem::take(&mut call.inside);
+                // Desfeito com o subagente, mesmo que só seja lido agora.
+                call.undone |= self.step.stage == Stage::Undone && edits_files(&call.name);
                 self.inside.push(Step::new(call, work_dir));
                 for entry in inside {
                     self.take(entry, work_dir, false);
@@ -175,7 +181,7 @@ impl Helper {
 /// Uma entrada do histórico, como a tela a mostra.
 pub(super) fn shown(entry: HistoryEntry, work_dir: &str) -> Entry {
     match entry {
-        HistoryEntry::User { text, files } => Entry::User { text, files },
+        HistoryEntry::User { id, text, files } => Entry::User { id, text, files },
         HistoryEntry::Agent { text } => Entry::Agent(text),
         HistoryEntry::Thinking { text, seconds } => Entry::Thinking { text, seconds },
         HistoryEntry::Error { text } => Entry::Error(text),
@@ -216,6 +222,10 @@ pub struct Conversation {
     pub(super) wanted: bool,
     /// Mudou fora daqui, no terminal; precisa ser lida de novo.
     pub outdated: bool,
+    /// Os arquivos que o Claude mudou nela, pelo nome.
+    pub changes: Vec<Changed>,
+    /// O que ocupa a memória do modelo; nada, enquanto não se sabe.
+    pub context: Option<Result<Usage, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,7 +240,7 @@ pub enum Signal {
 
 impl Conversation {
     pub(super) fn new(item: ConversationItem, status: Status, entries: Vec<Entry>) -> Self {
-        Self {
+        let mut conversation = Self {
             active_model: item.model.clone(),
             item,
             status,
@@ -245,7 +255,11 @@ impl Conversation {
             draft: Draft::default(),
             wanted: false,
             outdated: false,
-        }
+            changes: Vec::new(),
+            context: None,
+        };
+        conversation.count_changes();
+        conversation
     }
 
     /// As tarefas em andamento e as que acabaram desde a última mensagem.
@@ -349,6 +363,9 @@ impl Conversation {
             if failed {
                 step.stage = Stage::Failed;
             }
+            if edits_files(&step.name) {
+                self.count_changes();
+            }
         }
     }
 
@@ -362,6 +379,7 @@ impl Conversation {
             if helper.has(call) {
                 let own = helper.step.id == call;
                 Rc::make_mut(helper).take(entry, work_dir, own);
+                self.count_changes();
                 return self.mark_waiting();
             }
         }
@@ -380,6 +398,7 @@ impl Conversation {
                 helper.take(entry, work_dir, true);
             }
         }
+        self.count_changes();
     }
 
     pub(super) fn think(&mut self, text: &str, seconds: Option<u64>) {
@@ -406,7 +425,7 @@ impl Conversation {
         }
         self.busy = true;
         if let Some(Queued { message, .. }) = id.and_then(|id| self.leave_queue(id)) {
-            self.show_message(&message);
+            self.show_message(id.unwrap_or_default(), &message);
         }
     }
 
@@ -427,8 +446,9 @@ impl Conversation {
         }
     }
 
-    fn show_message(&mut self, message: &Draft) {
+    fn show_message(&mut self, id: &str, message: &Draft) {
         self.entries.push(Entry::User {
+            id: id.to_owned(),
             text: message.text.clone(),
             files: message.files.iter().map(|file| file.path.clone()).collect(),
         });
@@ -535,7 +555,7 @@ impl Conversation {
         if self.busy {
             self.queue.push(Queued { id, message });
         } else {
-            self.show_message(&message);
+            self.show_message(&id, &message);
             self.read(Some(&id));
         }
         command
@@ -597,6 +617,7 @@ impl State {
             mode: self.mode,
             style: self.style.clone(),
             fast: self.fast,
+            apart: self.starts_apart(),
         };
         self.error = None;
         self.starting = Some(std::mem::take(&mut self.draft));

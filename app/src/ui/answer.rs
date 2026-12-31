@@ -709,6 +709,7 @@ pub fn step(action: &Action, stage: Stage, palette: &Palette) -> Grid {
         Stage::Waiting => text("Aguardando", CAPTION, palette.secondary).into(),
         Stage::Denied => text("Negada", CAPTION, palette.removed).into(),
         Stage::Failed => text("Falhou", CAPTION, palette.removed).into(),
+        Stage::Undone => text("Desfeita", CAPTION, palette.secondary).into(),
     };
     Grid::new()
         .height(28.0)
@@ -755,6 +756,10 @@ fn target(action: &Action, stage: Stage, palette: &Palette) -> View {
 
 /// Linhas acrescentadas e removidas.
 pub fn counts(action: &Action, palette: &Palette) -> StackPanel {
+    tally(action.added(), action.removed(), palette)
+}
+
+pub fn tally(added: usize, removed: usize, palette: &Palette) -> StackPanel {
     let count = |sign: &str, count: usize, color| {
         mono(
             if count > 0 {
@@ -770,8 +775,8 @@ pub fn counts(action: &Action, palette: &Palette) -> StackPanel {
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
         .children((
-            count("+", action.added(), palette.added),
-            count("\u{2212}", action.removed(), palette.removed),
+            count("+", added, palette.added),
+            count("\u{2212}", removed, palette.removed),
         ))
 }
 
@@ -814,6 +819,7 @@ fn summary(actions: &[(Rc<Action>, Stage)]) -> String {
         (Stage::Waiting, "ação aguarda", "ações aguardam", "sua permissão"),
         (Stage::Denied, "ação negada", "ações negadas", ""),
         (Stage::Failed, "ação falhou", "ações falharam", ""),
+        (Stage::Undone, "ação desfeita", "ações desfeitas", ""),
     ];
     let pending = pending.into_iter().filter_map(|(stage, one, many, rest)| {
         let count = actions.iter().filter(|(_, other)| *other == stage).count();

@@ -1,6 +1,8 @@
 //! Comparação linha a linha para mostrar o que uma edição altera.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Same,
     Removed,
@@ -8,7 +10,7 @@ pub enum Kind {
 }
 
 /// Linhas seguidas do mesmo tipo, unidas por `\n`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub kind: Kind,
     pub text: String,

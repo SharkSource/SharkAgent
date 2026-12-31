@@ -3,8 +3,8 @@
 use super::*;
 use crate::action::Stage;
 use crate::protocol::{
-    AgentItem, Always, Answer, Brought, Call, CommandItem, Display, LibraryChange, ModelItem, Origin, PLAN,
-    Place, QUESTIONS, ServerChange, Task, TaskStage, Terms, Tune,
+    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, LibraryChange, ModelItem,
+    Origin, PLAN, Place, QUESTIONS, ServerChange, Task, TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -68,6 +68,7 @@ fn first_message_starts_a_session_and_is_sent_after_it() {
         mode: Mode::Manual,
         style: None,
         fast: false,
+        apart: false,
     };
     assert_eq!(state.send(), [start]);
     assert!(!state.can_send(), "não inicia duas vezes");
@@ -599,8 +600,8 @@ fn a_slash_at_the_start_lists_the_commands() {
     state.set_draft("/co".into());
     let found = choices(&state);
     assert_eq!(
-        &found[..3],
-        ["/config", "/compact", "/cotar"],
+        &found[..4],
+        ["/config", "/context", "/compact", "/cotar"],
         "os que começam assim"
     );
     assert!(found.contains(&"/kit:compor"));
@@ -888,6 +889,7 @@ fn each_folder_waits_for_its_own_answer() {
             folder: folder.into(),
             brings: vec![Brought::default()],
             trusted,
+            git: false,
         },
     };
     let here = state.work_dir.clone();
@@ -1518,6 +1520,7 @@ fn messages_wait_until_the_claude_reads_them() {
     state.event(read(&first));
     assert_eq!(queue(&state), ["dois", "três"]);
     let user = |text: &str| Entry::User {
+        id: first.clone(),
         text: text.into(),
         files: Vec::new(),
     };
@@ -1722,6 +1725,7 @@ fn each_conversation_has_its_display() {
 fn the_answer_ends_with_what_was_made_for_it() {
     let mut state = started();
     let asked = |text: &str| Entry::User {
+        id: String::new(),
         text: text.into(),
         files: Vec::new(),
     };
@@ -1743,4 +1747,314 @@ fn the_answer_ends_with_what_was_made_for_it() {
     current.entries.push(Entry::Agent("pronto".into()));
     let last = current.entries.len() - 1;
     assert_eq!(current.made(last), [r"C:\loja\foto.jpg", r"C:\loja\vendas.html"]);
+}
+
+/// Uma edição pronta, com a resposta que o Claude Code dá.
+fn edited(state: &mut State, id: &str, name: &str, input: Value, output: &str) {
+    state.event(tool(id, name, input));
+    state.event(Event::ToolResult {
+        session_id: "s".into(),
+        id: id.into(),
+        output: output.into(),
+        failed: false,
+    });
+}
+
+/// Uma conversa que criou `novo.txt` e editou `a.txt`, com a resposta já dada.
+fn with_changes() -> (State, String) {
+    let mut state = started();
+    let created = json!({ "file_path": r"C:\proj\src\novo.txt", "content": "um\ndois" });
+    edited(
+        &mut state,
+        "1",
+        "Write",
+        created,
+        "File created successfully at: x",
+    );
+    let edit =
+        |old: &str, new: &str| json!({ "file_path": r"C:\proj\a.txt", "old_string": old, "new_string": new });
+    edited(
+        &mut state,
+        "2",
+        "Edit",
+        edit("x", "y\nz"),
+        "The file has been updated",
+    );
+    edited(
+        &mut state,
+        "3",
+        "Edit",
+        edit("z", "w"),
+        "The file has been updated",
+    );
+    state.event(delta("pronto"));
+    state.event(end(true));
+    let id = match &state.current().unwrap().entries[0] {
+        Entry::User { id, .. } => id.clone(),
+        other => panic!("{other:?}"),
+    };
+    (state, id)
+}
+
+fn changed(state: &State) -> Vec<(&str, bool, usize, usize)> {
+    let changes = state.current().unwrap().changes.iter();
+    changes
+        .map(|file| (&*file.path, file.is_new, file.added, file.removed))
+        .collect()
+}
+
+#[test]
+fn a_conversation_adds_up_what_it_changed() {
+    let (mut state, _) = with_changes();
+    let both = [("a.txt", false, 3, 2), ("src/novo.txt", true, 2, 0)];
+    assert_eq!(changed(&state), both);
+    // O que falhou, o que foi negado e o que só foi lido não mudam nada.
+    let edit = json!({ "file_path": r"C:\proj\b.txt", "old_string": "x", "new_string": "y" });
+    state.event(tool("4", "Edit", edit.clone()));
+    state.event(Event::ToolResult {
+        session_id: "s".into(),
+        id: "4".into(),
+        output: "não achei".into(),
+        failed: true,
+    });
+    edited(&mut state, "5", "Read", json!({ "file_path": "c.txt" }), "texto");
+    assert_eq!(changed(&state), both);
+    // O de um subagente também conta.
+    state.event(tool("6", "Agent", json!({ "description": "x" })));
+    state.event(Event::Inside {
+        session_id: "s".into(),
+        call: "6".into(),
+        entry: HistoryEntry::Tool(Call {
+            id: "7".into(),
+            name: "Edit".into(),
+            input: edit,
+            output: "feito".into(),
+            ..Call::default()
+        }),
+    });
+    assert_eq!(changed(&state).len(), 3);
+}
+
+fn back(state: &State) -> &Back {
+    match &state.dialog {
+        Some(Dialog::Back(back)) => back,
+        _ => panic!("a janela não está aberta"),
+    }
+}
+
+fn found(id: &str, count: usize, changed: bool) -> Event {
+    let files = [r"C:\proj\src\novo.txt", r"C:\proj\a.txt", r"D:\fora.txt"];
+    Event::Back {
+        session_id: "s".into(),
+        id: id.into(),
+        files: Ok(BackFiles {
+            files: files[..count].iter().map(|file| (*file).into()).collect(),
+            added: 1,
+            removed: 4,
+            left: 0,
+        }),
+        changed,
+    }
+}
+
+#[test]
+fn going_back_shows_everything_before_and_starts_with_no_choice() {
+    let (mut state, id) = with_changes();
+    assert_eq!(state.ask_back(&id).len(), 1);
+    assert_eq!(
+        (back(&state).said.as_str(), back(&state).leaving),
+        ("olá mundo", 2)
+    );
+    // Antes de se saber o que muda, só dá para voltar a conversa.
+    let can = |state: &State| back(state).rows().map(|(.., can)| can);
+    assert_eq!(can(&state), [false, false, true]);
+    state.event(found("outra", 1, false));
+    assert_eq!(can(&state), [false, false, true], "a resposta de outra pergunta");
+    state.event(found(&id, 2, false));
+    assert_eq!(can(&state), [true, true, true]);
+    let rows = back(&state).rows();
+    assert_eq!(rows[0].2, "2 arquivos mudam (+1 \u{2212}4), e 2 mensagens saem");
+    let names = [("src/novo.txt".to_owned(), true), ("a.txt".to_owned(), false)];
+    assert_eq!(back(&state).names(), names);
+    assert!(!back(&state).can_go(), "nada vem escolhido");
+
+    state.choose_back(Part::Files);
+    assert!(back(&state).can_go());
+    let Some(Dialog::Back(chosen)) = state.dialog.take() else {
+        panic!()
+    };
+    let [
+        Command::GoBack {
+            files: Some(files),
+            talk: false,
+            ..
+        },
+    ] = &chosen.go()[..]
+    else {
+        panic!("só os arquivos")
+    };
+    assert_eq!(files.files.len(), 2);
+
+    // Mudaram enquanto isso: pergunta-se de novo, sem escolha.
+    state.event(found(&id, 1, true));
+    assert!(back(&state).changed && !back(&state).can_go());
+    state.choose_back(Part::Talk);
+    let Some(Dialog::Back(chosen)) = state.dialog.take() else {
+        panic!()
+    };
+    assert!(matches!(
+        &chosen.go()[..],
+        [Command::GoBack {
+            files: None,
+            talk: true,
+            ..
+        }]
+    ));
+
+    // Durante uma resposta, não.
+    state.set_draft("mais".into());
+    state.send();
+    assert!(state.ask_back(&id).is_empty() && state.dialog.is_none());
+}
+
+#[test]
+fn the_message_returns_to_the_box() {
+    let (mut state, id) = with_changes();
+    state.set_draft("rascunho".into());
+    let went = |talk, whole| Event::WentBack {
+        session_id: "s".into(),
+        id: id.clone(),
+        files: true,
+        talk,
+        whole,
+    };
+    let read = |commands: &Commands| {
+        let mut commands = commands.iter();
+        commands.any(|command| matches!(command, Command::OpenConversation { .. }))
+    };
+    let sent = state.event(went(false, false));
+    assert!(read(&sent) && state.composing().text == "rascunho");
+    let sent = state.event(went(true, false));
+    assert!(read(&sent));
+    assert_eq!(state.composing().text, "olá\nmundo\n\nrascunho");
+    // A releitura troca o que está na tela, e o rascunho fica.
+    state.event(Event::History {
+        item: item("s", r"C:\proj"),
+        busy: false,
+        entries: Vec::new(),
+        status: Status::default(),
+    });
+    assert!(state.current().unwrap().entries.is_empty() && changed(&state).is_empty());
+    assert!(state.composing().text.starts_with("olá"));
+
+    // A primeira mensagem: começa outra conversa, na mesma pasta.
+    let (mut state, id) = with_changes();
+    state.event(Event::WentBack {
+        session_id: "s".into(),
+        id,
+        files: false,
+        talk: true,
+        whole: true,
+    });
+    assert_eq!(
+        (&state.page, state.draft.text.as_str()),
+        (&Page::New, "olá\nmundo")
+    );
+}
+
+fn repository(folder: &str) -> Event {
+    Event::Folder {
+        trust: FolderTrust {
+            folder: folder.into(),
+            brings: Vec::new(),
+            trusted: Some(true),
+            git: true,
+        },
+    }
+}
+
+#[test]
+fn the_changes_tab_asks_the_git_only_when_seen() {
+    let (mut state, _) = with_changes();
+    assert!(state.view_changes().is_empty(), "as da conversa já se sabem");
+    assert!(
+        state.choose_changes(true).is_empty(),
+        "sem git, não há o que perguntar"
+    );
+    state.event(repository(r"C:\proj"));
+    let list = Command::ListChanges {
+        work_dir: r"C:\proj".into(),
+    };
+    assert_eq!(state.choose_changes(true), std::slice::from_ref(&list));
+    assert!(state.folder_changes().is_none());
+    state.event(Event::Changes {
+        work_dir: r"C:\outra".into(),
+        files: Ok(Vec::new()),
+    });
+    assert!(state.folder_changes().is_none(), "de outra pasta");
+    state.event(Event::Changes {
+        work_dir: r"C:\proj".into(),
+        files: Ok(Vec::new()),
+    });
+    assert!(state.folder_changes().is_some());
+    // Depois de uma resposta, a lista é renovada; escondida, não.
+    assert_eq!(state.event(end(true)), [list]);
+    state.toggle_viewer();
+    assert!(state.event(end(true)).is_empty());
+    assert!(!state.tabs().any(|tab| tab.loading), "não é uma página");
+}
+
+#[test]
+fn the_context_is_asked_with_the_limits() {
+    let mut state = started();
+    state.event(end(true));
+    let asks = |commands: &Commands| {
+        let mut commands = commands.iter();
+        commands.any(|command| matches!(command, Command::CheckContext { .. }))
+    };
+    assert!(asks(&state.view_limits()));
+    state.event(Event::Context {
+        session_id: "s".into(),
+        context: Err("x".into()),
+    });
+    assert!(state.current().unwrap().context.is_some());
+    state.set_draft("/context".into());
+    assert!(asks(&state.send()));
+    assert!(matches!(state.dialog, Some(Dialog::Context)) && state.composing().text.is_empty());
+    let sent = state.compact();
+    assert!(matches!(&sent[..], [Command::UserMessage { text, .. }] if text == "/compact"));
+    state.new_conversation(None);
+    assert!(!asks(&state.view_limits()));
+}
+
+#[test]
+fn a_separate_copy_belongs_to_its_project() {
+    let mut state = ready();
+    state.set_apart(true);
+    assert!(!state.starts_apart(), "sem git, não dá");
+    state.event(repository(r"C:\proj"));
+    assert!(state.starts_apart());
+    state.set_draft("oi".into());
+    let sent = state.send();
+    assert!(matches!(&sent[..], [Command::StartSession { apart: true, .. }]));
+    state.event(Event::Copied {
+        folder: r"D:\copias\proj-1".into(),
+    });
+    state.event(Event::Session {
+        session_id: "s".into(),
+        model: "m1".into(),
+    });
+    let item = state.current().unwrap().item.clone();
+    assert_eq!(
+        (&*item.work_dir, item.project()),
+        (r"D:\copias\proj-1", r"C:\proj")
+    );
+    assert_eq!(state.folder_label(&item.work_dir), "proj, cópia separada");
+    state.event(Event::Conversations { items: vec![item] });
+    let projects = state.projects();
+    assert_eq!((projects.len(), &*projects[0].work_dir), (1, r"C:\proj"));
+    // A próxima começa no projeto, e não na cópia.
+    state.new_conversation(None);
+    assert_eq!(state.work_dir, r"C:\proj");
+    assert!(!state.starts_apart(), "vale só para uma");
 }

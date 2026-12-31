@@ -13,7 +13,7 @@ Fluent Design do Windows 11, com o layout que o app já tem: lateral recolhível
 - Sem botão de enviar. O de parar aparece durante a resposta.
 - Modelo e esforço em um só controle, com o nome verdadeiro do modelo.
 - "Limites" só abre no clique, sem porcentagem no botão.
-- O uso do contexto não aparece na faixa. Só no painel Contexto, quando pedido.
+- O uso do contexto não aparece na faixa. Só dentro de **Limites**, quando pedido.
 - Conversa nova sem sugestões de tarefas.
 - Menus da faixa abrem para baixo, sem cobrir o campo.
 - Botão da lateral à direita do campo de busca.

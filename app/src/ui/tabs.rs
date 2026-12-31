@@ -120,6 +120,7 @@ fn tab(viewer: &Viewer, look: TabLook, palette: &Palette, context: &ViewContext<
         let glyph = match &viewer.shown {
             Shown::Browser { .. } => glyph::AGENT,
             Shown::Site(_) => glyph::WEB,
+            Shown::Changes => glyph::CHANGES,
             _ => glyph::READ,
         };
         icon(glyph, palette.secondary).into()

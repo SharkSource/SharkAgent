@@ -17,10 +17,10 @@ use super::log::log;
 use super::sessions::{COMPACTED, is_interrupted, output};
 use super::trust;
 use crate::protocol::{
-    self, AgentItem, Answer, Call, Catalog, CommandItem, HistoryEntry, Limit, Mode, ModelItem, Origin,
-    PageReply, Place, RETRYING, Status, Task, TaskStage, Tune,
+    self, AgentItem, Answer, BackFiles, Call, Catalog, CommandItem, Context as Usage, HistoryEntry, Limit,
+    Mode, ModelItem, Origin, PageReply, Place, RETRYING, Status, Task, TaskStage, Tune,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,8 @@ pub struct SessionConfig {
     pub session_id: String,
     /// O Claude Code já conhece a conversa.
     pub resume: bool,
+    /// A última mensagem que vale, se o usuário voltou a conversa.
+    pub at: Option<String>,
     /// O último conhecido; o esforço e o modo são os que a conversa deve usar.
     pub status: Status,
     pub paths: Paths,
@@ -206,6 +208,11 @@ impl Claude {
             options["allowDangerouslySkipPermissions"] = true.into();
         }
         options[if config.resume { "resume" } else { "sessionId" }] = config.session_id.as_str().into();
+        if let Some(at) = &config.at {
+            options["resumeSessionAt"] = at.as_str().into();
+        }
+        // Guarda os arquivos como estavam antes de cada mensagem, para dar para voltar.
+        options["enableFileCheckpointing"] = true.into();
         options["systemPrompt"] = json!({
             "type": "preset",
             "preset": "claude_code",
@@ -880,6 +887,56 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 
+/// O que ocupa o contexto. Um nome novo aparece como o Claude Code o dá.
+fn read_context(usage: &Value) -> Usage {
+    let number = |value: &Value| value.as_f64().unwrap_or_default() as u64;
+    let rows = usage["categories"].as_array().into_iter().flatten();
+    let rows = rows.filter(|row| row["kind"] == "used" && number(&row["tokens"]) > 0);
+    let mut parts: Vec<_> = rows
+        .map(|row| {
+            let name = match row["id"].as_str().unwrap_or_default() {
+                "system_prompt" => "Instruções do Claude Code",
+                "system_tools" => "Ferramentas",
+                "mcp_tools" => "Ferramentas dos servidores MCP",
+                "mcp_instructions" => "Instruções dos servidores MCP",
+                "custom_agents" => "Agentes",
+                "memory_files" => "Arquivos de memória",
+                "skills" => "Skills",
+                "messages" => "Mensagens",
+                _ => row["name"].as_str().unwrap_or("Outros"),
+            };
+            (name.to_owned(), number(&row["tokens"]))
+        })
+        .collect();
+    parts.sort_by_key(|(_, tokens)| std::cmp::Reverse(*tokens));
+    let compacts = usage["isAutoCompactEnabled"] == true;
+    Usage {
+        parts,
+        used: number(&usage["totalTokens"]),
+        most: number(&usage["maxTokens"]),
+        compacts_at: usage["autoCompactThreshold"]
+            .as_f64()
+            .filter(|_| compacts)
+            .map(|at| at as u64),
+    }
+}
+
+/// O que muda nos arquivos, ou por que não dá para voltar.
+fn read_back(answer: &Value) -> Result<BackFiles> {
+    if answer["canRewind"] != true {
+        log(format!("voltar a um ponto: {}", answer["error"]));
+        bail!("o Claude Code não tem os arquivos deste ponto guardados");
+    }
+    let number = |field: &str| answer[field].as_u64().unwrap_or_default() as usize;
+    let files = answer["filesChanged"].as_array().into_iter().flatten();
+    Ok(BackFiles {
+        files: files.filter_map(|file| Some(file.as_str()?.to_owned())).collect(),
+        added: number("insertions"),
+        removed: number("deletions"),
+        left: number("skippedForFailedBackup"),
+    })
+}
+
 fn read_limits(usage: &Value) -> Vec<Limit> {
     let limits = [("five_hour", "5 horas"), ("seven_day", "Semanal")];
     let limits = limits.into_iter().filter_map(|(id, name)| {
@@ -1114,6 +1171,29 @@ impl Claude {
     /// Se o Claude já a tiver lido, nada acontece.
     pub fn withdraw(&self, id: &str) {
         self.chat.tell("withdraw", json!([id]));
+    }
+
+    pub async fn context(&self) -> Result<Usage> {
+        let asking = self.chat.call("context", json!([]));
+        let answer = tokio::time::timeout(CONSULT_TIMEOUT, asking).await;
+        Ok(read_context(&answer.context("o Claude Code não respondeu")??))
+    }
+
+    /// O que mudaria nos arquivos ao voltar para antes da mensagem.
+    pub async fn look_back(&self, message: &str) -> Result<BackFiles> {
+        read_back(&self.rewind(message, true).await?)
+    }
+
+    pub async fn go_back(&self, message: &str) -> Result<()> {
+        read_back(&self.rewind(message, false).await?).map(|_| ())
+    }
+
+    async fn rewind(&self, message: &str, only_look: bool) -> Result<Value> {
+        let asking = self
+            .chat
+            .call("rewind", json!([message, { "dryRun": only_look }]));
+        let answer = tokio::time::timeout(CONSULT_TIMEOUT, asking).await;
+        answer.context("o Claude Code não respondeu")?
     }
 
     pub fn stop_task(&self, id: &str) {

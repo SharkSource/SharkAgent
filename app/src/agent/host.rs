@@ -8,16 +8,16 @@ use super::config::{self, Paths};
 use super::events::{AgentEvent, Cancel, Request, now, uuid};
 use super::log::log;
 use super::secrets::redact_event;
-use super::sessions::{self, Mark, Sessions, title_from};
+use super::sessions::{self, Copy, Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
-use super::{attach, collection, export, files, incoming, library, mcp, servers, terminal, trust};
+use super::{attach, collection, export, files, git, incoming, library, mcp, servers, terminal, trust};
 use crate::protocol::{
-    Answers, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, Queued, ReviewItem,
-    Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
+    Answers, BackFiles, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, Queued,
+    ReviewItem, Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -310,6 +310,9 @@ pub async fn serve(
                     outlet.clone(),
                 ));
             }
+            Some(Command::ListChanges { work_dir }) => {
+                tokio::spawn(list_changes(paths.clone(), work_dir, outlet.clone()));
+            }
             Some(Command::ListFiles { work_dir }) => {
                 let outlet = outlet.clone();
                 tokio::spawn(async move {
@@ -424,6 +427,19 @@ fn list_library(paths: &Paths, work_dir: &str, outlet: &Outlet) {
 fn show_folder(paths: &Paths, work_dir: &str, outlet: &Outlet) {
     let trust = trust::check(paths, Path::new(work_dir));
     outlet.send(Event::Folder { trust });
+}
+
+async fn list_changes(paths: Paths, work_dir: String, outlet: Outlet) {
+    let list = async {
+        let folder = Path::new(&work_dir);
+        ensure!(
+            trust::is_trusted(&paths, folder),
+            "o app só usa o git de uma pasta em que você confia"
+        );
+        git::changes(folder).await
+    };
+    let files = list.await.map_err(|error| format!("{error:#}"));
+    outlet.send(Event::Changes { work_dir, files });
 }
 
 /// Avisa quando uma conversa é aberta ou fechada em um terminal.
@@ -587,9 +603,30 @@ impl Host {
                 mode,
                 style,
                 fast,
+                apart,
             } => {
+                let session_id = uuid();
+                let (work_dir, copy_of) = if apart {
+                    match self.copy(&work_dir, &session_id).await {
+                        Ok(copy) => {
+                            let folder = copy.clone();
+                            self.outlet.send(Event::Copied { folder });
+                            (copy, work_dir)
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            self.outlet.send(Event::StartFailed { message });
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    // Uma pasta que já é a cópia de outra conversa continua sendo uma.
+                    let of = self.sessions.copied_from(&work_dir);
+                    (work_dir, of.unwrap_or_default())
+                };
                 let item = ConversationItem {
-                    session_id: uuid(),
+                    session_id,
+                    copy_of,
                     provider: CLAUDE.into(),
                     model,
                     work_dir,
@@ -649,9 +686,44 @@ impl Host {
             Command::ForkConversation { session_id } => {
                 let busy = find(&self.live, &session_id).is_some_and(|session| session.busy());
                 ensure!(!busy, "espere a resposta terminar para ramificar a conversa");
-                let copy = self.sessions.fork(&session_id).await?;
+                let copy = self.sessions.fork(&session_id, "cópia").await?;
                 self.refresh().await?;
                 self.outlet.send(Event::Forked { session_id: copy });
+                Ok(())
+            }
+            Command::LookBack { session_id, id } => {
+                let files = match self.wake(&session_id).await {
+                    Ok(session) => session.agent().look_back(&id).await,
+                    Err(error) => Err(error),
+                };
+                self.outlet.send(Event::Back {
+                    session_id,
+                    id,
+                    files: files.map_err(|error| format!("{error:#}")),
+                    changed: false,
+                });
+                Ok(())
+            }
+            Command::GoBack {
+                session_id,
+                id,
+                files,
+                talk,
+            } => self.go_back(session_id, id, files, talk).await,
+            Command::CheckContext { session_id } => {
+                let session = self.wake(&session_id).await;
+                let outlet = self.outlet.clone();
+                // Fora da fila: conta tudo de novo, e pode demorar.
+                tokio::spawn(async move {
+                    let context = match session {
+                        Ok(session) => session.agent().context().await,
+                        Err(error) => Err(error),
+                    };
+                    outlet.send(Event::Context {
+                        session_id,
+                        context: context.map_err(|error| format!("{error:#}")),
+                    });
+                });
                 Ok(())
             }
             Command::OpenTerminal { session_id } => self.open_terminal(&session_id).await,
@@ -696,12 +768,120 @@ impl Host {
             | Command::CheckLimits
             | Command::ListCatalog { .. }
             | Command::ListFiles { .. }
+            | Command::ListChanges { .. }
             | Command::PermissionResponse { .. }
             | Command::UserMessage { .. }
             | Command::PageReply { .. }
             | Command::HoldPage { .. }
             | Command::Interrupt { .. } => unreachable!("atendidos fora da fila"),
         }
+    }
+
+    /// Uma cópia do projeto só para a conversa. Devolve a pasta em que ela trabalha.
+    async fn copy(&self, work_dir: &str, session_id: &str) -> Result<String> {
+        let folder = Path::new(work_dir);
+        ensure!(
+            trust::is_trusted(&self.paths, folder),
+            "o app só usa o git de uma pasta em que você confia"
+        );
+        let copy = git::copy(folder, &self.paths.copies, session_id).await?;
+        trust::follow(&self.paths, &copy, folder)?;
+        Ok(copy.to_string_lossy().into_owned())
+    }
+
+    /// A conversa com um agente, aberto agora se preciso, para lhe perguntar algo.
+    async fn wake(&mut self, id: &str) -> Result<Arc<Session>> {
+        ensure!(!self.is_outside(id), "esta conversa está aberta no terminal");
+        if let Some(session) = find(&self.live, id).filter(|session| session.agent().is_alive()) {
+            return Ok(session);
+        }
+        let conversation = self.find(id).await?;
+        ensure!(
+            conversation.session().is_some(),
+            "o Claude Code ainda não conhece esta conversa"
+        );
+        self.connect(conversation).await
+    }
+
+    /// Volta para antes de uma mensagem. Primeiro se confere e se copia tudo; só depois algo muda.
+    async fn go_back(
+        &mut self,
+        session_id: String,
+        id: String,
+        files: Option<BackFiles>,
+        talk: bool,
+    ) -> Result<()> {
+        let session = self.wake(&session_id).await?;
+        ensure!(
+            !session.is_needed(),
+            "espere a resposta e as tarefas terminarem para voltar a este ponto"
+        );
+        if let Some(shown) = &files {
+            let now = session.agent().look_back(&id).await?;
+            if now != *shown {
+                self.outlet.send(Event::Back {
+                    session_id,
+                    id,
+                    files: Ok(now),
+                    changed: true,
+                });
+                return Ok(());
+            }
+        }
+        let cut = if talk {
+            self.sessions.cut_before(&session_id, &id).await?
+        } else {
+            None
+        };
+        let whole = talk && cut.is_none();
+        const BEFORE: &str = "antes de voltar";
+        let copy = match &cut {
+            Some(_) => {
+                let copy = self.sessions.fork(&session_id, BEFORE).await?;
+                self.sessions.archive(&copy, true).await?;
+                Some(copy)
+            }
+            None => None,
+        };
+        if files.is_some()
+            && let Err(error) = session.agent().go_back(&id).await
+        {
+            if let Some(copy) = copy {
+                self.sessions.refresh().await?;
+                self.sessions.remove(&copy).await?;
+            }
+            return Err(error);
+        }
+        if let Some(cut) = cut {
+            self.sessions.change(&session_id, |mark| mark.cut = Some(cut))?;
+            // O agente aberto ainda lembra de tudo; a próxima mensagem abre outro.
+            self.close(&session_id).await;
+        } else if whole {
+            self.close(&session_id).await;
+            let title = self.sessions.item(&session_id).map(|item| item.title);
+            let title = format!("{} ({BEFORE})", title.unwrap_or_default());
+            self.sessions.rename(&session_id, &title).await?;
+            self.sessions.archive(&session_id, true).await?;
+        } else {
+            let undone = {
+                let entries = &mut session.conversation().entries;
+                let from = entries
+                    .iter()
+                    .position(|entry| matches!(entry, HistoryEntry::User { id: other, .. } if *other == id));
+                let from = from.unwrap_or(entries.len());
+                sessions::undo(&mut entries[from..], &|call| !call.denied)
+            };
+            self.sessions
+                .change(&session_id, |mark| mark.undone.extend(undone))?;
+        }
+        self.outlet.send(Event::WentBack {
+            session_id,
+            id,
+            files: files.is_some(),
+            talk,
+            whole,
+        });
+        self.refresh().await
     }
 
     async fn change_library(
@@ -827,7 +1007,14 @@ impl Host {
                 self.store.remove(&item.session_id)?;
             }
         }
+        let copy = self.sessions.mark(id).copy;
         let removed = self.sessions.remove(id).await;
+        if let Some(copy) = copy.filter(|copy| removed.is_ok() && !self.sessions.uses(copy)) {
+            let gone = git::discard(Path::new(&copy.folder), Path::new(&copy.of)).await;
+            if !gone.unwrap_or(false) {
+                self.outlet.send(Event::CopyKept { folder: copy.folder });
+            }
+        }
         self.refresh().await?;
         removed
     }
@@ -837,6 +1024,10 @@ impl Host {
         ensure!(
             !needed,
             "espere a resposta e as tarefas terminarem para abrir no terminal"
+        );
+        ensure!(
+            self.sessions.mark(id).cut.is_none(),
+            "você voltou esta conversa, e o terminal ainda a mostraria inteira; envie uma mensagem aqui antes"
         );
         self.close(id).await;
         self.sessions.refresh().await?;
@@ -1005,11 +1196,19 @@ impl Host {
             (conversation.item.model.clone(), conversation.status.clone())
         };
         let new = !self.sessions.has(&session_id);
+        let copy = {
+            let item = &session.conversation().item;
+            (!item.copy_of.is_empty()).then(|| Copy {
+                folder: item.work_dir.clone(),
+                of: item.copy_of.clone(),
+            })
+        };
         let marked = self.sessions.change(&session_id, |mark| {
             mark.used = true;
             if new {
                 (mark.model, mark.effort) = (model, status.effort);
                 (mark.style, mark.fast) = (status.style, status.fast);
+                mark.copy = copy;
             }
         });
         session.agent().send(id, text, attachments);
@@ -1070,7 +1269,7 @@ impl Host {
                         let begun = session.agent().has_begun();
                         let mut conversation = session.conversation().clone();
                         if begun {
-                            conversation.state = resumable(&message.session_id);
+                            conversation.state = self.sessions.resume(&message.session_id).await?;
                         }
                         conversation
                     }
@@ -1124,6 +1323,7 @@ impl Host {
             work_dir: work_dir(&item)?,
             session_id: item.session_id.clone(),
             resume,
+            at: conversation.state["at"].as_str().map(str::to_owned),
             status: conversation.status.clone(),
             paths: self.paths.clone(),
         };
@@ -1166,6 +1366,8 @@ impl Host {
         };
         // Um plano aprovado, por exemplo, muda o modo sem passar por `SetMode`.
         self.keep_mode(&id, mode)?;
+        // Se a conversa seguiu depois de um corte, ele é esquecido.
+        self.sessions.resume(&id).await?;
         let unneeded = id != self.active || session.stale.load(SeqCst);
         if (unneeded || self.is_outside(&id)) && !session.is_needed() {
             self.close(&id).await;
@@ -1217,19 +1419,14 @@ fn work_dir(item: &ConversationItem) -> Result<PathBuf> {
     Ok(folder)
 }
 
-/// O estado de uma conversa que o Claude Code já guarda.
-fn resumable(id: &str) -> Value {
-    json!({ "sessionId": id })
-}
-
 /// Acrescenta o que o usuário disse.
 fn ask(conversation: &mut Conversation, message: Queued) {
-    let Queued { text, files, .. } = message;
+    let Queued { id, text, files } = message;
     if conversation.item.title.is_empty() {
         conversation.item.title = title_from(&text, &files);
     }
     conversation.item.updated_at = now();
-    conversation.entries.push(HistoryEntry::User { text, files });
+    conversation.entries.push(HistoryEntry::User { id, text, files });
 }
 
 /// Registra na conversa e repassa à interface.

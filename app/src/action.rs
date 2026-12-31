@@ -29,6 +29,8 @@ pub enum Stage {
     Denied,
     /// Tentou e não conseguiu, ou parou no meio.
     Failed,
+    /// O usuário voltou os arquivos a antes dela.
+    Undone,
 }
 
 // `Eq` permite a um `Rc` comparar só o endereço, sem percorrer a alteração.

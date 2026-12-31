@@ -101,6 +101,8 @@ Regras para todas as etapas:
 - **Depende de:** etapa 6.
 - **Conferir:** alterar três arquivos, voltar e comparar com o git. Repetir em uma pasta sem git. Criar uma conversa em cópia separada.
 - **Pronto:** os números mostrados antes de voltar são os que mudam de fato.
+- **Escolhas (30/12/2026):** alterações em uma aba do painel ao lado; volta em uma janela com tudo, sem nada escolhido; cópia arquivada de como a conversa estava; contexto dentro de **Limites**.
+- **Situação:** construída em 30/12/2026. Conferido com o Claude Code de verdade: alterar, ver os números e voltar, com e sem git; quatro turnos cortados de uma vez, com o Claude lembrando só do que ficou; e a medida do contexto. **Falta conferir na janela**, nos dois temas.
 
 ## Etapa 8 — Extensões
 

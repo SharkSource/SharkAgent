@@ -7,9 +7,9 @@
 | **Primeiro uso** | Página | F2, F21, F22 | Nova |
 | **Início** | Página | F6, F7, F16, F17, F23 | Muda |
 | **Conversa** | Página | F1, F3, F4, F5, F6, F7, F10, F17, F18, F19 | Muda |
-| **Alterações** | Painel à direita da Conversa | F9 | Nova |
+| **Alterações** | Aba do painel à direita da Conversa | F9 | Nova |
 | **Tarefas** | Lista que se abre do botão no alto da Conversa | F12 | Nova |
-| **Contexto** | Painel à direita da Conversa | F11 | Nova |
+| **Contexto** | Dentro de **Limites**, na Conversa; o `/context` o abre em uma janela | F11 | Nova |
 | **Visor** | Painel à direita da Conversa, com botão de ocupar a janela | F24 | Nova |
 | **Procurar** | Página | F8 | Muda |
 | **Projetos** | Página | F8 | Igual |
@@ -80,7 +80,8 @@ Uma lista de verificação, que some quando tudo está certo:
 | `Shift+Tab` | Passa ao próximo modo de permissão |
 | `Ctrl+O` | Passa ao próximo modo de exibição |
 | Clique em uma ação | Abre os detalhes: comando, saída, linhas alteradas |
-| Menu de uma mensagem sua | Copiar, **Voltar até aqui**, **Ramificar daqui** |
+| **Voltar até aqui**, embaixo de uma mensagem sua | Abre a janela da volta. Só aparece com a conversa parada |
+| Botão das alterações, no alto da conversa | Abre a aba **Alterações** |
 | Menu da conversa | Renomear, fixar, seção, projeto, **Ramificar**, **Abrir no terminal**, exportar, arquivar, apagar |
 
 ### Pedido de permissão
@@ -124,7 +125,7 @@ No Visor, uma faixa sob o endereço: "O Claude está usando esta página" e **As
 
 ### Voltar até aqui
 
-Uma janela com o número de arquivos e linhas afetados. Opções: **Arquivos e conversa**, **Só a conversa**, **Só os arquivos**. Alterações feitas por comandos do terminal não são desfeitas, e a janela diz isso.
+Uma janela com o número de arquivos e linhas afetados e o nome de cada um. Opções, sem nenhuma escolhida: **Arquivos e conversa**, **Só os arquivos**, **Só a conversa**. Ao voltar a conversa, a mensagem vai para a caixa, e uma cópia de como ela estava fica entre as arquivadas. Se os arquivos mudarem com a janela aberta, nada volta, e ela mostra os números novos. Alterações feitas por comandos do terminal não são desfeitas, e a janela diz isso.
 
 ## Estados
 

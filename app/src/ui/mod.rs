@@ -3,6 +3,7 @@
 
 mod adding;
 mod answer;
+mod changes;
 mod chat;
 mod decision;
 mod files;
@@ -194,6 +195,8 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::DeleteProject { folder, .. } => return state.delete_project(&folder),
         Dialog::Rename { target, title } => return state.rename(target, &title),
         Dialog::Section { target, name } => return state.add_section(target, &name),
+        Dialog::Back(back) => return back.go(),
+        Dialog::Context => return state.compact(),
         Dialog::Key(key) => config::save_key(&path, Some(&key)),
         Dialog::RemoveKey => config::save_key(&path, None),
         Dialog::Import(form) => return state.change_library(form.change()),
@@ -439,6 +442,13 @@ impl Component for Chat {
             Message::SetServer(name, on) => state.set_server(name, on),
             Message::Select(model) => state.select(model),
             Message::ViewLimits => state.view_limits(),
+            Message::ViewChanges => state.view_changes(),
+            Message::ChangesOf(whole) => state.choose_changes(whole),
+            Message::AskBack(id) => state.ask_back(&id),
+            Message::Compact => {
+                crate::menus::close_panel();
+                state.compact()
+            }
             Message::Tick => {
                 self.clock = Some(context.set_timeout(MINUTE, Message::Tick));
                 Vec::new()
@@ -769,7 +779,7 @@ impl Component for Chat {
                 // Por cima do corpo: assim ele muda de tamanho sem recomeçar o vídeo.
                 .chain(viewer.map(|viewer| keyed("viewer", viewer))),
             )
-            .content_dialog(settings::dialog(state.dialog.as_ref(), palette, context))
+            .content_dialog(settings::dialog(state, palette, context))
     }
 }
 

@@ -30,7 +30,7 @@ pub fn search(state: &State, field: Border, palette: &Palette, context: &ViewCon
             palette,
             glyph::CHAT,
             line(&item.title, BODY, palette.primary),
-            &state.project_name(&item.work_dir),
+            &state.folder_label(&item.work_dir),
             &ago(item.updated_at),
         );
         let open = context.message(Message::Open(Page::Conversation(item.session_id.clone())));

@@ -1,6 +1,7 @@
 //! Mensagens entre a interface e o agente, trocadas por canais. Os eventos são
 //! serializáveis para que nenhum saia com uma chave; veja `agent::secrets`.
 
+use crate::diff::Block;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -64,6 +65,8 @@ pub enum Command {
         /// Estilo de resposta; sem ele, o do Claude Code.
         style: Option<String>,
         fast: bool,
+        /// Em uma cópia do projeto, feita pelo git só para ela.
+        apart: bool,
     },
     SetMode {
         session_id: String,
@@ -97,6 +100,29 @@ pub enum Command {
     /// Copia a conversa em uma nova; a resposta é `Event::Forked`.
     ForkConversation {
         session_id: String,
+    },
+    /// Pergunta o que mudaria nos arquivos ao voltar para antes de uma mensagem; a resposta é
+    /// `Event::Back`.
+    LookBack {
+        session_id: String,
+        /// O UUID da mensagem.
+        id: String,
+    },
+    /// Volta para antes da mensagem: os arquivos, a conversa ou os dois.
+    GoBack {
+        session_id: String,
+        id: String,
+        /// O que foi mostrado ao usuário. Se já não for isso, nada muda.
+        files: Option<BackFiles>,
+        talk: bool,
+    },
+    /// Pergunta o que ocupa a memória do modelo nesta conversa.
+    CheckContext {
+        session_id: String,
+    },
+    /// O que mudou na pasta desde o último commit.
+    ListChanges {
+        work_dir: String,
     },
     /// Continua a conversa no Claude Code, em um terminal.
     OpenTerminal {
@@ -165,6 +191,59 @@ pub enum Command {
         call: String,
         helper: String,
     },
+}
+
+/// O que muda nos arquivos ao voltar a um ponto.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackFiles {
+    /// Caminhos completos.
+    pub files: Vec<String>,
+    pub added: usize,
+    pub removed: usize,
+    /// Quantos ficam como estão, porque o Claude Code não guardou uma cópia deles.
+    pub left: usize,
+}
+
+/// O que ocupa a memória do modelo, em tokens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Context {
+    /// O nome, para mostrar, e quanto ocupa; do maior para o menor.
+    pub parts: Vec<(String, u64)>,
+    pub used: u64,
+    pub most: u64,
+    /// Quando o Claude Code resume a conversa sozinho.
+    pub compacts_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    #[default]
+    Edited,
+    New,
+    Deleted,
+}
+
+/// Um arquivo que mudou.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// Dentro da pasta, com "/".
+    pub path: String,
+    pub kind: ChangeKind,
+    pub added: usize,
+    pub removed: usize,
+    pub pieces: Vec<Piece>,
+    /// Não é texto, ou é grande demais: não há linhas a mostrar.
+    pub opaque: bool,
+    /// Há mais linhas do que as que estão aqui.
+    pub cut: bool,
+}
+
+/// Um trecho alterado, com as linhas em volta.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    /// A primeira linha dele no arquivo, se for conhecida.
+    pub line: Option<u32>,
+    pub blocks: Vec<Block>,
 }
 
 /// Como o Claude responde em uma conversa.
@@ -391,6 +470,9 @@ pub struct ConversationItem {
     pub old: bool,
     pub model: String,
     pub work_dir: String,
+    /// O projeto de que `work_dir` é uma cópia separada, se for uma.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copy_of: String,
     pub pinned: bool,
     /// Grupo da lateral, criado pelo usuário.
     #[serde(default)]
@@ -409,6 +491,17 @@ pub struct ConversationItem {
     pub display: Display,
     /// Milissegundos desde 1970.
     pub updated_at: u64,
+}
+
+impl ConversationItem {
+    /// A pasta do projeto, mesmo que a conversa trabalhe em uma cópia dele.
+    pub fn project(&self) -> &str {
+        if self.copy_of.is_empty() {
+            &self.work_dir
+        } else {
+            &self.copy_of
+        }
+    }
 }
 
 /// Quanto o modelo pensa antes de responder, do menor para o maior.
@@ -552,6 +645,9 @@ pub struct Limit {
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum HistoryEntry {
     User {
+        /// O UUID da mensagem no Claude Code; vazio nas conversas das versões 1.x.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
@@ -587,6 +683,9 @@ pub struct Call {
     /// O usuário negou, ou a resposta parou antes de ele permitir: não foi feita.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub denied: bool,
+    /// O usuário voltou os arquivos a antes dela.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
     /// O que ela devolveu, encurtado se for longo.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub output: String,
@@ -598,6 +697,11 @@ pub struct Call {
     /// O subagente, para `Command::ReadHelper`, quando `inside` ainda não foi lido.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub helper: String,
+}
+
+/// As ferramentas que mudam arquivos de um jeito que o Claude Code sabe desfazer.
+pub fn edits_files(tool: &str) -> bool {
+    matches!(tool, "Edit" | "Write" | "NotebookEdit")
 }
 
 /// As ferramentas que abrem um subagente.
@@ -723,6 +827,9 @@ pub struct FolderTrust {
     pub brings: Vec<Brought>,
     /// Resposta do usuário; antes dela, nada disso é usado.
     pub trusted: Option<bool>,
+    /// Está em um repositório git.
+    #[serde(default)]
+    pub git: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -843,6 +950,41 @@ pub enum Event {
     /// Resposta a `Command::ForkConversation`.
     Forked {
         session_id: String,
+    },
+    /// Resposta a `Command::LookBack`, ou o motivo de não dar para voltar os arquivos.
+    Back {
+        session_id: String,
+        id: String,
+        files: Result<BackFiles, String>,
+        /// Resposta a um `Command::GoBack` que não foi feito: o que se mostrou não vale mais.
+        changed: bool,
+    },
+    /// Resposta a `Command::GoBack`.
+    WentBack {
+        session_id: String,
+        id: String,
+        files: bool,
+        talk: bool,
+        /// Era a primeira mensagem: a conversa inteira foi arquivada, e não há onde continuar.
+        whole: bool,
+    },
+    /// Resposta a `Command::CheckContext`.
+    Context {
+        session_id: String,
+        context: Result<Context, String>,
+    },
+    /// Resposta a `Command::ListChanges`.
+    Changes {
+        work_dir: String,
+        files: Result<Vec<FileChange>, String>,
+    },
+    /// A cópia separada em que a conversa que está começando vai trabalhar.
+    Copied {
+        folder: String,
+    },
+    /// A conversa apagada trabalhava em uma cópia separada, que ficou porque há algo nela.
+    CopyKept {
+        folder: String,
     },
     /// Resposta a `Command::ExportConversation`.
     Exported {

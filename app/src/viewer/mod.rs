@@ -67,6 +67,8 @@ pub enum Shown {
         session_id: String,
         address: String,
     },
+    /// O que mudou nos arquivos: a tela a desenha, sem uma página.
+    Changes,
 }
 
 /// Linguagens que o Visor desenha.
@@ -84,6 +86,7 @@ impl Shown {
                 "Diagrama".to_owned()
             }
             Self::Drawing { .. } => "Fórmula".to_owned(),
+            Self::Changes => "Alterações".to_owned(),
             Self::Site(address) | Self::Browser { address, .. } => address.clone(),
         }
     }
@@ -219,7 +222,7 @@ fn page(shown: &Shown, look: Look) -> String {
         Shown::File { found, .. } => (file(found), ""),
         Shown::Code { language, text } => (code(text, language), ""),
         Shown::Drawing { language, text } => drawing(language, text),
-        Shown::Site(_) | Shown::Browser { .. } => (String::new(), ""),
+        Shown::Site(_) | Shown::Browser { .. } | Shown::Changes => (String::new(), ""),
     };
     format!(
         "<!DOCTYPE html><html lang=\"pt-BR\"><meta charset=\"utf-8\"><title>{}</title>\

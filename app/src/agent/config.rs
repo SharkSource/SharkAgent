@@ -36,6 +36,8 @@ pub struct Paths {
     pub library: PathBuf,
     /// Pasta de configuração do Claude Code.
     pub claude: PathBuf,
+    /// As cópias separadas dos projetos; veja `git`.
+    pub copies: PathBuf,
     pub github: GitHub,
     /// Servidores MCP do usuário, com as chaves deles; veja `servers`.
     pub servers: PathBuf,
@@ -70,6 +72,7 @@ impl Paths {
             bridge: providers.with_file_name("bridge"),
             program: None,
             window: false,
+            copies: providers.with_file_name("copies"),
             library,
             conversations: providers.with_file_name("conversations"),
             sessions: providers.with_file_name("sessions.json"),

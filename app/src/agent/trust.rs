@@ -4,7 +4,7 @@
 
 use super::config::{self, Paths};
 use super::log::log;
-use super::{disk, paths, servers};
+use super::{disk, git, paths, servers};
 use crate::protocol::{Brought, FolderTrust};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ pub fn check(paths: &Paths, work_dir: &Path) -> FolderTrust {
         folder: work_dir.display().to_string(),
         brings,
         trusted,
+        git: git::has_repository(work_dir),
     }
 }
 
@@ -78,6 +79,19 @@ pub fn answer(paths: &Paths, work_dir: &Path, trusted: bool) -> Result<()> {
     answers.insert(paths::key(work_dir), answer);
     let text = serde_json::to_string_pretty(&answers.into_values().collect::<Vec<_>>())?;
     disk::replace(&paths.trust, text).context("não foi possível salvar trust.json")
+}
+
+/// A cópia de uma pasta em que o usuário confia não é perguntada de novo se traz o mesmo que ela.
+pub fn follow(paths: &Paths, copy: &Path, original: &Path) -> Result<()> {
+    let (there, here) = (check(paths, copy), check(paths, original));
+    let known = |brought: &Brought| {
+        let same = here.brings.iter().find(|other| other.kind == brought.kind);
+        same.is_some_and(|other| brought.names.iter().all(|name| other.names.contains(name)))
+    };
+    if here.trusted == Some(true) && there.trusted.is_none() && there.brings.iter().all(known) {
+        return answer(paths, copy, true);
+    }
+    Ok(())
 }
 
 fn read(file: &Path) -> Result<Answers> {

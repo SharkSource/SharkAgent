@@ -12,6 +12,7 @@ pub mod disk;
 mod events;
 mod export;
 mod files;
+mod git;
 mod host;
 pub mod http;
 mod incoming;

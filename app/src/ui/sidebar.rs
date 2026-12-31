@@ -390,7 +390,7 @@ pub fn conversation_menu(places: &Places, item: &ConversationItem, context: &Vie
     const FOLDER: &str = "folder:";
     const DISPLAY: &str = "display:";
     let others = places.folders.iter();
-    let others = others.filter(|(folder, _)| !same_folder(folder, &item.work_dir));
+    let others = others.filter(|(folder, _)| !same_folder(folder, item.project()));
     let others = others
         .take(MAX_FOLDERS)
         .map(|(folder, label)| MenuItem::item(format!("{FOLDER}{folder}"), label.as_str()));

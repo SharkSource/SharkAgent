@@ -2,6 +2,8 @@
 //! usuário e devolve os comandos a enviar.
 
 mod account;
+mod back;
+mod changes;
 mod commands;
 mod conversation;
 mod decision;
@@ -20,10 +22,13 @@ use crate::protocol::{
     Plugin, Server, Skill, Status, replaces,
 };
 use crate::settings::ProjectMark;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub use account::remaining;
+pub use back::{Back, Part};
+pub use changes::Changed;
+use changes::FolderChanges;
 pub use commands::style_name;
 pub use conversation::{Conversation, Entry, Helper, Said, Signal, Step};
 use conversation::{INTERRUPTED, shown};
@@ -83,6 +88,8 @@ pub enum Dialog {
     Delete {
         session_id: String,
         title: String,
+        /// Trabalha em uma cópia separada do projeto.
+        copy: bool,
     },
     Rename {
         target: Target,
@@ -109,6 +116,9 @@ pub enum Dialog {
     },
     Server(ServerForm),
     RemoveServer(String),
+    Back(Back),
+    /// O que ocupa o contexto e os limites do plano.
+    Context,
 }
 
 impl Dialog {
@@ -120,10 +130,14 @@ impl Dialog {
             | Self::RemoveKey
             | Self::RemoveSkill(_)
             | Self::RemovePlugin { .. }
-            | Self::RemoveServer(_) => true,
-            Self::Rename { .. } | Self::Section { .. } | Self::Key(_) | Self::Import(_) | Self::Server(_) => {
-                false
-            }
+            | Self::RemoveServer(_)
+            | Self::Back(_) => true,
+            Self::Rename { .. }
+            | Self::Section { .. }
+            | Self::Key(_)
+            | Self::Import(_)
+            | Self::Server(_)
+            | Self::Context => false,
         }
     }
 }
@@ -175,6 +189,10 @@ pub struct State {
     /// Estilo e modo rápido da próxima conversa, e só dela.
     pub style: Option<String>,
     pub fast: bool,
+    /// Trabalhar em uma cópia do projeto; também só da próxima.
+    apart: bool,
+    /// A cópia que o agente fez para ela.
+    copied: Option<String>,
     /// Modo das próximas conversas.
     pub mode: Mode,
     /// O usuário ligou "Sem perguntas" nos ajustes.
@@ -205,6 +223,11 @@ pub struct State {
     pub tucked: bool,
     /// O que as páginas abertas precisam fazer; a janela esvazia.
     pub errands: Vec<Errand>,
+    /// A aba das alterações mostra tudo o que mudou na pasta, e não só nesta conversa.
+    pub whole_folder: bool,
+    folder_changes: Option<FolderChanges>,
+    /// Os arquivos com as linhas à vista, na aba das alterações.
+    pub unfolded: HashSet<String>,
     /// Quantos conteúdos o Visor já abriu.
     viewed: u64,
 }
@@ -243,6 +266,8 @@ impl State {
             effort: None,
             style: None,
             fast: false,
+            apart: false,
+            copied: None,
             mode: Mode::Manual,
             can_unask: false,
             limits: None,
@@ -260,6 +285,9 @@ impl State {
             viewer_full: false,
             tucked: false,
             errands: Vec::new(),
+            whole_folder: false,
+            folder_changes: None,
+            unfolded: HashSet::new(),
             viewed: 0,
         }
     }
@@ -319,7 +347,15 @@ impl State {
             self.viewers.retain(|viewer| !viewer.whole);
         }
         self.page = page;
+        self.unfolded.clear();
         self.refresh_page();
+        let mut commands = self.show_page_of();
+        commands.extend(self.ask_changes());
+        commands
+    }
+
+    /// O que a página atual pede ao agente ao aparecer.
+    fn show_page_of(&mut self) -> Commands {
         match &self.page {
             Page::Conversation(session_id) => {
                 let session_id = session_id.clone();
@@ -349,7 +385,7 @@ impl State {
 
     /// Abre a tela de conversa nova. Sem pasta, usa a da conversa aberta.
     pub fn new_conversation(&mut self, work_dir: Option<String>) -> Commands {
-        let current = self.current().map(|c| c.item.work_dir.clone());
+        let current = self.current().map(|c| c.item.project().to_owned());
         let work_dir = work_dir.or(current).unwrap_or_else(|| self.work_dir.clone());
         let mut commands = if same_folder(&work_dir, &self.work_dir) {
             Vec::new()
@@ -446,6 +482,31 @@ impl State {
             }
             Event::Folder { trust } => return self.set_trust(trust),
             Event::Forked { session_id } => return self.show(Page::Conversation(session_id)),
+            Event::Back {
+                session_id,
+                id,
+                files,
+                changed,
+            } => self.back_found(&session_id, &id, files, changed),
+            Event::WentBack {
+                session_id,
+                id,
+                files,
+                talk,
+                whole,
+            } => return self.went_back(session_id, &id, files, talk, whole),
+            Event::Context { session_id, context } => {
+                if let Some(conversation) = self.open.get_mut(&session_id) {
+                    conversation.context = Some(context);
+                }
+            }
+            Event::Changes { work_dir, files } => self.set_folder_changes(&work_dir, files),
+            Event::Copied { folder } => self.copied = Some(folder),
+            Event::CopyKept { folder } => {
+                self.done = Some(format!(
+                    "A cópia separada da conversa ficou em {folder}, porque há nela algo que não está em um commit"
+                ));
+            }
             Event::Exported { file } => self.done = Some(format!("Conversa salva em {file}")),
             Event::ServerChecked { name, result } => {
                 let check = result.map_or_else(Check::Failed, Check::Works);
@@ -476,6 +537,7 @@ impl State {
                 let can_write = !item.old && !work_dir.is_empty();
                 self.set_history(item, busy, entries, status);
                 let mut commands = self.check_limits();
+                commands.extend(self.ask_changes());
                 commands.extend(can_write.then_some(Command::CheckFolder { work_dir }));
                 return commands;
             }
@@ -607,6 +669,9 @@ impl State {
                 if self.cut.take_if(|cut| *cut == session_id).is_some() && shown {
                     return self.send();
                 }
+                if shown && self.whole_folder {
+                    return self.ask_changes();
+                }
             }
             Event::Error {
                 session_id: Some(session_id),
@@ -642,6 +707,7 @@ impl State {
     /// A mensagem de uma conversa que não começou volta para a caixa de texto, antes do que
     /// já tiver sido escrito nela.
     fn give_back(&mut self) {
+        self.copied = None;
         if let Some(message) = self.starting.take() {
             let written = std::mem::replace(&mut self.draft, message);
             if !written.text.is_empty() {
@@ -667,6 +733,7 @@ impl State {
             }
             Some(conversation) => {
                 conversation.entries = entries.collect();
+                conversation.count_changes();
                 (conversation.busy, conversation.status) = (busy, status);
                 conversation.active_model.clone_from(&item.model);
                 (conversation.item, conversation.outdated) = (item, false);
@@ -688,13 +755,17 @@ impl State {
         let Some(message) = self.starting.take() else {
             return Vec::new();
         };
+        let project = self.work_dir.trim().to_owned();
+        let copy = self.copied.take();
         let item = ConversationItem {
             session_id: session_id.clone(),
             title: title(&message),
             model,
-            work_dir: self.work_dir.trim().to_owned(),
+            work_dir: copy.clone().unwrap_or_else(|| project.clone()),
+            copy_of: copy.map(|_| project).unwrap_or_default(),
             ..ConversationItem::default()
         };
+        self.apart = false;
         let status = Status {
             effort: self.effort.clone(),
             mode: self.mode,

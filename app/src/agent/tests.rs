@@ -6,9 +6,10 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    Answer, Answers, Call, Catalog, Command, ConversationItem, Display, Event, FolderTrust, HistoryEntry,
-    ItemChange, LibraryChange, Mode, Offer, Origin, PLAN, PageAsk, PageReply, PageState, PageTrouble, Pick,
-    Place, Plugin, QUESTIONS, ReviewItem, Server, ServerChange, Skill, Source, Task, TaskStage, Terms, Tune,
+    Answer, Answers, BackFiles, Call, Catalog, Command, ConversationItem, Display, Event, FolderTrust,
+    HistoryEntry, ItemChange, LibraryChange, Mode, Offer, Origin, PLAN, PageAsk, PageReply, PageState,
+    PageTrouble, Pick, Place, Plugin, QUESTIONS, ReviewItem, Server, ServerChange, Skill, Source, Task,
+    TaskStage, Terms, Tune,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -167,6 +168,7 @@ impl Fixture {
             mode: Mode::Manual,
             style: None,
             fast: false,
+            apart: false,
         });
     }
 
@@ -335,7 +337,7 @@ impl Fixture {
         self.until(|event| match event {
             Event::History {
                 entries, busy: false, ..
-            } => Some(entries.clone()),
+            } => Some(entries.iter().cloned().map(unnamed).collect()),
             _ => None,
         })
         .await
@@ -748,6 +750,7 @@ async fn saved_conversation_continues_after_a_restart() {
     assert_eq!((items[0].title.as_str(), items[0].old), ("eco primeira", false));
     assert_eq!(items[0].work_dir, fixture.work_dir.display().to_string());
     let user = |text: &str| HistoryEntry::User {
+        id: String::new(),
         text: text.into(),
         files: Vec::new(),
     };
@@ -783,6 +786,7 @@ async fn closing_mid_answer_keeps_what_arrived() {
     fixture.restart().await;
     let expected = [
         HistoryEntry::User {
+            id: String::new(),
             text: "demora".into(),
             files: Vec::new(),
         },
@@ -1836,6 +1840,7 @@ async fn bad_input_becomes_an_error_without_stopping_the_agent() {
         mode: Mode::Manual,
         style: None,
         fast: false,
+        apart: false,
     });
     assert!(fixture.error().await.contains("pasta de trabalho"));
 
@@ -3624,5 +3629,341 @@ async fn real_claude_shows_its_thinking() {
     let kept =
         |entry: &HistoryEntry| matches!(entry, HistoryEntry::Thinking { text, .. } if !text.is_empty());
     assert!(history.iter().any(kept), "{history:?}");
+    fixture.close().await;
+}
+
+impl Fixture {
+    /// Envia e devolve o UUID da mensagem, depois da resposta.
+    async fn ask(&mut self, text: &str) -> String {
+        let id = self.say(text);
+        assert!(self.turn_end().await);
+        id
+    }
+
+    async fn look_back(&mut self, id: &str) -> Result<BackFiles, String> {
+        let session_id = self.session.clone();
+        self.send(Command::LookBack {
+            session_id,
+            id: id.into(),
+        });
+        self.back().await.0
+    }
+
+    /// O que mudaria, e se é porque o que se mostrou não valia mais.
+    async fn back(&mut self) -> (Result<BackFiles, String>, bool) {
+        let back = |event: &Event| match event {
+            Event::Back { files, changed, .. } => Some((files.clone(), *changed)),
+            _ => None,
+        };
+        self.until(back).await
+    }
+
+    fn go_back(&self, id: &str, files: Option<BackFiles>, talk: bool) {
+        let session_id = self.session.clone();
+        self.send(Command::GoBack {
+            session_id,
+            id: id.into(),
+            files,
+            talk,
+        });
+    }
+
+    /// Se a conversa inteira saiu.
+    async fn went_back(&mut self) -> bool {
+        let went = |event: &Event| match event {
+            Event::WentBack { whole, .. } => Some(*whole),
+            _ => None,
+        };
+        self.until(went).await
+    }
+
+    fn text_of(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.work_dir.join(name)).ok()
+    }
+}
+
+/// O UUID de cada mensagem é outro a cada vez; os testes comparam o resto.
+fn unnamed(entry: HistoryEntry) -> HistoryEntry {
+    match entry {
+        HistoryEntry::User { text, files, .. } => {
+            let id = String::new();
+            HistoryEntry::User { id, text, files }
+        }
+        other => other,
+    }
+}
+
+fn said(entries: &[HistoryEntry]) -> Vec<&str> {
+    let said = entries.iter().filter_map(|entry| match entry {
+        HistoryEntry::User { text, .. } | HistoryEntry::Agent { text } => Some(text.as_str()),
+        _ => None,
+    });
+    said.collect()
+}
+
+#[tokio::test]
+async fn going_back_restores_the_files_that_were_shown() {
+    let mut fixture = Fixture::started().await;
+    write(fixture.work_dir.join("a.txt"), "antes\n");
+    fixture.ask("eco oi").await;
+    let first = fixture.ask("escreve a.txt um\nb.txt novo").await;
+    let second = fixture.ask("escreve a.txt dois").await;
+    let shown = fixture.look_back(&first).await.unwrap();
+    assert_eq!((shown.files.len(), shown.added, shown.removed), (2, 1, 2));
+    assert_eq!(fixture.look_back(&second).await.unwrap().files.len(), 1);
+    assert!(fixture.look_back("desconhecida").await.is_err());
+    assert_eq!(fixture.text_of("a.txt").unwrap(), "dois\n", "olhar não muda nada");
+
+    // Se algo mudou desde então, mostra-se de novo antes.
+    write(fixture.work_dir.join("b.txt"), "novo\nmais\n");
+    fixture.go_back(&first, Some(shown), false);
+    let (now, changed) = fixture.back().await;
+    assert!(changed && fixture.text_of("b.txt").is_some());
+    fixture.go_back(&first, Some(now.unwrap()), false);
+    assert!(!fixture.went_back().await);
+    assert_eq!(fixture.text_of("a.txt").unwrap(), "antes\n");
+    assert_eq!(fixture.text_of("b.txt"), None);
+    assert_eq!(fixture.look_back(&first).await.unwrap(), BackFiles::default());
+
+    // A conversa continua, e as ações ficam como desfeitas também depois de reabrir o app.
+    let undone = |entries: &[HistoryEntry]| {
+        let calls = entries.iter().filter_map(|entry| match entry {
+            HistoryEntry::Tool(call) => Some(call.undone),
+            _ => None,
+        });
+        calls.collect::<Vec<_>>()
+    };
+    assert_eq!(undone(&fixture.history().await), [true, true, true]);
+    fixture.ask("escreve c.txt x").await;
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    fixture.conversations().await;
+    let entries = fixture.history().await;
+    assert_eq!(undone(&entries), [true, true, true, false]);
+    assert_eq!(said(&entries).len(), 8);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn going_back_shortens_the_conversation_and_keeps_a_copy() {
+    let mut fixture = Fixture::started().await;
+    let first = fixture.ask("eco um").await;
+    let second = fixture.ask("escreve a.txt dois").await;
+    fixture.ask("eco três").await;
+    let shown = fixture.look_back(&second).await.unwrap();
+    assert!(fixture.text_of("a.txt").is_some());
+    fixture.go_back(&second, Some(shown), true);
+    assert!(!fixture.went_back().await);
+    assert_eq!(fixture.text_of("a.txt"), None);
+    let items = fixture.conversations().await;
+    let copy = items
+        .iter()
+        .find(|item| item.session_id != fixture.session)
+        .unwrap();
+    assert!(copy.archived && copy.title.ends_with("(antes de voltar)"));
+    let (own, copy) = (fixture.session.clone(), copy.session_id.clone());
+    assert_eq!(said(&fixture.history().await), ["eco um", "um"]);
+
+    // Vale também ao fechar o app antes da mensagem seguinte.
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    fixture.conversations().await;
+    assert_eq!(said(&fixture.history().await), ["eco um", "um"]);
+    assert_eq!(fixture.reply("eco quatro").await, "quatro");
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    fixture.conversations().await;
+    let now = ["eco um", "um", "eco quatro", "quatro"];
+    assert_eq!(said(&fixture.history().await), now);
+    fixture.session = copy;
+    assert_eq!(said(&fixture.history().await).len(), 6, "a cópia tem tudo");
+
+    // Antes da primeira mensagem não há conversa: ela é arquivada inteira.
+    fixture.session = own;
+    fixture.history().await;
+    fixture.go_back(&first, None, true);
+    assert!(fixture.went_back().await);
+    let items = fixture.conversations().await;
+    assert_eq!(items.len(), 2, "sem outra cópia");
+    assert!(items.iter().all(|item| item.archived));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn going_back_waits_for_the_answer() {
+    let mut fixture = Fixture::started().await;
+    let first = fixture.ask("escreve a.txt um").await;
+    fixture.say("demora");
+    fixture
+        .until(|event| matches!(event, Event::TextDelta { .. }).then_some(()))
+        .await;
+    fixture.go_back(&first, None, true);
+    assert!(fixture.error().await.contains("espere"));
+    assert!(fixture.text_of("a.txt").is_some());
+    fixture.interrupt();
+    fixture.turn_end().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn says_what_fills_the_context() {
+    let mut fixture = Fixture::started().await;
+    fixture.ask("eco oi").await;
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    fixture.conversations().await;
+    let session_id = fixture.session.clone();
+    fixture.send(Command::CheckContext { session_id });
+    let context = |event: &Event| match event {
+        Event::Context { context, .. } => Some(context.clone()),
+        _ => None,
+    };
+    let context = fixture.until(context).await.unwrap();
+    let parts: Vec<_> = context
+        .parts
+        .iter()
+        .map(|(name, count)| (&**name, *count))
+        .collect();
+    let expected = [
+        ("Mensagens", 62000),
+        ("Ferramentas", 15000),
+        ("Something new", 10),
+    ];
+    assert_eq!(parts, expected);
+    assert_eq!((context.used, context.most), (77010, 400_000));
+    assert_eq!(context.compacts_at, Some(367_000));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_conversation_works_in_its_own_copy() {
+    let mut fixture = Fixture::new();
+    let project = fixture.root.join("loja");
+    write(project.join("a.txt"), "um\n");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let mut git = std::process::Command::new("git");
+        let done = git.args(who).args(args).current_dir(&project).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    let start = |fixture: &Fixture| {
+        fixture.send(Command::StartSession {
+            model: "fake-a".into(),
+            work_dir: project.to_string_lossy().into_owned(),
+            effort: None,
+            mode: Mode::Manual,
+            style: None,
+            fast: false,
+            apart: true,
+        });
+    };
+    start(&fixture);
+    let failed = |event: &Event| matches!(event, Event::StartFailed { .. }).then_some(());
+    fixture.until(failed).await;
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "x"]);
+    start(&fixture);
+    let session = |event: &Event| match event {
+        Event::Session { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    };
+    fixture.session = fixture.until(session).await;
+    fixture.ask("escreve a.txt dois").await;
+    assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "um\n");
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    let item = fixture.conversations().await.remove(0);
+    assert_eq!(item.project(), project.to_string_lossy());
+    let copy = PathBuf::from(&item.work_dir);
+    assert!(copy.starts_with(fixture.root.join("copies")));
+
+    let list = |fixture: &Fixture| {
+        fixture.send(Command::ListChanges {
+            work_dir: item.work_dir.clone(),
+        })
+    };
+    let changes = |event: &Event| match event {
+        Event::Changes { files, .. } => Some(files.clone()),
+        _ => None,
+    };
+    list(&fixture);
+    let files = fixture.until(changes).await.unwrap();
+    assert_eq!(
+        (&*files[0].path, files[0].added, files[0].removed),
+        ("a.txt", 1, 1)
+    );
+
+    // Com algo que não foi gravado, a cópia fica.
+    let session_id = fixture.session.clone();
+    fixture.send(Command::DeleteConversation { session_id });
+    let kept = |event: &Event| matches!(event, Event::CopyKept { .. }).then_some(());
+    fixture.until(kept).await;
+    assert!(copy.join("a.txt").exists());
+    fixture.close().await;
+}
+
+/// Volta os arquivos e a conversa, e mede o contexto, com o Claude Code de verdade.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_goes_back() {
+    let mut fixture = Fixture::real("haiku").await;
+    fixture.start("haiku").await;
+    fixture.send(Command::SetMode {
+        session_id: fixture.session.clone(),
+        mode: Mode::AcceptEdits,
+    });
+    write(fixture.work_dir.join("a.txt"), "antes\n");
+    fixture
+        .ask("A palavra secreta é jabuticaba. Responda só: oi")
+        .await;
+    let second = fixture
+        .ask("Sem comentar: leia a.txt e troque antes por depois com Edit, e crie b.txt com a palavra novo com Write")
+        .await;
+    fixture
+        .ask("A segunda palavra secreta é pitanga. Responda só: oi")
+        .await;
+    fixture.ask("Responda só: tchau").await;
+    assert!(fixture.text_of("a.txt").unwrap().contains("depois"));
+
+    let session_id = fixture.session.clone();
+    fixture.send(Command::CheckContext { session_id });
+    let context = |event: &Event| match event {
+        Event::Context { context, .. } => Some(context.clone()),
+        _ => None,
+    };
+    let context = fixture.until(context).await.unwrap();
+    println!("contexto: {context:?}");
+    assert!(context.used > 0 && context.most > context.used && !context.parts.is_empty());
+
+    let shown = fixture.look_back(&second).await.unwrap();
+    println!("ao voltar: {shown:?}");
+    assert_eq!(shown.files.len(), 2);
+    fixture.go_back(&second, Some(shown), true);
+    assert!(!fixture.went_back().await);
+    assert_eq!(fixture.text_of("a.txt").unwrap(), "antes\n");
+    assert_eq!(fixture.text_of("b.txt"), None);
+    let items = fixture.conversations().await;
+    let ours = fixture.work_dir.display().to_string();
+    let copy = items
+        .iter()
+        .find(|item| item.session_id != fixture.session && item.work_dir == ours)
+        .expect("a cópia de como estava");
+    assert!(copy.archived);
+    fixture.made.push(copy.session_id.clone());
+    assert_eq!(said(&fixture.history().await).len(), 2);
+
+    // Vários turnos saíram de uma vez, e o que veio antes continua lembrado.
+    fixture.restart().await;
+    fixture.send(Command::ListConversations);
+    fixture.conversations().await;
+    fixture.seen.clear();
+    fixture
+        .ask("Sem usar ferramentas: diga todas as palavras secretas que eu contei nesta conversa.")
+        .await;
+    let answer = fixture.texts().concat().to_lowercase();
+    println!("lembra: {answer}");
+    assert!(answer.contains("jabuticaba") && !answer.contains("pitanga"));
+    assert_eq!(said(&fixture.history().await).len(), 4);
     fixture.close().await;
 }

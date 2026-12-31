@@ -119,6 +119,8 @@ pub struct Palette {
     pub removed_fill: Color,
     /// SystemFillColorCaution.
     pub caution: Color,
+    /// O azul padrão do Windows, para barras.
+    pub accent: Color,
 }
 
 impl Palette {
@@ -144,6 +146,7 @@ const DARK: Palette = Palette {
     removed: Color::rgb(0xff, 0x99, 0xa4),
     removed_fill: Color::rgb(0x44, 0x27, 0x26),
     caution: Color::rgb(0xfc, 0xe1, 0x00),
+    accent: Color::rgb(0x60, 0xcd, 0xff),
 };
 
 const LIGHT: Palette = Palette {
@@ -162,6 +165,7 @@ const LIGHT: Palette = Palette {
     removed: Color::rgb(0xc4, 0x2b, 0x1c),
     removed_fill: Color::rgb(0xfd, 0xe7, 0xe9),
     caution: Color::rgb(0x9d, 0x5d, 0x00),
+    accent: Color::rgb(0x00, 0x5f, 0xb8),
 };
 
 pub fn palette(scheme: ColorScheme) -> Palette {
@@ -214,6 +218,7 @@ pub mod glyph {
     pub const MAXIMIZE: &str = "\u{E740}";
     pub const RESTORE: &str = "\u{E73F}";
     /// "Aceitar", com a lista.
+    pub const CHANGES: &str = "\u{E8A1}";
     pub const DONE_ALL: &str = "\u{E8FB}";
     pub const RADIO_OFF: &str = "\u{ECCA}";
     pub const RADIO_ON: &str = "\u{ECCB}";

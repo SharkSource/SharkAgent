@@ -21,10 +21,13 @@ pub enum Own {
     Skills,
     Plugins,
     Servers,
+    Changes,
+    Back,
+    Context,
 }
 
 /// Os nomes, com o principal em primeiro, e o que o menu diz de cada um.
-const OWN: [(&[&str], Own, &str); 14] = [
+const OWN: [(&[&str], Own, &str); 17] = [
     (
         &["clear", "new", "reset"],
         Own::New,
@@ -67,17 +70,27 @@ const OWN: [(&[&str], Own, &str); 14] = [
     (&["skills"], Own::Skills, "Mostra as skills"),
     (&["plugin", "plugins"], Own::Plugins, "Mostra os plugins"),
     (&["mcp"], Own::Servers, "Mostra os servidores MCP"),
+    (&["diff"], Own::Changes, "Mostra o que mudou nos arquivos"),
+    (
+        &["rewind", "checkpoint", "undo"],
+        Own::Back,
+        "Volta os arquivos ou a conversa para antes da sua última mensagem",
+    ),
+    (
+        &["context"],
+        Own::Context,
+        "Mostra o que ocupa o contexto da conversa",
+    ),
 ];
 
 /// O que o menu diz dos comandos do próprio Claude Code, que os descreve em inglês.
-const DESCRIPTIONS: [(&str, &str); 40] = [
+const DESCRIPTIONS: [(&str, &str); 39] = [
     ("compact", "Resume a conversa para liberar contexto"),
     (
         "goal",
         "Define um objetivo, e o Claude trabalha até ele ser cumprido",
     ),
     ("usage", "Mostra o custo da conversa e o uso do plano"),
-    ("context", "Mostra o que ocupa o contexto da conversa"),
     ("code-review", "Procura erros nas alterações atuais"),
     (
         "security-review",
@@ -176,7 +189,7 @@ const USELESS: [&str; 5] = [
 
 /// Os que pedem um terminal. O Claude Code não os informa, e recebidos daqui seriam só um texto
 /// para o modelo. Os que ganharem uma tela no app saem desta lista.
-const TERMINAL: [&str; 75] = [
+const TERMINAL: [&str; 71] = [
     "access",
     "add-dir",
     "android",
@@ -191,11 +204,9 @@ const TERMINAL: [&str; 75] = [
     "bug",
     "cd",
     "changelog",
-    "checkpoint",
     "chrome",
     "copy",
     "desktop",
-    "diff",
     "exit",
     "export",
     "feedback",
@@ -224,7 +235,6 @@ const TERMINAL: [&str; 75] = [
     "remote-control",
     "remote-env",
     "restart",
-    "rewind",
     "sandbox",
     "scroll-speed",
     "setup-bedrock",
@@ -240,7 +250,6 @@ const TERMINAL: [&str; 75] = [
     "theme",
     "tp",
     "tui",
-    "undo",
     "upgrade",
     "vim",
     "voice",
@@ -476,6 +485,9 @@ impl State {
                 let fork = current.map(|session_id| Command::ForkConversation { session_id });
                 return fork.into_iter().collect();
             }
+            Own::Changes => return self.view_changes(),
+            Own::Back => return self.ask_last_back(),
+            Own::Context => return self.show_context(),
             Own::Search => Page::Search,
             Own::Account => Page::Account,
             Own::Skills => Page::Skills,

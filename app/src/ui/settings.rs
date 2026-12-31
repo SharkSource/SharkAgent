@@ -411,7 +411,8 @@ pub fn capitalize(text: &str) -> String {
 }
 
 /// O diálogo da janela. Existe sempre, fechado quando não há o que perguntar.
-pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<Chat>) -> ContentDialog {
+pub fn dialog(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> ContentDialog {
+    let dialog = state.dialog.as_ref();
     let base = ContentDialog::new()
         .is_open(dialog.is_some())
         .close_button_text("Cancelar")
@@ -429,12 +430,17 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
     };
     match dialog {
         None => base.content(""),
-        Some(Dialog::Delete { title, .. }) => base
+        Some(Dialog::Delete { title, copy, .. }) => base
             .title("Apagar conversa?")
             .primary_button_text("Apagar")
             .is_primary_button_enabled(true)
             .content(explain(format!(
-                "\"{title}\" será apagada deste computador, também do Claude Code. Não dá para desfazer."
+                "\"{title}\" será apagada deste computador, também do Claude Code. Não dá para desfazer.{}",
+                if *copy {
+                    " A cópia separada do projeto também é apagada, a não ser que haja nela alterações fora de um commit."
+                } else {
+                    ""
+                }
             ))),
         Some(Dialog::DeleteProject {
             name, conversations, ..
@@ -451,6 +457,18 @@ pub fn dialog(dialog: Option<&Dialog>, palette: &Palette, context: &ViewContext<
                     "As {count} conversas de \"{name}\" serão apagadas deste computador, também do Claude Code. Não dá para desfazer. Os arquivos da pasta não mudam."
                 ),
             })),
+        Some(Dialog::Back(back)) => base
+            .title("Voltar até aqui")
+            .primary_button_text("Voltar")
+            .is_primary_button_enabled(back.can_go())
+            .content(super::changes::back_form(back, palette, context)),
+        Some(Dialog::Context) => base
+            .title("Uso")
+            .primary_button_text("Compactar agora")
+            .is_primary_button_enabled(state.current().is_some_and(|current| !current.entries.is_empty()))
+            .close_button_text("Fechar")
+            .default_button(ContentDialogButton::Close)
+            .content(super::chat::usage_panel(state, true, palette, context)),
         Some(Dialog::RemoveKey) => base
             .title("Remover chave de API?")
             .primary_button_text("Remover")

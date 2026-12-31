@@ -6,7 +6,7 @@
 </h1>
 
 Uma janela do Windows para o [Claude Code](https://code.claude.com/docs), para uso pessoal: conversas,
-projetos, um navegador com abas, permissões com a alteração na tela, voz e ditado. O trabalho é feito pelo Claude Code
+projetos, um navegador com abas, permissões com a alteração na tela, volta a um ponto anterior, voz e ditado. O trabalho é feito pelo Claude Code
 instalado no seu computador, com a sua conta, as suas configurações e as conversas que você já tem.
 
 > **Este código é a versão 2.0, em construção.** Ela troca os vários provedores da 1.x só pelo Claude,
@@ -56,6 +56,7 @@ app/src/
 │   ├── servers.rs    servidores MCP do usuário (mcp.json)
 │   ├── attach.rs     arquivos anexados às mensagens
 │   ├── files.rs      arquivos da pasta, para citar com @
+│   ├── git.rs        alterações de uma pasta e a cópia separada de uma conversa
 │   ├── config.rs     pastas do app e a chave de API (providers.json)
 │   ├── browser.rs    o navegador do Claude: o que ele lê, faz e o que pede permissão
 │   ├── protect.rs    cifra da chave de API
@@ -63,7 +64,7 @@ app/src/
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
-├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas do Visor, voz
+├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas do Visor, alterações, voz
 ├── ui/               janela: tema, navegação, conversa, tarefas, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
@@ -229,6 +230,40 @@ termina, o Claude pode voltar a falar sozinho, e a conversa diz por quê.
 entre uma ação e outra. O X retira uma, que volta para a caixa; interromper a resposta devolve todas.
 
 Se o servidor falhar, o Claude Code tenta de novo, e a conversa mostra em que tentativa está.
+
+## Alterações e volta a um ponto
+
+O botão no alto da conversa diz quantos arquivos o Claude mudou e abre a aba **Alterações**, ao lado. Um
+clique em um arquivo mostra as linhas dele.
+
+- **Desta conversa** soma as edições do Claude, também as dos subagentes. O que um comando do terminal mudou
+  não aparece ali.
+- **Da pasta (git)** mostra tudo o que mudou desde o último commit, por quem quer que seja. Só existe em um
+  repositório git em que você confia.
+
+**Voltar até aqui**, embaixo de cada mensagem sua, volta para antes dela. A janela mostra os arquivos e as
+linhas que mudam, e nada vem escolhido: **Arquivos e conversa**, **Só os arquivos** ou **Só a conversa**.
+
+- Quem guarda os arquivos é o Claude Code, a cada mensagem, com ou sem git. Mensagens de antes desta versão do
+  app não têm essa cópia, e nelas só a conversa volta.
+- O que um comando do terminal mudou não volta.
+- Se os arquivos mudarem com a janela aberta, nada é feito, e ela mostra os números novos.
+- Ao voltar a conversa, sua mensagem vai para a caixa, e uma cópia de como tudo estava fica em **Procurar**,
+  entre as arquivadas, com "(antes de voltar)" no nome.
+
+### Cópia separada
+
+Em um projeto git, o menu da pasta da conversa nova tem **Trabalhar em uma cópia separada**: o Claude trabalha
+em outra pasta e em um ramo só da conversa (`sharkagent/…`), e a sua pasta não muda. Ela parte do último commit;
+o que ainda não está em um não vai junto, nem o que o git ignora, como o `node_modules`.
+
+As cópias ficam em `%APPDATA%\SharkAgent\copies`. Apagar a conversa apaga a cópia, a não ser que haja nela algo
+fora de um commit; um ramo com commits só dele também fica.
+
+## Contexto e limites
+
+**Limites**, embaixo da caixa de mensagem, mostra o que ocupa a memória do modelo nesta conversa, quando o
+Claude Code a resume sozinho e o uso do plano. **Compactar agora** a resume na hora. O `/context` abre o mesmo.
 
 ## Comandos e citações
 

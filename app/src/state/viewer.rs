@@ -119,7 +119,7 @@ impl Viewer {
             shown,
         };
         let plays = matches!(&viewer.shown, Shown::File { found, .. } if found.plays);
-        viewer.loading = viewer.problem.is_none() && !plays && !viewer.is_blank();
+        viewer.loading = !plays && viewer.has_page();
         viewer
     }
 
@@ -143,6 +143,11 @@ impl Viewer {
     /// Uma aba nova, ainda sem endereço.
     pub fn is_blank(&self) -> bool {
         matches!(&self.shown, Shown::Site(address) if address.is_empty())
+    }
+
+    /// Precisa de um controle só seu.
+    fn has_page(&self) -> bool {
+        self.problem.is_none() && !self.is_blank() && self.shown != Shown::Changes
     }
 
     pub fn fills_screen(&self) -> bool {
@@ -270,7 +275,8 @@ impl State {
         let shown = self.active();
         loop {
             let awake = self.viewers.iter_mut();
-            let awake = awake.filter(|viewer| !viewer.asleep && !viewer.is_blank());
+            let awake =
+                awake.filter(|viewer| !viewer.asleep && !viewer.is_blank() && viewer.shown != Shown::Changes);
             let mut awake: Vec<_> = awake.collect();
             if awake.len() <= AWAKE {
                 return;

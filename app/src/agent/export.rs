@@ -37,7 +37,7 @@ fn markdown(conversation: &Conversation) -> String {
     let mut speaker = "";
     for entry in &conversation.entries {
         let (who, text) = match entry {
-            HistoryEntry::User { text, files } => {
+            HistoryEntry::User { text, files, .. } => {
                 let files = files.iter().map(|file| format!("- Anexo: `{file}`"));
                 let text = [text.clone()].into_iter().filter(|text| !text.is_empty());
                 let files = files.collect::<Vec<_>>().join("\n");

@@ -35,6 +35,9 @@ erDiagram
 | `mode` | texto | Último modo de permissão. Manual e "Sem perguntas" não são gravados |
 | `display` | texto | Modo de exibição, quando não é o Resumido |
 | `title` | texto | Nome dado em uma versão 1.x, enquanto o Claude Code não tiver um |
+| `copy` | pasta e projeto | A cópia separada em que a conversa trabalha |
+| `cut` | dois textos | Até onde a conversa vale depois de voltar, até a próxima mensagem |
+| `undone` | lista | As ações que mudaram arquivos e foram desfeitas |
 
 Só entram os campos com valor. Estar aberta no terminal (F19) fica só na memória.
 
