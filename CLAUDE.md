@@ -72,6 +72,7 @@ console.rs ◀───────────────Event──── (Ou
 ## Regras que o código precisa manter
 
 - Toda `UserMessage` acaba em um `Reading` (o Claude começou a lê-la) ou em um `Withdrawn` (não foi e não será lida). Toda resposta começa em um `Reading` e acaba em exatamente um `TurnEnd`, inclusive em erro e interrupção; uma resposta pode ler várias mensagens. A que o Claude começa sozinho, quando algo em segundo plano termina, tem `Reading { id: None }` e um aviso com o motivo.
+- Um subagente que a resposta esperava não passa dela: se o aviso do fim não veio, `end_turn` o dá como parado. Senão a conversa ficaria ocupada para sempre.
 - Interromper a resposta não encerra o que está em segundo plano nem nega o que um subagente de lá pediu.
 - Tudo o que o Claude Code pede para confirmar passa pelo `PermissionGate`. Sem resposta, conta como negado.
 - Nada no cartão de decisão vem escolhido, e um que acabou de aparecer não concede nada por 400 ms (`SETTLING`). O que uma resposta libera aparece por inteiro antes.

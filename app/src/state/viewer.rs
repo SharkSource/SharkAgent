@@ -611,17 +611,20 @@ impl State {
 
     /// O usuário assume a página à vista, ou a devolve ao Claude.
     pub fn hold_page(&mut self, held: bool) -> Commands {
-        let Some(viewer) = self.viewer_mut() else {
+        let Some(Shown::Browser { session_id, .. }) = self.viewer().map(|viewer| &viewer.shown) else {
             return Vec::new();
         };
-        let Shown::Browser { session_id, .. } = &viewer.shown else {
-            return Vec::new();
-        };
-        viewer.driver = if held { Driver::Taken } else { Driver::Claude };
-        vec![Command::HoldPage {
-            session_id: session_id.clone(),
-            held,
-        }]
+        let session_id = session_id.clone();
+        // Se a resposta já acabou, não há a quem devolver: ela fica livre.
+        let busy = self.open.get(&session_id).is_some_and(|open| open.busy);
+        if let Some(viewer) = self.viewer_mut() {
+            viewer.driver = match held {
+                true => Driver::Taken,
+                false if busy => Driver::Claude,
+                false => Driver::User,
+            };
+        }
+        vec![Command::HoldPage { session_id, held }]
     }
 
     /// A resposta acabou: a página é do usuário até o Claude voltar a usá-la.
@@ -1014,7 +1017,17 @@ mod tests {
         assert_eq!(state.viewer().unwrap().driver, Driver::User);
         assert!(matches!(asked(&mut state, PageAsk::Look), Some(Ok(_))));
         assert_eq!(state.viewer().unwrap().driver, Driver::Claude);
+        state.event(end.clone());
+        assert_eq!(state.viewer().unwrap().driver, Driver::User);
+
+        // O botão só a devolve a um Claude que ainda responde.
+        state.open.get_mut("s").unwrap().busy = true;
+        state.hold_page(true);
+        assert_eq!(state.hold_page(false), [hold(false)]);
+        assert_eq!(state.viewer().unwrap().driver, Driver::Claude);
+        state.hold_page(true);
         state.event(end);
+        assert_eq!(state.hold_page(false), [hold(false)]);
         assert_eq!(state.viewer().unwrap().driver, Driver::User);
     }
 

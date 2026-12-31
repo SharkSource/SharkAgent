@@ -3481,6 +3481,21 @@ async fn a_background_subagent_keeps_its_request() {
 }
 
 #[tokio::test]
+async fn nothing_the_answer_waited_for_outlives_it() {
+    let mut fixture = Fixture::started().await;
+    fixture.say("delega para");
+    let task = fixture.task("para", TaskStage::Running).await;
+    // Parado, ele não traz resultado nem aviso.
+    fixture.send(Command::StopTask {
+        session_id: fixture.session.clone(),
+        id: task.id,
+    });
+    fixture.task("para", TaskStage::Stopped).await;
+    assert!(fixture.turn_end().await);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn only_the_last_retry_stays() {
     let mut fixture = Fixture::started().await;
     assert_eq!(fixture.reply("insiste").await, "consegui");

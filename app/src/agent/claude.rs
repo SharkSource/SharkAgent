@@ -362,9 +362,23 @@ impl Claude {
     }
 
     fn end_turn(&self, ok: bool) {
-        if std::mem::take(&mut self.state().busy) {
-            (self.emit)(AgentEvent::TurnEnd { ok });
+        if !std::mem::take(&mut self.state().busy) {
+            return;
         }
+        // Um subagente que a resposta esperava não passa dela, mesmo que o fim dele não tenha vindo:
+        // a conversa ficaria ocupada para sempre.
+        let left: Vec<_> = {
+            let state = self.state();
+            let left = state
+                .tasks
+                .iter()
+                .filter(|task| task.is_running() && !task.background);
+            left.map(|task| task.id.clone()).collect()
+        };
+        for id in left {
+            self.change_task(&id, |task| task.stage = TaskStage::Stopped);
+        }
+        (self.emit)(AgentEvent::TurnEnd { ok });
     }
 
     async fn read(
