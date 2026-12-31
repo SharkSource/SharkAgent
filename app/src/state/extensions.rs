@@ -351,6 +351,11 @@ impl State {
                 _ => Vec::new(),
             };
         }
+        if subject == Subject::Claude {
+            let commands = self.check_account();
+            self.done = news;
+            return commands;
+        }
         if let Some(news) = news {
             self.done = Some(news);
         }
@@ -420,8 +425,11 @@ impl State {
         self.trusts.get(&folder_key(folder))
     }
 
-    /// A pasta, se o usuário ainda não disse se confia nela.
+    /// A pasta, se o usuário ainda não disse se confia nela. No primeiro uso, vem antes o que falta.
     pub fn unanswered_folder(&self) -> Option<&FolderTrust> {
+        if self.page == Page::New && self.lacking().is_some() {
+            return None;
+        }
         self.folder().filter(|folder| folder.trusted.is_none())
     }
 

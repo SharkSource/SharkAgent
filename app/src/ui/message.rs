@@ -258,6 +258,12 @@ pub(super) enum Message {
     PickSource,
     PickSourceOver(isize),
     Refresh,
+    /// Desiste da instalação ou do login em andamento.
+    StopSetup(&'static str),
+    /// Liga ou desliga os avisos do Windows.
+    Notices(bool),
+    /// Um clique no aviso desta conversa.
+    Noticed(String),
     /// Leva a conversa ao fim. `true`: de novo daqui a pouco, porque a largura dela ainda muda.
     ScrollToEnd(bool),
     /// Um link, um arquivo ou um trecho clicado na conversa.
@@ -588,6 +594,7 @@ impl Chat {
             }
             Message::EditKey => state.dialog = Some(Dialog::Key(String::new())),
             Message::ChooseOld(id, on) => state.extensions.old.choose(id, on),
+            Message::Notices(on) => self.change_settings(|settings| settings.notices_off = !on),
             Message::OldSeen => state.extensions.old.seen = true,
             Message::AskRemoveKey => state.dialog = Some(Dialog::RemoveKey),
             Message::FormName(text) => match &mut state.dialog {

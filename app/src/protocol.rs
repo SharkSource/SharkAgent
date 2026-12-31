@@ -4,6 +4,7 @@
 mod extensions;
 mod old;
 mod rules;
+mod setup;
 
 use crate::diff::Block;
 pub use extensions::*;
@@ -11,6 +12,7 @@ pub use old::*;
 pub use rules::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use setup::*;
 use std::collections::BTreeMap;
 
 /// Da interface para o agente.
@@ -822,6 +824,10 @@ pub enum Event {
     Ready,
     Account {
         account: Account,
+    },
+    /// O que falta para conversar. Vem antes de `Account`, e também durante uma verificação demorada.
+    Setup {
+        setup: Setup,
     },
     Conversations {
         items: Vec<ConversationItem>,

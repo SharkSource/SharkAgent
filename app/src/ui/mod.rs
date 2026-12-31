@@ -14,6 +14,7 @@ mod message;
 mod old;
 mod rules;
 mod settings;
+mod setup;
 mod sidebar;
 mod speech;
 mod tabs;
@@ -26,7 +27,9 @@ use crate::agent::servers::{self, ServerForm};
 use crate::dictation::{Control, Heard, Listener};
 use crate::protocol::{Command, Event, Extension, Mode, PageTrouble};
 use crate::settings::{ProjectMark, Settings, Theme};
-use crate::state::{Commands, Dialog, Dictation, Driver, Errand, Link, Page, PageTask, State, Viewer};
+use crate::state::{
+    Commands, Dialog, Dictation, Driver, Errand, Link, Notice, Page, PageTask, State, Viewer,
+};
 use crate::update;
 use crate::viewer::web;
 use crate::voice::script::Part;
@@ -202,6 +205,7 @@ fn accept(state: &mut State, dialog: Dialog) -> Commands {
         Dialog::Context => return state.compact(),
         Dialog::Key(key) => config::save_key(&path, Some(&key)),
         Dialog::RemoveKey => config::save_key(&path, None),
+        Dialog::Install => return state.extend(Extension::InstallClaude),
         Dialog::Remove { change, .. } => return state.extend(change),
         Dialog::Plugin { plugin, .. } => return state.set_plugin(&plugin.id, plugin.scope, true),
         Dialog::Store(source) => return state.extend(Extension::AddStore(source)),
@@ -487,6 +491,11 @@ impl Component for Chat {
             }
             Message::Add(step) => state.add(step),
             Message::Refresh => state.check_account(),
+            Message::StopSetup(item) => state.stop_setup(item),
+            Message::Noticed(session_id) => {
+                crate::notify::bring(self.window);
+                state.show(Page::Conversation(session_id))
+            }
             Message::HoldPage(held) => state.hold_page(held),
             Message::PageDone(serial, session_id, id, reply) => {
                 if let Some(address) = web::address(serial) {
@@ -539,11 +548,33 @@ impl Component for Chat {
                 }
             }
         }
+        for notice in std::mem::take(&mut self.state.notices) {
+            if self.settings.notices_off || crate::notify::is_in_front() {
+                continue;
+            }
+            let Notice {
+                session_id,
+                title,
+                text,
+                quiet,
+            } = notice;
+            let clicked = context.completion();
+            let id = session_id.clone();
+            crate::notify::show(&session_id, &title, text, quiet, move || {
+                _ = clicked.clone().complete(Message::Noticed(id.clone()));
+            });
+        }
+        if let Some(id) = self.shown().filter(|_| crate::notify::is_in_front()) {
+            crate::notify::remove(&id);
+        }
         let pages = self.state.viewers.iter();
         let pages = pages.filter(|viewer| viewer.shown.is_browser());
         web::drive(pages.map(|viewer| (viewer.serial, viewer.driver == Driver::Claude)));
         for command in commands {
             _ = self.bridge.tx.send(command);
+        }
+        if self.state.page == Page::Settings && page != Page::Settings {
+            self.state.notices_blocked = crate::notify::is_blocked();
         }
         if self.state.page == Page::Search && page != Page::Search {
             self.before_search = Some(page.clone());
@@ -658,7 +689,9 @@ impl Component for Chat {
         context.on_window_size(context.callback(|size: WindowSize| Message::Width(size.width)));
 
         let loaded = state.current().is_some();
-        let page_key = sidebar::tag(&state.page) + if loaded { "+" } else { "" };
+        let waits = state.page == Page::New && state.lacking().is_some();
+        let page_key =
+            sidebar::tag(&state.page) + if loaded { "+" } else { "" } + if waits { "?" } else { "" };
         let input = match state.page {
             Page::Search => self.refs.search.clone(),
             Page::Write => self.refs.text.clone(),
@@ -676,6 +709,7 @@ impl Component for Chat {
         let roomy = available >= theme::READING;
         let focused = self.composer_focused;
         let body = match &state.page {
+            Page::New if state.lacking().is_some() => setup::view(state, palette, context),
             Page::New => chat::new_conversation(state, focused, roomy, palette, &self.refs, context),
             Page::Conversation(_) => match state.current() {
                 Some(current) => {
@@ -849,5 +883,7 @@ pub fn run(
         work_dir,
         settings,
     };
-    App::run_component::<Chat>(bridge).map_err(|error| anyhow::anyhow!("falha na interface: {error}"))
+    let result = App::run_component::<Chat>(bridge);
+    crate::notify::clear();
+    result.map_err(|error| anyhow::anyhow!("falha na interface: {error}"))
 }

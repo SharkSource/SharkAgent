@@ -58,6 +58,8 @@ pub struct Settings {
     pub speaker: Option<Speaker>,
     /// O aviso sobre os dados da versão 1.x já foi visto.
     pub old_seen: bool,
+    /// O usuário não quer os avisos do Windows.
+    pub notices_off: bool,
     /// O usuário não quer que o app se atualize sozinho.
     pub updates_off: bool,
 }

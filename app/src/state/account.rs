@@ -186,7 +186,7 @@ impl State {
     }
 
     pub fn check_account(&mut self) -> Commands {
-        self.checking = true;
+        (self.checking, self.looking) = (true, true);
         self.error = None;
         vec![Command::CheckAccount]
     }
@@ -218,7 +218,7 @@ impl State {
 
     /// Atualizar a lista mantém a escolha atual ou, se ela saiu da lista, passa ao primeiro.
     pub(super) fn set_account(&mut self, account: Account) {
-        self.checking = false;
+        (self.checking, self.looking) = (false, false);
         let previous = self.selected_model().map(|model| model.id.clone());
         let previous = previous.unwrap_or_else(|| self.preferred.clone());
         self.account = account;

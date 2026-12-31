@@ -474,8 +474,10 @@ export function query({ prompt, options }) {
   const catalog = { commands, agents, available_output_styles, output_style: settings.outputStyle };
   // O nome do "programa" escolhe os problemas de instalação.
   const program = options.pathToClaudeCodeExecutable ?? '';
-  const account = program.endsWith('sem-conta') ? { tokenSource: 'none' } : { email: 'x' };
-  const claude_code_version = program.endsWith('antigo') ? '2.0.0' : '9.0.0';
+  const { out: left, version = '9.0.0' } = claudeFile('fake.json');
+  const signedOut = left || program.endsWith('sem-conta');
+  const account = signedOut ? { tokenSource: 'none' } : { email: 'ana@exemplo.test', subscriptionType: 'Claude Pro' };
+  const claude_code_version = program.endsWith('antigo') ? '2.0.0' : version;
   return Object.assign(run(), {
     // Os servidores do `fake-claude.mjs`, que se ligam na segunda vez em que se pergunta.
     mcpServerStatus: async () => {

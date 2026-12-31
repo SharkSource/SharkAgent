@@ -50,7 +50,8 @@ app/src/
 │   ├── store.rs      conversas das versões 1.x, só para ler
 │   ├── extensions.rs o que os Ajustes mostram e mudam no Claude Code
 │   ├── migration.rs  dados da versão 1.x: cópia de segurança, o que levar ao Claude Code e as chaves
-│   ├── cli.rs        os comandos `claude plugin` e `claude mcp`
+│   ├── cli.rs        os comandos `claude …`
+│   ├── setup.rs      instalar e atualizar o Claude Code, entrar e sair da conta
 │   ├── skills.rs     skills e agentes: leitura, ligar, desligar e apagar
 │   ├── plugins.rs    plugins e lojas
 │   ├── servers.rs    servidores MCP: o que mostrar e o formulário
@@ -70,7 +71,7 @@ app/src/
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
-├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas do Visor, alterações, voz
+├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, primeiro uso, abas do Visor, alterações, voz
 ├── ui/               janela: tema, navegação, conversa, tarefas, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
@@ -89,8 +90,9 @@ app/src/
 ├── media.rs          vídeo e áudio na conversa e a tela inteira
 ├── picture.rs        busca uma imagem da internet, a pedido
 ├── dress.rs          links, cores e riscado, que o windows-reactor não sabe pedir ao WinUI
+├── notify.rs         avisos do Windows
 ├── update.rs         atualização do app pelo GitHub
-├── settings.rs       tema, letras, lateral, voz e últimas escolhas
+├── settings.rs       tema, letras, lateral, voz, avisos e últimas escolhas
 ├── picker.rs         seletor de pastas e arquivos do Windows
 ├── caret.rs          cursor do campo de texto
 ├── font.rs           letra dos controles do WinUI
@@ -105,7 +107,7 @@ app/src/
 
 - Windows com o Windows App Runtime 2.x, que só a versão empacotada leva junto
 - Rust com a toolchain MSVC
-- Claude Code 2.1.261 ou mais novo, com login feito (`claude auth login`) ou uma chave de API
+- Claude Code 2.1.261 ou mais novo, com uma conta ou uma chave de API. Se faltar algo, o app diz o que é e resolve; veja [Primeiro uso](#primeiro-uso)
 - O Visor precisa da `Microsoft.Web.WebView2.Core.dll` ao lado do executável. Se o `cargo` avisar que ela falta, compile uma vez com `SHARKAGENT_PACKAGE=1`, que a baixa
 - Node 24 no PATH. O Agent SDK é baixado do npm no primeiro uso, para `%APPDATA%\SharkAgent\bridge`
 
@@ -139,11 +141,12 @@ Iniciado à mão, o fluxo **Publicar** faz tudo, menos publicar.
 
 ## Configuração
 
-O tema, as letras e a voz ficam em **Ajustes**, dentro do app. Na seção **Conta** está a situação do
-Claude Code e uma chave de API, que é opcional: sem ela, vale a conta com que você entrou no Claude Code;
-com ela, o uso é cobrado pela chave, e não pelo plano.
+O tema, as letras, a voz e os avisos ficam em **Ajustes**, dentro do app. Na seção **Conta** estão a
+conta e o plano, com **Sair**; a versão do Claude Code, com **Atualizar**; e uma chave de API, que é
+opcional: sem ela, vale a conta com que você entrou no Claude Code; com ela, o uso é cobrado pela chave, e
+não pelo plano. A conta é a mesma do terminal: sair no app sai também lá.
 
-Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, voz e
+Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, voz, avisos e
 últimas escolhas), `sessions.json` (conversas fixadas, seções e outras marcas), `trust.json` (as pastas em
 que você confia), `skills.json` (de onde veio cada skill instalada pelo app) e `providers.json` (a chave
 de API). O último tem este formato, para quem quiser editar:
@@ -373,6 +376,20 @@ aparece. Eles vêm de
 `encoder-model.int8.onnx` e `decoder_joint-model.int8.onnx`. O modelo é o Parakeet TDT 0.6B v3,
 da NVIDIA (CC BY 4.0), e roda em processadores de qualquer marca.
 
+## Primeiro uso
+
+Se falta algo para conversar, o Início dá lugar a uma lista, com um botão em cada item:
+
+- **Claude Code:** **Instalar** roda o instalador oficial da Anthropic, depois de mostrar o comando. Se a versão for antiga, **Atualizar**.
+- **Conta:** **Entrar** abre o navegador, na página da Anthropic, para usar a sua assinatura. **Outra forma** tem a conta do Console, o login da empresa e a chave de API. O app não vê a senha nem a credencial.
+- **Componente de ligação:** é o Agent SDK, que o app baixa sozinho (5,7 MB).
+
+## Avisos do Windows
+
+Com a janela fora de foco, o app avisa quando uma resposta termina ou espera a sua decisão. O aviso tem só o
+nome da conversa, e um clique a abre: nada se aprova por ele. Dá para desligar em **Ajustes › Geral**, que
+também diz se é o Windows que não mostra os avisos.
+
 ## Conversa por voz
 
 O fone de ouvido da caixa de mensagem abre o microfone e o deixa aberto: cada fala vira uma
@@ -380,8 +397,8 @@ mensagem quando você faz uma pausa de quase um segundo, e a resposta é falada 
 escrita. Falar por cima cala a voz e interrompe o agente; se não eram palavras, ela continua de
 onde parou. Com caixas de som funciona, mas com fone é mais fácil interromper.
 
-Permissões, perguntas e planos são avisados em voz alta, mas só se respondem na tela, porque o
-microfone também ouve outras pessoas. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
+Permissões, perguntas e planos só se respondem na tela, porque o microfone também ouve outras pessoas. A
+voz lê a pergunta e as opções; de uma permissão, diz só o tipo da ação, sem o comando nem o caminho. `Esc`, o mesmo botão ou sair da conversa fecham o microfone, e ele
 fecha sozinho após dez minutos sem ninguém falar. Precisa dos modelos de voz e de ditado.
 
 ## Skills, plugins e agentes

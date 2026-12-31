@@ -29,6 +29,7 @@ mod runs;
 mod secrets;
 pub mod servers;
 mod sessions;
+mod setup;
 mod shell;
 mod skills;
 mod source;

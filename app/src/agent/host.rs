@@ -11,12 +11,12 @@ use super::log::log;
 use super::secrets::redact_event;
 use super::sessions::{self, Copy, Mark, Sessions, title_from};
 use super::store::{CLAUDE, Conversation, Store};
-use super::{attach, export, files, git, terminal, trust};
+use super::{attach, export, files, git, setup, terminal, trust};
 use crate::protocol::{
-    Answers, BackFiles, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode, Queued,
-    Status, Task, TaskStage, Tune, find_call, keep_answers, replaces,
+    Account, Answers, BackFiles, Call, Command, ConversationItem, Event, HistoryEntry, ItemChange, Mode,
+    Queued, Status, Step, Task, TaskStage, Tune, find_call, keep_answers, replaces,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -176,6 +176,7 @@ pub async fn serve(
         jobs.clone(),
     );
     let watching = tokio::spawn(watch(paths.claude.clone(), jobs.clone()));
+    let mut checking: Option<tokio::task::JoinHandle<()>> = None;
     outlet.send(Event::Ready);
 
     loop {
@@ -188,7 +189,11 @@ pub async fn serve(
         match command {
             None => break,
             Some(Command::CheckAccount) => {
-                tokio::spawn(check_account(paths.clone(), Arc::clone(&link), outlet.clone()));
+                let check = check_account(paths.clone(), Arc::clone(&link), outlet.clone());
+                // A resposta de uma verificação anterior já não valeria.
+                if let Some(before) = checking.replace(tokio::spawn(check)) {
+                    before.abort();
+                }
             }
             Some(
                 command @ (Command::ListExtensions { .. }
@@ -384,12 +389,51 @@ async fn list_catalog(paths: Paths, work_dir: String, link: Arc<Link>, outlet: O
 }
 
 async fn check_account(paths: Paths, link: Arc<Link>, outlet: Outlet) {
-    match config::load(&paths.providers) {
-        Ok(account) => outlet.send(Event::Account {
-            account: claude::describe(&account, &paths, &link).await,
-        }),
-        Err(error) => outlet.error(&error),
+    let account = match config::load(&paths.providers) {
+        Ok(account) => account,
+        Err(error) => return outlet.error(&error),
+    };
+    let has_key = account.api_key.is_some();
+    let look = async || {
+        let mut setup = setup::look(&paths, has_key).await;
+        if !link.is_installed() {
+            // Baixar pode demorar: enquanto isso, a tela já mostra o resto.
+            outlet.send(Event::Setup { setup: setup.clone() });
+        }
+        setup.bridge = match link.prepare().await {
+            Ok(()) => Step::Ready,
+            Err(error) => Step::Failed(format!("{error:#}")),
+        };
+        setup
+    };
+    // Com tudo no lugar, basta abrir o Claude Code uma vez.
+    let mut known = None;
+    if claude::program(&paths).is_err() || !link.is_installed() {
+        known = Some(look().await);
     }
+    let lacks = known.as_ref().and_then(claude::missing);
+    let described = match lacks {
+        Some(lacks) => Err(anyhow!(lacks)),
+        None => claude::describe(&account, &paths, &link).await,
+    };
+    let (account, setup) = match described {
+        Ok(described) => described,
+        Err(error) => {
+            log(format!("Claude indisponível: {error:#}"));
+            let setup = match known {
+                Some(setup) => setup,
+                None => look().await,
+            };
+            let account = Account {
+                has_key,
+                problem: Some(format!("{error:#}")),
+                ..Account::default()
+            };
+            (account, setup)
+        }
+    };
+    outlet.send(Event::Setup { setup });
+    outlet.send(Event::Account { account });
 }
 
 struct Host {

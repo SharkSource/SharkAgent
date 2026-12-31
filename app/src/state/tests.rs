@@ -3,9 +3,9 @@
 use super::*;
 use crate::action::Stage;
 use crate::protocol::{
-    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, Extension, ModelItem, OldId,
-    OldItem, OldKind, Origin, PLAN, Place, QUESTIONS, Scope, Server, ServerStage, Skill, SkillSource,
-    SkillUse, StoreItem, Task, TaskStage, Terms, Tune,
+    AgentItem, Always, Answer, BackFiles, Brought, Call, CommandItem, Display, Extension, Login, ModelItem,
+    OldId, OldItem, OldKind, Origin, PLAN, Place, QUESTIONS, Scope, Server, ServerStage, Setup, Skill,
+    SkillSource, SkillUse, Step as BridgeStep, StoreItem, Task, TaskStage, Terms, Tune, Way,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -355,6 +355,190 @@ fn voice_never_grants_a_permission() {
     assert_eq!(state.said("Sim, pode."), []);
     assert_eq!(state.signal("s"), Signal::Waiting);
     assert_eq!(state.talk_status(), Some("Responda no cartão acima"));
+}
+
+#[test]
+fn the_voice_reads_the_question_but_not_the_command() {
+    let mut state = started();
+    (state.has_voice, state.has_dictation) = (true, true);
+    state.event(end(true));
+    state.toggle_talk();
+    state.said("Prepare o banco.");
+    state.event(Event::Reading {
+        session_id: "s".into(),
+        id: None,
+    });
+    let request = |id: &str, tool: &str, input: Value| Event::PermissionRequest {
+        session_id: "s".into(),
+        id: id.into(),
+        call: String::new(),
+        tool: tool.into(),
+        input,
+        terms: Terms::default(),
+    };
+    state.event(request("p", "Bash", json!({ "command": "apagar segredo" })));
+    let said = spoken(&mut state).0;
+    assert!(
+        said.contains("rodar um comando") && !said.contains("segredo"),
+        "{said}"
+    );
+    state.current_mut().unwrap().front_since -= Duration::from_secs(1);
+    assert_eq!(state.decide("p", Reply::Allow).len(), 1);
+
+    let option = |label: &str| json!({ "label": label, "description": "só na tela" });
+    let questions = json!({ "questions": [
+        { "question": "Qual banco usar?", "header": "Banco", "options": [option("SQLite"), option("Postgres")] },
+        { "question": "Qual nome dar?", "header": "Nome", "options": [] },
+    ]});
+    state.event(request("q", QUESTIONS, questions));
+    let said = spoken(&mut state).0;
+    let expected =
+        "Tenho algumas perguntas.|Qual banco usar?|As opções são: SQLite, ou Postgres.|Responda na tela.";
+    assert_eq!(said, expected);
+    assert_eq!(spoken(&mut state).0, "", "uma vez só");
+    state.pick("q", 0);
+    state.respond("q");
+    assert_eq!(spoken(&mut state).0, "Qual nome dar?|Responda na tela.");
+    state.show_question("q", 0);
+    assert_eq!(spoken(&mut state).0, "", "voltar não repete");
+
+    // Um subagente que pede depois do fim da resposta também é ouvido.
+    state.decline();
+    state.event(end(true));
+    state.reading = None;
+    state.event(request("r", "Write", json!({ "file_path": "a.txt" })));
+    assert!(
+        spoken(&mut state)
+            .0
+            .starts_with("Preciso da sua permissão para gravar")
+    );
+}
+
+#[test]
+fn windows_is_told_only_what_happened() {
+    let mut state = started();
+    state.notices.clear();
+    let told = |state: &mut State, event: Event| {
+        state.event(event);
+        let notices = std::mem::take(&mut state.notices);
+        notices
+            .into_iter()
+            .map(|notice| (notice.title, notice.text))
+            .collect::<Vec<_>>()
+    };
+    let title = "olá".to_owned();
+    let request = Event::PermissionRequest {
+        session_id: "s".into(),
+        id: "p".into(),
+        call: String::new(),
+        tool: "Bash".into(),
+        input: json!({ "command": "apagar segredo" }),
+        terms: Terms::default(),
+    };
+    assert_eq!(
+        told(&mut state, request),
+        [(title.clone(), "O Claude espera a sua decisão")]
+    );
+    assert_eq!(told(&mut state, delta("segredo")), []);
+    assert_eq!(
+        told(&mut state, end(true)),
+        [(title.clone(), "O Claude terminou")]
+    );
+    assert_eq!(told(&mut state, end(false)), [], "quem interrompeu foi o usuário");
+    let failure = Event::Error {
+        session_id: Some("s".into()),
+        message: "segredo".into(),
+    };
+    assert_eq!(told(&mut state, failure), []);
+    let failed = [(title, "O Claude parou por causa de um erro")];
+    assert_eq!(told(&mut state, end(false)), failed);
+}
+
+#[test]
+fn the_first_use_says_what_is_missing() {
+    use super::setup::Stage;
+    let mut state = State::new("C:/a".into());
+    state.event(Event::Ready);
+    assert!(state.lacking().is_none() && state.has_box(), "ainda não se sabe");
+    let line = |item: Item| (item.stage, item.about, item.act);
+    let working = |about: &str, act| (Stage::Working, about.to_owned(), act);
+    let mut setup = Setup::default();
+    state.event(Event::Setup { setup: setup.clone() });
+    assert!(state.lacking().is_some() && !state.has_box());
+    let missing = (
+        Stage::Lacking,
+        "Não está instalado".to_owned(),
+        Some(Act::Install),
+    );
+    assert_eq!(line(state.program_item()), missing);
+    assert_eq!(state.account_item().stage, Stage::Later);
+    assert_eq!(state.bridge_item().stage, Stage::Working, "ainda baixa");
+
+    // A instalação falha, depois dá certo, e a tela verifica de novo.
+    assert_eq!(state.extend(Extension::InstallClaude).len(), 1);
+    let installing = working(
+        "Instalando, pode levar alguns minutos",
+        Some(Act::Stop("claude:")),
+    );
+    assert_eq!(line(state.program_item()), installing);
+    let ended = |item: &str, problem: Option<&str>| Event::Extended {
+        item: item.into(),
+        problem: problem.map(str::to_owned),
+        news: None,
+    };
+    state.event(ended("claude:", Some("sem rede")));
+    assert_eq!(state.program_item().about, "sem rede");
+    state.extend(Extension::InstallClaude);
+    assert_eq!(state.event(ended("claude:", None)), [Command::CheckAccount]);
+    assert_eq!(line(state.program_item()), working("Verificando", None));
+    (setup.version, setup.bridge) = (Some("2.1.358".into()), BridgeStep::Failed("sem rede".into()));
+    state.event(Event::Setup { setup: setup.clone() });
+    assert_eq!(state.program_item().stage, Stage::Done);
+    assert_eq!(
+        line(state.bridge_item()),
+        (Stage::Lacking, "sem rede".into(), Some(Act::Retry))
+    );
+    let nobody = (
+        Stage::Lacking,
+        "Nenhuma conta conectada".to_owned(),
+        Some(Act::SignIn),
+    );
+    assert_eq!(line(state.account_item()), nobody);
+    state.extend(Extension::SignIn(Way::Plan));
+    assert_eq!(state.account_item().act, Some(Act::Stop("account:")));
+    let stop = Command::StopExtending {
+        item: "account:".into(),
+    };
+    assert_eq!(state.stop_setup("account:"), [stop]);
+    assert_eq!(state.event(ended("account:", None)), [Command::CheckAccount]);
+
+    // Com tudo certo, a página dá lugar ao Início, e o que estava escrito continua lá.
+    state.draft.text = "guardado".into();
+    let login = Login {
+        name: "ana@exemplo.test".into(),
+        about: "Plano Pro".into(),
+    };
+    (setup.login, setup.bridge) = (Some(login), BridgeStep::Ready);
+    state.event(Event::Error {
+        session_id: None,
+        message: "a lista não veio".into(),
+    });
+    assert_eq!(state.shown_error(), None, "a página já diz o motivo");
+    let trust = FolderTrust {
+        folder: "C:/a".into(),
+        trusted: None,
+        ..FolderTrust::default()
+    };
+    state.event(Event::Folder { trust });
+    assert!(state.unanswered_folder().is_none(), "uma coisa por vez");
+    state.show(Page::Rules);
+    assert!(state.unanswered_folder().is_some(), "nos Ajustes, continua");
+    state.show(Page::New);
+    let asked = state.event(Event::Setup { setup });
+    assert!(asked.contains(&Command::ListConversations) && state.error.is_none());
+    assert_eq!(state.account_item().about, "Plano Pro");
+    assert!(state.lacking().is_none() && state.has_box());
+    assert_eq!(state.composing().text, "guardado");
 }
 
 #[test]

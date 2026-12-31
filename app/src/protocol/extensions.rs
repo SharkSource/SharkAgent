@@ -1,6 +1,6 @@
 //! O que o Claude Code tem além dele mesmo: skills, plugins, lojas, agentes e servidores MCP.
 
-use super::{Brought, ExtraFolder, OldId, Rule};
+use super::{Brought, ExtraFolder, OldId, Rule, Way};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,6 +210,11 @@ pub enum Extension {
     BringOld(Vec<OldId>),
     /// Apaga as chaves que só as versões 1.x usavam.
     EraseOldKeys,
+    InstallClaude,
+    UpdateClaude,
+    /// Abre o navegador para o usuário entrar na conta do Claude.
+    SignIn(Way),
+    SignOut,
 }
 
 /// O que uma mudança muda, e que lista fazer de novo.
@@ -223,6 +228,8 @@ pub enum Subject {
     Memory,
     /// O que ficou das versões 1.x e o Claude Code não vê.
     Old,
+    /// O próprio Claude Code e a conta.
+    Claude,
 }
 
 impl Extension {
@@ -254,6 +261,8 @@ impl Extension {
             Self::Notes(_) => "notes:".to_owned(),
             Self::BringOld(_) => "old:".to_owned(),
             Self::EraseOldKeys => "old-keys:".to_owned(),
+            Self::InstallClaude | Self::UpdateClaude => "claude:".to_owned(),
+            Self::SignIn(_) | Self::SignOut => "account:".to_owned(),
         }
     }
 
@@ -278,7 +287,13 @@ impl Extension {
             }
             Self::MemorySaved(_) | Self::RemoveMemory(_) | Self::Notes(_) => Subject::Memory,
             Self::EraseOldKeys => Subject::Old,
+            Self::InstallClaude | Self::UpdateClaude | Self::SignIn(_) | Self::SignOut => Subject::Claude,
         }
+    }
+
+    /// Pode levar minutos, e o usuário pode desistir no meio.
+    pub fn can_stop(&self) -> bool {
+        matches!(self, Self::Login(_) | Self::SignIn(_) | Self::InstallClaude)
     }
 }
 

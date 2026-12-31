@@ -57,10 +57,16 @@ Name: "{userdesktop}\SharkAgent"; Filename: "{app}\SharkAgent.exe"; WorkingDir: 
 ; Fica quando ainda há outro app nela.
 [UninstallDelete]
 Type: dirifempty; Name: "{userprograms}\SharkApps"
+; O ícone dos avisos do Windows.
+Type: files; Name: "{userappdata}\SharkAgent\shark.png"
 ; O instalador que a atualização baixou.
 Type: filesandordirs; Name: "{userappdata}\SharkAgent\update"
 ; A ponte com o Claude Code e o SDK dela, que o app baixa de novo se precisar.
 Type: filesandordirs; Name: "{userappdata}\SharkAgent\bridge"
+
+; O nome e o ícone do app nos avisos do Windows, que o app grava ao mostrar o primeiro.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\SharkSource.SharkAgent"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\SharkAgent.exe"; WorkingDir: "{userdocs}"; Description: "Abrir o SharkAgent"; Flags: nowait postinstall skipifsilent

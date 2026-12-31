@@ -55,13 +55,18 @@ A lateral dá acesso a Início, Procurar, Projetos, Ajustes e conversas a partir
 
 ## Primeiro uso
 
-Uma lista de verificação, que some quando tudo está certo:
+Uma página no lugar do Início, só enquanto falta algo. A lateral continua, e as conversas podem ser lidas. Uma linha por item, com o botão que o resolve:
 
-1. **Claude Code instalado.** Se faltar: botão que abre a página oficial de instalação e outro que verifica de novo.
+1. **Claude Code instalado.** Se faltar: "Instalar", que mostra o comando do instalador oficial antes de rodá-lo, e "Ver página".
 2. **Versão aceita.** Se for antiga: botão "Atualizar", que roda `claude update`.
-3. **Conta conectada.** Se não: "Entrar", que roda o login do Claude Code no navegador.
-4. **Ponte pronta.** Baixa o SDK, com progresso.
-5. **Dados da versão antiga.** Só aparece se houver: leva à página Dados da versão 1.x. Até a etapa 11, um aviso no Início, que some quando é visto ou fechado, faz esse papel.
+3. **Conta conectada.** Se não: "Entrar", que roda o login do Claude Code no navegador, com a assinatura. "Outra forma" tem a conta do Console, o login da empresa e a chave de API. Enquanto espera: "Termine no navegador" e "Cancelar".
+4. **Componente de ligação.** O app baixa o SDK sozinho. Sem rede: o motivo e "Tentar de novo".
+
+Os dados da versão antiga não entram na lista: um aviso no Início, que some quando é visto ou fechado, leva à página deles.
+
+## Avisos do Windows
+
+Só com a janela fora de foco. Mostram o nome da conversa e "O Claude terminou", "O Claude espera a sua decisão" ou "O Claude parou por causa de um erro". Um clique abre a conversa. Não têm botões nem nada da resposta. A chave fica em Ajustes › Geral, que também diz quando é o Windows que não os mostra.
 
 ## Início
 

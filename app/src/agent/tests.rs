@@ -6,10 +6,11 @@ use super::servers::{self, ServerForm};
 use super::source::GitHub;
 use super::{Agent, events::uuid, spawn};
 use crate::protocol::{
-    AgentFile, Answer, Answers, BackFiles, Call, Catalog, Command, ConversationItem, Display, Effect, Event,
-    Extension, ExtraFolder, FolderTrust, HistoryEntry, ItemChange, Memory, MemoryKind, Mode, Offer, Origin,
-    PLAN, PageAsk, PageReply, PageState, PageTrouble, Place, Plugin, QUESTIONS, ReviewItem, Rule, RuleBook,
-    Scope, Server, ServerStage, Skill, SkillSource, SkillUse, Source, Task, TaskStage, Terms, Tune,
+    self, AgentFile, Answer, Answers, BackFiles, Call, Catalog, Command, ConversationItem, Display, Effect,
+    Event, Extension, ExtraFolder, FolderTrust, HistoryEntry, ItemChange, Login, Memory, MemoryKind, Mode,
+    Offer, Origin, PLAN, PageAsk, PageReply, PageState, PageTrouble, Place, Plugin, QUESTIONS, ReviewItem,
+    Rule, RuleBook, Scope, Server, ServerStage, Setup, Skill, SkillSource, SkillUse, Source, Step, Task,
+    TaskStage, Terms, Tune, Way,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -547,6 +548,169 @@ async fn describes_the_claude_account() {
     assert!(found.has_key && found.models.is_empty());
     assert!(found.problem.unwrap().contains("claude update"));
     assert!(!format!("{:?}", fixture.seen).contains("sk-outra"));
+    fixture.close().await;
+}
+
+impl Fixture {
+    /// O que há e o que falta, pela última notícia antes da conta.
+    async fn setup(&mut self) -> (Setup, protocol::Account) {
+        self.send(Command::CheckAccount);
+        let mut last = Setup::default();
+        let account = self
+            .until(|event| match event {
+                Event::Setup { setup } => {
+                    last = setup.clone();
+                    None
+                }
+                Event::Account { account } => Some(account.clone()),
+                _ => None,
+            })
+            .await;
+        (last, account)
+    }
+
+    /// O que o Claude Code de mentira diz de si.
+    fn pretend(&self, state: Value) {
+        write(self.root.join("claude/fake.json"), &state.to_string());
+    }
+}
+
+#[tokio::test]
+async fn says_what_is_missing_and_fixes_it() {
+    let mut fixture = Fixture::new();
+    let login = Login {
+        name: "ana@exemplo.test".into(),
+        about: "Plano Pro".into(),
+    };
+    let (setup, account) = fixture.setup().await;
+    assert!(setup.is_ready() && account.problem.is_none());
+    assert_eq!(
+        (setup.version.as_deref(), &setup.login),
+        (Some("9.0.0"), &Some(login.clone()))
+    );
+
+    // Antigo demais: nem pergunta pela conta. Atualizado, volta a servir.
+    fixture.pretend(json!({ "version": "2.0.0" }));
+    let (setup, account) = fixture.setup().await;
+    assert_eq!((setup.version.as_deref(), setup.outdated), (Some("2.0.0"), true));
+    assert!(account.problem.unwrap().contains("Ajustes › Conta") && account.models.is_empty());
+    let news = fixture.extend(Extension::UpdateClaude).await.unwrap();
+    assert_eq!(
+        news.as_deref(),
+        Some("Claude Code atualizado para a versão 9.0.0")
+    );
+    let news = fixture.extend(Extension::UpdateClaude).await.unwrap();
+    assert_eq!(news.as_deref(), Some("Já é a versão mais recente do Claude Code"));
+
+    // Sair e entrar.
+    assert_eq!(fixture.extend(Extension::SignOut).await, Ok(None));
+    let (setup, account) = fixture.setup().await;
+    assert_eq!((setup.login, setup.bridge), (None, Step::Ready));
+    assert!(account.problem.unwrap().contains("sem uma conta"));
+    let refused = fixture.extend(Extension::SignIn(Way::Console)).await.unwrap_err();
+    assert!(refused.contains("Request was denied"), "{refused}");
+    // Quem desiste no navegador não fica preso.
+    let waiting = Extension::SignIn(Way::Company);
+    let (item, work_dir) = (waiting.item(), String::new());
+    fixture.send(Command::Extend {
+        change: waiting,
+        work_dir,
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fixture.send(Command::StopExtending { item: item.clone() });
+    let stopped = |event: &Event| {
+        matches!(event, Event::Extended { item: about, problem: None, .. } if *about == item).then_some(())
+    };
+    fixture.until(stopped).await;
+    assert_eq!(fixture.extend(Extension::SignIn(Way::Plan)).await, Ok(None));
+    assert_eq!(fixture.setup().await.0.login, Some(login));
+
+    // Uma chave dispensa a conta.
+    fixture.pretend(json!({ "out": true }));
+    config::save_key(&fixture.root.join("providers.json"), Some("sk-uma-chave-nova")).unwrap();
+    let (setup, account) = fixture.setup().await;
+    assert!(setup.is_ready() && setup.login.is_none() && account.has_key);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn installs_claude_code_when_it_is_not_here() {
+    let mut fixture = Fixture::new();
+    fixture.close().await;
+    let mut paths = paths(&fixture.root);
+    let ready = fixture.root.join("claude.cmd");
+    let (there, installer) = (
+        fixture.root.join("novo/claude.cmd"),
+        fixture.root.join("instala.cmd"),
+    );
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    paths.program = Some(there.clone());
+    paths.installer = Some(installer.clone());
+    fixture.agent = Some(spawn(paths).unwrap());
+    let (setup, account) = fixture.setup().await;
+    assert_eq!((setup.version, setup.bridge), (None, Step::Ready));
+    assert!(account.problem.unwrap().contains("não foi encontrado"));
+
+    write(
+        installer.clone(),
+        "@echo Checksum verification failed 1>&2\r\n@exit 1\r\n",
+    );
+    let failed = fixture.extend(Extension::InstallClaude).await.unwrap_err();
+    assert!(
+        failed.ends_with("falhou: Checksum verification failed"),
+        "{failed}"
+    );
+    write(installer.clone(), "@exit 0\r\n");
+    let failed = fixture.extend(Extension::InstallClaude).await.unwrap_err();
+    assert!(failed.contains("não foi encontrado"), "{failed}");
+    let copy = format!("@copy \"{}\" \"{}\" >nul\r\n", ready.display(), there.display());
+    write(installer, &copy);
+    assert_eq!(fixture.extend(Extension::InstallClaude).await, Ok(None));
+    let (setup, account) = fixture.setup().await;
+    assert!(setup.is_ready() && !account.models.is_empty());
+    fixture.close().await;
+}
+
+/// Sem rede no primeiro uso, o componente não vem, e o resto continua à vista.
+#[tokio::test]
+async fn shows_the_rest_while_the_bridge_is_missing() {
+    let mut fixture = Fixture::new();
+    fixture.close().await;
+    std::fs::remove_dir_all(fixture.root.join("bridge")).unwrap();
+    let mut paths = paths(&fixture.root);
+    // Um arquivo no lugar da pasta: nada pode ser gravado nela.
+    paths.bridge = fixture.root.join("bloqueada");
+    write(paths.bridge.clone(), "");
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+    let link = super::bridge::Link::new(paths.bridge.clone(), client);
+    assert!(!link.is_installed());
+    let problem = format!("{:#}", link.prepare().await.unwrap_err());
+    assert!(problem.contains("confira a internet"), "{problem}");
+    let setup = super::setup::look(&paths, false).await;
+    assert!(setup.has_program() && setup.has_account() && !setup.is_ready());
+}
+
+/// Só pergunta: não entra, não sai e não atualiza.
+#[tokio::test]
+#[ignore = "usa o Claude real"]
+async fn real_claude_describes_the_account() {
+    let mut fixture = Fixture::real("haiku").await;
+    let (setup, account) = fixture.setup().await;
+    assert!(setup.is_ready() && account.problem.is_none());
+    let paths = Paths::new(
+        fixture.root.join("providers.json"),
+        config::home().join(".claude"),
+    );
+    let looked = super::setup::look(&paths, false).await;
+    // Pelo SDK ou pelo comando, a conta é a mesma. Sem mostrar qual, se não for.
+    assert!(
+        looked.login == setup.login && looked.login.is_some(),
+        "as contas diferem"
+    );
+    assert_eq!(looked.version, setup.version);
     fixture.close().await;
 }
 

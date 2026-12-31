@@ -378,11 +378,16 @@ impl State {
             _ => Answers::new(),
         };
         conversation.settle(&permission.call, answer.is_denied(), &answers);
-        vec![Command::PermissionResponse {
+        let response = Command::PermissionResponse {
             session_id: conversation.item.session_id.clone(),
             id: permission.id,
             answer,
-        }]
+        };
+        if self.talk.is_some() {
+            // O resto da pergunta não interessa mais.
+            self.read_along();
+        }
+        vec![response]
     }
 
     /// Move o destaque do cartão. Em uma pergunta de escolha única, já escolhe.

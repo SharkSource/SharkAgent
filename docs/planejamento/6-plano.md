@@ -141,6 +141,8 @@ Regras para todas as etapas:
 - **Depende de:** etapas 4 e 10.
 - **Conferir:** simular cada falta: sem Claude Code, versão antiga, sem login e sem rede. Uma permissão durante a conversa por voz só aceita clique.
 - **Pronto:** alguém que nunca usou o app envia a primeira mensagem sem ajuda.
+- **Escolhas (31/12/2026):** uma página no lugar do Início, só enquanto falta algo. O app roda o instalador oficial, depois de mostrar o comando. "Entrar" usa a assinatura, e um menu tem as outras formas. O aviso do Windows só diz o nome da conversa e o que houve, sem botões. A voz lê a pergunta e as opções, mas de uma permissão diz só o tipo da ação.
+- **Situação:** construída em 31/12/2026. As quatro faltas foram conferidas na janela, com instalação e contas fictícias, até a primeira mensagem. **Limites:** o instalador oficial não foi rodado, para não mexer no Claude Code deste computador; o erro dele foi conferido com o PowerShell de verdade. O login pela tela só foi feito com um Claude Code de mentira. Os avisos estão desligados no Windows deste computador: falta ver um na tela e clicar nele. As frases novas da voz foram conferidas só como texto, porque os modelos de voz não estão neste computador. A falta do Node só é resolvida na etapa 12.
 
 ## Etapa 12 — Publicar a 2.0.0
 

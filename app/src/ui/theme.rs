@@ -267,6 +267,10 @@ pub mod glyph {
     pub const SPEAKER: &str = "\u{E7F5}";
     pub const SEND: &str = "\u{E724}";
     pub const SHRINK: &str = RESTORE;
+    pub const ERROR: &str = "\u{E783}";
+    pub const WAIT: &str = "\u{E823}";
+    pub const PEOPLE: &str = "\u{E716}";
+    pub const NOTICE: &str = "\u{EA8F}";
 }
 
 /// Todo ícone tem 16px e ocupa uma coluna de 16, para os rótulos se alinharem.

@@ -272,6 +272,7 @@ impl Console {
             | Event::Rules { .. }
             | Event::Memory { .. }
             | Event::Old { .. }
+            | Event::Setup { .. }
             | Event::Store { .. }
             | Event::Extended { .. }
             | Event::Offers { .. }

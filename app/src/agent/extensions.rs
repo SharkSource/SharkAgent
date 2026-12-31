@@ -11,7 +11,7 @@ use super::incoming::{self, Adding, Staged};
 use super::log::log;
 use super::plugins::{self, Cache};
 use super::source::Tree;
-use super::{memory, migration, rules, servers, skills, trust};
+use super::{memory, migration, rules, servers, setup, skills, trust};
 use crate::protocol::{Command, Event, Extension, OldId, ReviewItem, Scope, Server, ServerStage, Subject};
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::Client;
@@ -96,8 +96,8 @@ impl Keeper {
             }
             Command::Extend { change, work_dir } => {
                 let item = change.item();
-                // O login fica esperando o navegador e pode ser abandonado; as outras vão até o fim.
-                if matches!(change, Extension::Login(_)) {
+                // Um login fica esperando o navegador e pode ser abandonado; as outras vão até o fim.
+                if change.can_stop() {
                     self.start(&item, async move { this.extend(change, work_dir).await });
                 } else {
                     tokio::spawn(async move { this.extend(change, work_dir).await });
@@ -368,6 +368,9 @@ impl Keeper {
     async fn extend(&self, change: Extension, work_dir: String) {
         let item = change.item();
         let subject = change.subject();
+        if subject == Subject::Claude {
+            return self.tend(change).await;
+        }
         let result = if let Extension::Login(name) = &change {
             // Sem a vez das mudanças: pode levar minutos.
             async { self.cli(&work_dir)?.login(name).await }
@@ -417,7 +420,29 @@ impl Keeper {
             // A tela pede a lista de novo.
             Subject::Servers | Subject::Stores => {}
             Subject::Old => self.list_old().await,
+            Subject::Claude => {}
         }
+        let (news, problem) = match result {
+            Ok(news) => (news, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        self.outlet.send(Event::Extended { item, problem, news });
+    }
+
+    /// O próprio Claude Code e a conta. A tela verifica de novo depois.
+    async fn tend(&self, change: Extension) {
+        let item = change.item();
+        if change == Extension::UpdateClaude {
+            // Para soltarem o programa que vai ser trocado.
+            self.renew().await;
+        }
+        let result = match change {
+            Extension::InstallClaude => setup::install(&self.paths).await.map(|()| None),
+            Extension::UpdateClaude => setup::update(&self.paths).await.map(Some),
+            Extension::SignIn(way) => setup::sign_in(&self.paths, way).await.map(|()| None),
+            _ => setup::sign_out(&self.paths).await.map(|()| None),
+        };
+        self.renew().await;
         let (news, problem) = match result {
             Ok(news) => (news, None),
             Err(error) => (None, Some(format!("{error:#}"))),
@@ -519,7 +544,13 @@ impl Keeper {
                 self.write(migration::erase_keys).await?;
                 return Ok(Some("As chaves antigas foram apagadas".to_owned()));
             }
-            Extension::ServerSaved(_) | Extension::Login(_) | Extension::MemorySaved(_) => {}
+            Extension::ServerSaved(_)
+            | Extension::Login(_)
+            | Extension::MemorySaved(_)
+            | Extension::InstallClaude
+            | Extension::UpdateClaude
+            | Extension::SignIn(_)
+            | Extension::SignOut => {}
         }
         Ok(None)
     }

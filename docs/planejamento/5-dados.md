@@ -63,7 +63,7 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | `view` | Novo: modo de exibição padrão |
 | `panel_width` | Novo: largura do painel à direita |
 | `bypass_allowed` | Novo: mostra "Sem perguntas" no seletor. Desligado por padrão |
-| `notifications` | Novo: avisos do Windows |
+| `notices_off` | Novo: sem os avisos do Windows, que vêm ligados |
 | `old_seen` | Novo: o aviso sobre os dados da versão 1.x já foi visto. O que já foi copiado não é anotado: o app olha o que o Claude Code tem |
 
 ### Demais
@@ -101,7 +101,8 @@ O nome e o arquivamento **não** ficam aqui: são gravados no Claude Code, para 
 | Regras, pastas extras e hooks | Ajustes › Permissões | `settings.json` de cada origem; os da empresa, SDK (`resolveSettings`) | Campo `permissions` do `settings.json`; hooks não se alteram pelo app |
 | `CLAUDE.md` e `.claude/rules` | Ajustes › Memória | Arquivo | Arquivo, por `disk::replace` |
 | Anotações do Claude | Ajustes › Memória | `~/.claude/projects/<projeto>/memory` | Arquivo; ligar e desligar, `autoMemoryEnabled` do `settings.json` |
-| Conta | Primeiro uso, Ajustes › Conta | SDK (`accountInfo`) | `claude auth …` |
+| Conta | Primeiro uso, Ajustes › Conta | SDK (`accountInfo`) ou `claude auth status` | `claude auth login` e `logout` |
+| Instalação e versão | Primeiro uso, Ajustes › Conta | `claude --version` | Instalador oficial e `claude update` |
 
 ## Índices
 

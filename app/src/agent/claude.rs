@@ -16,7 +16,8 @@ use super::sessions::{COMPACTED, is_interrupted, output};
 use super::{servers, trust};
 use crate::protocol::{
     self, AgentItem, Answer, BackFiles, Call, Catalog, CommandItem, Context as Usage, HistoryEntry, Limit,
-    Mode, ModelItem, Origin, PageReply, Place, RETRYING, Server, ServerStage, Status, Task, TaskStage, Tune,
+    Mode, ModelItem, Origin, PageReply, Place, RETRYING, Server, ServerStage, Setup, Status, Step, Task,
+    TaskStage, Tune,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -43,8 +44,8 @@ pub const MADE_UP: &str = "<synthetic>";
 pub const NOTHING: &str = "No response requested.";
 /// A mais antiga com que o app foi feito para funcionar.
 const OLDEST: [u32; 3] = [2, 1, 261];
-const SIGNED_OUT: &str =
-    "o Claude Code está sem uma conta; abra um terminal, rode \"claude auth login\" e tente de novo";
+const MISSING: &str = "o Claude Code não foi encontrado; instale-o em Ajustes › Conta";
+const SIGNED_OUT: &str = "o Claude Code está sem uma conta; entre nela em Ajustes › Conta, ou com \"claude auth login\" no terminal";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -121,12 +122,44 @@ fn find_claude() -> Result<PathBuf> {
     folders
         .iter()
         .find_map(|folder| program_in(folder))
-        .context("o Claude Code não foi encontrado; instale-o e faça login para usar o Claude")
+        .context(MISSING)
 }
 
 /// O programa do Claude Code que o app usa.
 pub fn program(paths: &Paths) -> Result<PathBuf> {
-    paths.program.clone().map_or_else(find_claude, Ok)
+    let program = paths.program.clone().map_or_else(find_claude, Ok)?;
+    // Nos testes, um nome solto escolhe o problema.
+    ensure!(program.is_relative() || program.is_file(), MISSING);
+    Ok(program)
+}
+
+/// O app usa funções que as versões mais antigas não têm.
+pub fn is_outdated(version: &str) -> bool {
+    let mut numbers = version.split('.').map_while(|number| number.parse::<u32>().ok());
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(a), Some(b), Some(c)) => [a, b, c] < OLDEST,
+        _ => false,
+    }
+}
+
+/// O que falta, em uma frase; nada, se está tudo pronto.
+pub fn missing(setup: &Setup) -> Option<String> {
+    let Some(version) = &setup.version else {
+        return Some(MISSING.to_owned());
+    };
+    if setup.outdated {
+        return Some(outdated(version));
+    }
+    if let Step::Failed(reason) = &setup.bridge {
+        return Some(reason.clone());
+    }
+    (!setup.has_account()).then(|| SIGNED_OUT.to_owned())
+}
+
+fn outdated(version: &str) -> String {
+    format!(
+        "o Claude Code {version} é antigo demais; atualize-o em Ajustes › Conta, ou com \"claude update\" no terminal"
+    )
 }
 
 fn program_in(folder: &Path) -> Option<PathBuf> {
@@ -170,17 +203,13 @@ fn folder_options(paths: &Paths, work_dir: &Path, trusted: bool) -> Result<Value
 /// O que impede de usar este Claude Code, dito antes de o usuário mandar uma mensagem.
 fn check(started: &Value, has_key: bool) -> Result<()> {
     let version = started["claude_code_version"].as_str().unwrap_or_default();
-    let mut numbers = version.split('.').map_while(|number| number.parse::<u32>().ok());
-    if let (Some(a), Some(b), Some(c)) = (numbers.next(), numbers.next(), numbers.next()) {
-        ensure!(
-            [a, b, c] >= OLDEST,
-            "o Claude Code {version} é antigo demais; abra um terminal e rode \"claude update\""
-        );
-    }
-    let account = &started["account"];
-    let signed_out = account["tokenSource"] == "none" && account["apiKeySource"].is_null();
-    ensure!(!signed_out || has_key, SIGNED_OUT);
+    ensure!(!is_outdated(version), outdated(version));
+    ensure!(!is_signed_out(&started["account"]) || has_key, SIGNED_OUT);
     Ok(())
+}
+
+fn is_signed_out(account: &Value) -> bool {
+    account["tokenSource"] == "none" && account["apiKeySource"].is_null()
 }
 
 impl Claude {
@@ -1040,30 +1069,27 @@ pub async fn catalog(account: &Account, paths: &Paths, work_dir: &Path, link: &L
     consult(account, options, link, questions).await
 }
 
-/// Nunca falha: sem o Claude Code, traz o motivo e nenhum modelo.
-pub async fn describe(account: &Account, paths: &Paths, link: &Link) -> protocol::Account {
-    let found = models(account, paths, link).await.and_then(|(known, no_fast)| {
-        ensure!(!known.is_empty(), "o Claude Code não informou nenhum modelo");
-        Ok((choose(known, &account.models), no_fast))
-    });
-    let (models, no_fast, problem) = match found {
-        Ok((models, no_fast)) => (models, no_fast, None),
-        Err(error) => {
-            log(format!("Claude indisponível: {error:#}"));
-            (Vec::new(), None, Some(format!("{error:#}")))
-        }
-    };
-    protocol::Account {
-        models,
+/// O que o Claude Code informa ao abrir, sem gastar cota.
+pub async fn describe(account: &Account, paths: &Paths, link: &Link) -> Result<(protocol::Account, Setup)> {
+    let (known, no_fast, setup) = models(account, paths, link).await?;
+    ensure!(!known.is_empty(), "o Claude Code não informou nenhum modelo");
+    let described = protocol::Account {
+        models: choose(known, &account.models),
         has_key: account.api_key.is_some(),
-        problem,
+        problem: None,
         no_fast,
-    }
+    };
+    Ok((described, setup))
 }
 
 /// Os modelos da conta, com o padrão dela em primeiro, e o esforço que cada um usa. Diz também
 /// por que ela não pode usar o modo rápido, se não puder.
-async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<(Vec<ModelItem>, Option<String>)> {
+async fn models(
+    account: &Account,
+    paths: &Paths,
+    link: &Link,
+) -> Result<(Vec<ModelItem>, Option<String>, Setup)> {
+    let has_key = account.api_key.is_some();
     let questions = async |chat: &Chat, started: Value| {
         let mut models = Vec::new();
         for (mut model, thinks) in offered(&started) {
@@ -1075,7 +1101,18 @@ async fn models(account: &Account, paths: &Paths, link: &Link) -> Result<(Vec<Mo
             models.push(model);
         }
         let no_fast = started["fast_mode_disabled_reason"].as_str();
-        Ok((models, no_fast.map(str::to_owned)))
+        let who = &started["account"];
+        // Com uma chave, o que ele diz da conta pode ser dela.
+        let signed_in = !is_signed_out(who) && (!has_key || who["email"].is_string());
+        let version = started["claude_code_version"].as_str();
+        let setup = Setup {
+            version: Some(version.unwrap_or_default().to_owned()),
+            outdated: false,
+            login: signed_in.then(|| super::setup::login(who)),
+            has_key,
+            bridge: Step::Ready,
+        };
+        Ok((models, no_fast.map(str::to_owned), setup))
     };
     let mut options = options(paths.program.as_ref(), &std::env::temp_dir())?;
     // Só ligado o Claude Code diz se a conta pode usá-lo. Nada é enviado ao modelo.

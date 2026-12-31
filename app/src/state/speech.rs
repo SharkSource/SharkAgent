@@ -1,8 +1,9 @@
 //! Leitura em voz alta, ditado e conversa por voz.
 
-use super::decision::Kind;
+use super::decision::{Kind, Permission, Question};
 use super::draft::append;
 use super::{Commands, Entry, Page, State};
+use crate::action::Icon;
 use crate::voice::script::{self, Part};
 
 /// Resposta sendo lida em voz alta.
@@ -17,8 +18,8 @@ pub struct Reading {
     pub sounding: bool,
     /// Resposta em que a leitura está e quantas partes dela já foram entregues.
     at: (usize, usize),
-    /// Último pedido de permissão avisado em voz alta.
-    warned: Option<String>,
+    /// Último pedido avisado em voz alta, e quantas perguntas dele.
+    warned: Option<(String, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -39,6 +40,48 @@ pub enum Talk {
     Hearing,
     /// Transcrevendo o que ela disse.
     Understanding,
+}
+
+/// O que a voz diz de um pedido. De uma ação, só o tipo: o comando e o caminho estão no cartão, que é
+/// onde se responde.
+fn spoken(permission: &Permission, first: bool) -> String {
+    let form = match &permission.kind {
+        Kind::Plan => return "O plano está pronto. Responda na tela.".to_owned(),
+        Kind::Action { .. } => {
+            let what = match permission.action.icon {
+                Icon::Read => "para ler um arquivo",
+                Icon::Edit => "para alterar um arquivo",
+                Icon::Create => "para gravar um arquivo",
+                Icon::Run => "para rodar um comando",
+                Icon::Search | Icon::List => "para procurar nos arquivos",
+                Icon::Web => "para buscar na internet",
+                Icon::Page => "para usar o navegador",
+                Icon::Other => "para usar uma ferramenta",
+            };
+            return format!("Preciso da sua permissão {what}. Responda na tela.");
+        }
+        Kind::Questions(form) => form,
+    };
+    let start = match form.questions.len() {
+        _ if !first => String::new(),
+        1 => "Tenho uma pergunta.\n\n".to_owned(),
+        _ => "Tenho algumas perguntas.\n\n".to_owned(),
+    };
+    format!("{start}{}\n\nResponda na tela.", asked(form.current()))
+}
+
+/// A pergunta e as opções, em uma frase só: um nome curto sozinho sairia mal.
+fn asked(question: &Question) -> String {
+    let options = question.options.iter();
+    let options: Vec<_> = options
+        .map(|option| option.label.replace(['\r', '\n'], " "))
+        .collect();
+    let options = match &options[..] {
+        [] => return question.text.clone(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{}, ou {last}", first.join(", ")),
+    };
+    format!("{}\n\nAs opções são: {options}", question.text)
 }
 
 impl State {
@@ -83,14 +126,16 @@ impl State {
         if let (Some(_), Some(reading)) = (self.talk, &mut self.reading)
             && let Some(conversation) = self.open.get(&reading.session_id)
             && let Some(permission) = conversation.permissions.front()
-            && reading.warned.as_ref() != Some(&permission.id)
         {
-            reading.warned = Some(permission.id.clone());
-            found.extend(script::parts(match permission.kind {
-                Kind::Action { .. } => "Preciso da sua permissão. Responda na tela.",
-                Kind::Plan => "O plano está pronto. Responda na tela.",
-                Kind::Questions(_) => "Tenho uma pergunta. Responda na tela.",
-            }));
+            let (id, at) = permission.step();
+            let told = match &reading.warned {
+                Some((warned, told)) if warned == id => *told,
+                _ => 0,
+            };
+            if at >= told {
+                reading.warned = Some((id.to_owned(), at + 1));
+                found.extend(script::parts(&spoken(permission, told == 0)));
+            }
         }
         (found, done)
     }

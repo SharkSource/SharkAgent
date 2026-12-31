@@ -237,6 +237,18 @@ pub fn view(
             speaker,
         ),
     ));
+    rows.push(keyed("notices", group("Avisos", 24.0)));
+    let notices =
+        switch("Avisos do Windows", !settings.notices_off).on_toggled(context.callback(Message::Notices));
+    let about = if state.notices_blocked {
+        "O Windows não os mostra. Ligue as notificações nas Configurações dele, em Sistema › Notificações"
+    } else {
+        "Com a janela fora de foco, avisa quando uma resposta termina ou espera a sua decisão. O aviso só tem o nome da conversa"
+    };
+    rows.push(keyed(
+        "windows-notices",
+        setting(palette, glyph::NOTICE, "Avisos do Windows", about, notices),
+    ));
     rows.push(keyed("permissions", group("Permissões", 24.0)));
     let unasked = switch("Mostrar o modo Sem perguntas", settings.bypass_allowed)
         .on_toggled(context.callback(Message::AllowUnasked));
@@ -304,27 +316,22 @@ pub fn view(
     cards(rows)
 }
 
-/// A seção da conta: se o Claude Code está pronto e a chave de API, que é opcional.
+/// A seção da conta: quem entrou, o Claude Code e a chave de API, que é opcional.
 pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> Grid {
     let account = &state.account;
-    let (status, color) = match (&account.problem, account.models.len()) {
-        (Some(_), _) => ("Indisponível".to_owned(), palette.removed),
-        (None, 0) => ("Verificando".to_owned(), palette.secondary),
-        (None, 1) => ("1 modelo".to_owned(), palette.secondary),
-        (None, count) => (format!("{count} modelos"), palette.secondary),
-    };
-    // O motivo toma o lugar da descrição: é o que o usuário precisa resolver.
-    let about = match &account.problem {
-        Some(reason) => capitalize(reason),
-        None => "O instalado neste computador, com a conta em que você entrou nele".to_owned(),
-    };
-    let claude = setting(
-        palette,
-        glyph::AGENT,
-        "Claude Code",
-        &about,
-        text(status, CAPTION, color),
-    );
+    let mut rows = Vec::new();
+    // O que falta já está em cada linha; aqui, só o que nenhuma delas diz.
+    let unexplained = state.setup.is_some() && state.lacking().is_none();
+    if let Some(problem) = account.problem.as_ref().filter(|_| unexplained) {
+        let bar = InfoBar::new()
+            .severity(InfoBarSeverity::Error)
+            .is_open(true)
+            .is_closable(false)
+            .margin(Thickness::new(0.0, 0.0, 0.0, 8.0))
+            .message(capitalize(problem));
+        rows.push(keyed("problem", bar));
+    }
+    rows.extend(super::setup::rows(state, palette, context));
     let (about, change) = if account.has_key {
         (
             "Salva só neste computador. O uso é cobrado por ela, e não pelo plano",
@@ -346,13 +353,11 @@ pub fn account(state: &State, palette: &Palette, context: &ViewContext<Chat>) ->
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .keyed_children([keyed("change", change)].into_iter().chain(remove));
-    cards(vec![
-        keyed("claude", claude),
-        keyed(
-            "key",
-            setting(palette, glyph::KEY, "Chave de API", about, controls),
-        ),
-    ])
+    rows.push(keyed(
+        "key",
+        setting(palette, glyph::KEY, "Chave de API", about, controls),
+    ));
+    cards(rows)
 }
 
 pub(super) fn cards(rows: Vec<KeyedView>) -> Grid {
@@ -554,6 +559,11 @@ pub fn dialog(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> 
             .content(explain(
                 "A chave salva será apagada deste computador. Passa a valer a conta do Claude Code.".to_owned(),
             )),
+        Some(Dialog::Install) => base
+            .title("Instalar o Claude Code?")
+            .primary_button_text("Instalar")
+            .is_primary_button_enabled(true)
+            .content(super::setup::install_form(palette)),
         Some(Dialog::Remove { change, name }) => {
             let (title, act, what) = removal(change, name);
             base.title(title)
@@ -687,6 +697,13 @@ fn removal(change: &Extension, name: &str) -> (&'static str, &'static str, Strin
             "Apagar",
             format!(
                 "As chaves de {name} saem dos arquivos da versão 1.x e da cópia de segurança. A do Claude fica. Um servidor sem a chave não pode mais ser copiado. Não dá para desfazer."
+            ),
+        ),
+        Extension::SignOut => (
+            "Sair da conta?",
+            "Sair",
+            format!(
+                "O Claude Code deixa de usar a conta {name}, também no terminal. As conversas deste computador ficam."
             ),
         ),
         Extension::RemoveFolder(_) => (

@@ -95,6 +95,16 @@ impl Link {
         Ok(bridge)
     }
 
+    /// O componente já foi baixado. Se ele abre, só `prepare` diz.
+    pub fn is_installed(&self) -> bool {
+        entry(&self.folder).is_file()
+    }
+
+    /// Baixa o componente, se for preciso, e abre a ponte.
+    pub async fn prepare(&self) -> Result<()> {
+        self.bridge().await.map(|_| ())
+    }
+
     /// Abre uma conversa. `options` são as do SDK, e `tools`, as ferramentas do app. Devolve também o que o Claude Code informa ao
     /// começar: a conta, a versão e os modelos.
     pub async fn open(
@@ -412,19 +422,25 @@ fn write_script(path: &Path, text: &str) -> Result<()> {
     written.context("não foi possível preparar a ponte com o Claude Code")
 }
 
+fn entry(folder: &Path) -> PathBuf {
+    folder.join(format!("sdk-{SDK}")).join("sdk.mjs")
+}
+
 /// O SDK, baixado se ainda não estiver aqui.
 async fn install(folder: &Path, client: &Client) -> Result<PathBuf> {
     let home = folder.join(format!("sdk-{SDK}"));
-    let entry = home.join("sdk.mjs");
+    let entry = entry(folder);
     if entry.is_file() {
         return Ok(entry);
     }
     let address =
         format!("https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-{SDK}.tgz");
     log(format!("baixando o Agent SDK {SDK}"));
-    let package = download(client, &address)
-        .await
-        .context("não foi possível baixar o componente que fala com o Claude Code; confira a internet")?;
+    let package = download(client, &address).await.map_err(|error| {
+        // É o que alguém sem rede vê no primeiro uso: o motivo técnico fica no registro.
+        log(format!("Agent SDK não baixado: {error:#}"));
+        anyhow!("não foi possível baixar o componente que fala com o Claude Code; confira a internet")
+    })?;
     ensure!(
         matches(&package, SDK_SUM),
         "o componente baixado para falar com o Claude Code não confere com o publicado"

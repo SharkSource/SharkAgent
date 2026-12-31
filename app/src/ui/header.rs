@@ -225,7 +225,7 @@ impl Chat {
             let message = "A ligação com o Claude parou; feche e abra o SharkAgent de novo";
             return Some(keyed("dead", bar.is_closable(false).message(message)));
         }
-        if let Some(error) = &state.error {
+        if let Some(error) = state.shown_error() {
             let bar = bar
                 .message(error)
                 .on_closed(context.message(Message::DismissError));
@@ -254,6 +254,7 @@ impl Chat {
     fn lacks_model(&self) -> bool {
         let state = &self.state;
         let waiting = state.link != Link::Ready || state.checking;
-        state.page == Page::New && !waiting && state.selected_model().is_none()
+        let alone = state.lacking().is_none();
+        state.page == Page::New && !waiting && alone && state.selected_model().is_none()
     }
 }

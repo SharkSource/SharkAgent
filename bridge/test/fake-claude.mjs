@@ -1,4 +1,4 @@
-// Os comandos `claude plugin …` e `claude mcp …` de mentira, com as respostas do Claude Code 2.1.358.
+// Os comandos `claude plugin …`, `claude mcp …`, `claude auth …` e `claude update` de mentira, com as respostas do Claude Code 2.1.358.
 // O primeiro argumento é a pasta de configuração, que faz o papel da `~/.claude`.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -163,7 +163,25 @@ function mcp([act, name], { scope = 'local' }) {
   change(file, (all) => (at(all)[name] = config));
 }
 
+// O que `fake.json` diz da instalação: `version`, e `out` se não há uma conta. O fake-sdk.mjs também o lê.
+function auth([act], options) {
+  const { out } = read(fake);
+  if (act === 'status') {
+    const account = { email: 'ana@exemplo.test', subscriptionType: 'pro' };
+    console.log(JSON.stringify({ loggedIn: !out, apiProvider: 'firstParty', ...(out ? {} : account) }, null, 2));
+    process.exitCode = out ? 1 : 0;
+    return;
+  }
+  // Sem SSO, espera um navegador que não volta.
+  if (options.sso) return setInterval(() => {}, 1000);
+  if (options.console) return fail('Login failed: Request was denied');
+  change(fake, (all) => (all.out = act === 'logout'));
+}
+
 const [group, ...args] = words;
-if (group === 'mcp') mcp(args, options);
+if (options.version) console.log(`${read(fake).version ?? '9.0.0'} (Claude Code)`);
+else if (group === 'auth') auth(args, options);
+else if (group === 'update') change(fake, (all) => delete all.version);
+else if (group === 'mcp') mcp(args, options);
 else if (args[0] === 'marketplace') marketplace(args.slice(1));
 else plugin(args, options);

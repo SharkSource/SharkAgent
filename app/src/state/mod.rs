@@ -12,6 +12,7 @@ mod extensions;
 mod old;
 mod places;
 mod rules;
+mod setup;
 mod speech;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,7 @@ use crate::agent::rules::RuleForm;
 use crate::agent::servers::ServerForm;
 use crate::protocol::{
     Account, Catalog, Command, ConversationItem, Event, Extension, ExtraFolder, FolderTrust, HistoryEntry,
-    ItemChange, Limit, Mode, Plugin, Status, replaces,
+    ItemChange, Limit, Mode, Plugin, Setup, Status, replaces,
 };
 use crate::settings::ProjectMark;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +43,7 @@ pub use extensions::Extensions;
 pub use old::joined;
 pub use places::{MAX_FOLDERS, Places, Project, ProjectChange, Target, folder_name, same_folder, short_path};
 pub use rules::{Unsaved, Writing};
+pub use setup::{Act, Item, Notice, Stage};
 pub use speech::{Dictation, Reading, Talk};
 pub use viewer::{Driver, Errand, Task as PageTask, Viewer};
 
@@ -128,6 +130,8 @@ pub enum Dialog {
     /// Chave de API recém-digitada. Por causa dela, este tipo não tem `Debug`.
     Key(String),
     RemoveKey,
+    /// Rodar o instalador oficial do Claude Code.
+    Install,
     /// Apaga uma skill ou um agente, ou remove um plugin, uma loja ou um servidor, com o nome a
     /// mostrar.
     Remove {
@@ -168,6 +172,7 @@ impl Dialog {
             Self::Rename { .. }
             | Self::Section { .. }
             | Self::Key(_)
+            | Self::Install
             | Self::Plugin { .. }
             | Self::Store(_)
             | Self::Server(_)
@@ -216,6 +221,10 @@ pub struct State {
     pub dialog: Option<Dialog>,
     /// Esperando o Claude Code dizer se está pronto.
     pub checking: bool,
+    /// O que há do que o app precisa para conversar; nada, até a primeira resposta.
+    pub setup: Option<Setup>,
+    /// O que está em `setup` pode já não valer.
+    looking: bool,
     /// Modelo da última vez, escolhido quando a lista chegar.
     pub preferred: String,
     /// Esforço das próximas conversas; nenhum, o padrão do modelo.
@@ -257,6 +266,10 @@ pub struct State {
     pub tucked: bool,
     /// O que as páginas abertas precisam fazer; a janela esvazia.
     pub errands: Vec<Errand>,
+    /// O que o Windows deve avisar; a janela esvazia.
+    pub notices: Vec<Notice>,
+    /// O Windows não os mostra.
+    pub notices_blocked: bool,
     /// A aba das alterações mostra tudo o que mudou na pasta, e não só nesta conversa.
     pub whole_folder: bool,
     folder_changes: Option<FolderChanges>,
@@ -294,6 +307,8 @@ impl State {
             done: None,
             dialog: None,
             checking: false,
+            setup: None,
+            looking: false,
             preferred: String::new(),
             effort: None,
             style: None,
@@ -317,6 +332,8 @@ impl State {
             viewer_full: false,
             tucked: false,
             errands: Vec::new(),
+            notices: Vec::new(),
+            notices_blocked: false,
             whole_folder: false,
             folder_changes: None,
             unfolded: HashSet::new(),
@@ -354,7 +371,7 @@ impl State {
     /// Há onde escrever nesta tela.
     pub fn has_box(&self) -> bool {
         match &self.page {
-            Page::New => true,
+            Page::New => self.lacking().is_none(),
             Page::Conversation(_) => self.current().is_none_or(Conversation::can_write),
             _ => false,
         }
@@ -455,16 +472,17 @@ impl State {
         match event {
             Event::Ready => {
                 self.link = Link::Ready;
-                self.checking = true;
-                return vec![
-                    Command::CheckAccount,
+                let mut commands = self.check_account();
+                commands.extend([
                     Command::ListConversations,
                     Command::ListOld,
                     Command::CheckFolder {
                         work_dir: self.work_dir.clone(),
                     },
-                ];
+                ]);
+                return commands;
             }
+            Event::Setup { setup } => return self.set_setup(setup),
             Event::Account { account } => {
                 self.set_account(account);
                 return self.check_limits();
@@ -649,6 +667,12 @@ impl State {
             } => {
                 if let Some(conversation) = self.open.get_mut(&session_id) {
                     conversation.ask(id, call, &tool, &input, &terms);
+                    self.notice(&session_id, "O Claude espera a sua decisão");
+                }
+                // Um subagente pode pedir depois do fim da resposta, sem nada sendo lido.
+                let shown = self.page == Page::Conversation(session_id);
+                if shown && self.talk.is_some() && self.reading.is_none() {
+                    self.read_along();
                 }
             }
             Event::Page {
@@ -677,6 +701,7 @@ impl State {
                         conversation.entries.push(Entry::Notice(INTERRUPTED.into()));
                     }
                 }
+                self.notice_end(&session_id, ok);
                 let this = |reading: &Reading| reading.live && reading.session_id == session_id;
                 if !ok && self.reading.as_ref().is_some_and(this) {
                     self.reading = None;
@@ -701,7 +726,7 @@ impl State {
                 session_id: None,
                 message,
             } => {
-                self.checking = false;
+                (self.checking, self.looking) = (false, false);
                 self.error = Some(message);
             }
             Event::StartFailed { message } => {

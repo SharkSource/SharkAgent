@@ -34,6 +34,8 @@ mod media;
 #[cfg(windows)]
 mod menus;
 #[cfg(windows)]
+mod notify;
+#[cfg(windows)]
 mod onnx;
 #[cfg(windows)]
 mod paste;

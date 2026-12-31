@@ -1,4 +1,4 @@
-//! Os comandos do Claude Code que não são uma conversa: `claude plugin …` e `claude mcp …`. É ele
+//! Os comandos do Claude Code que não são uma conversa: `claude plugin …`, `claude mcp …` e `claude auth …`. É ele
 //! quem muda as próprias configurações; o app só pede e mostra a resposta.
 
 use super::claude;
@@ -6,7 +6,7 @@ use super::config::Paths;
 use super::log::log;
 use super::shell::hidden;
 use super::tree::Tree;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 /// Uma loja pode ser um repositório grande.
 const LIMIT: Duration = Duration::from_secs(180);
 /// O usuário entra no navegador, sem pressa.
-const LOGIN: Duration = Duration::from_secs(600);
+pub const FINISH_LOGIN: Duration = Duration::from_secs(600);
 
 pub struct Cli {
     program: PathBuf,
@@ -38,17 +38,27 @@ impl Cli {
         Self::new(paths, &std::env::temp_dir())
     }
 
+    /// Outro programa, também fora de qualquer projeto.
+    pub fn with(program: PathBuf) -> Self {
+        Self {
+            program,
+            folder: std::env::temp_dir(),
+        }
+    }
+
     /// O que ele escreveu. `input` vai pela entrada: na linha de comando, uma chave ficaria à vista
     /// de outros programas.
     pub async fn run(&self, args: &[&str], input: Option<&str>) -> Result<String> {
         self.start(LIMIT, args, input).await?.checked()
     }
 
-    async fn start(&self, limit: Duration, args: &[&str], input: Option<&str>) -> Result<Said> {
+    pub async fn start(&self, limit: Duration, args: &[&str], input: Option<&str>) -> Result<Said> {
         let mut command = hidden(&self.program);
         command
             .args(args)
             .current_dir(&self.folder)
+            // A de um PowerShell novo impede o do Windows de achar os próprios comandos.
+            .env_remove("PSModulePath")
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -90,21 +100,30 @@ impl Cli {
         answer.context("o Claude Code respondeu algo inesperado")
     }
 
+    /// O mesmo, para uma pergunta em que o código de saída faz parte da resposta.
+    pub async fn read(&self, args: &[&str]) -> Result<Value> {
+        let said = self.start(LIMIT, args, None).await?;
+        match read(&said.text) {
+            Some(answer) => Ok(answer),
+            None => bail!(reason(&said.text, &said.errors)),
+        }
+    }
+
     /// Espera o usuário entrar pelo navegador.
     pub async fn login(&self, server: &str) -> Result<()> {
         let args = ["mcp", "login", "--", server];
-        self.start(LOGIN, &args, None).await?.checked().map(|_| ())
+        self.start(FINISH_LOGIN, &args, None).await?.checked().map(|_| ())
     }
 }
 
-struct Said {
-    ok: bool,
-    text: String,
-    errors: String,
+pub struct Said {
+    pub ok: bool,
+    pub text: String,
+    pub errors: String,
 }
 
 impl Said {
-    fn checked(self) -> Result<String> {
+    pub fn checked(self) -> Result<String> {
         ensure!(self.ok, reason(&self.text, &self.errors));
         Ok(self.text)
     }

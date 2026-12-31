@@ -48,6 +48,8 @@ pub struct Paths {
     pub bridge: PathBuf,
     /// O programa do Claude Code; sem isto, ele é procurado.
     pub program: Option<PathBuf>,
+    /// O programa que o instala; sem isto, o instalador oficial.
+    pub installer: Option<PathBuf>,
     /// Há uma janela, e nela o Claude pode usar páginas; veja `browser`.
     pub window: bool,
 }
@@ -70,6 +72,10 @@ impl Paths {
             // Na pasta de sempre, este arquivo fica ao lado dela, e não dentro.
             paths.state = home().join(".claude.json");
         }
+        if cfg!(debug_assertions) {
+            // Para testar a janela sem instalar nada.
+            paths.installer = var("SHARKAGENT_INSTALLER");
+        }
         paths
     }
 
@@ -80,6 +86,7 @@ impl Paths {
             incoming: providers.with_file_name("incoming"),
             bridge: providers.with_file_name("bridge"),
             program: None,
+            installer: None,
             window: false,
             copies: providers.with_file_name("copies"),
             conversations: providers.with_file_name("conversations"),
