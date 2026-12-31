@@ -1,85 +1,83 @@
-//! Abas das conversas, na barra de título, como as do Bloco de Notas: a aberta se emenda
-//! na página, e só ela e a que está sob o mouse mostram o botão de fechar.
+//! As abas do Visor, como as do Bloco de Notas: a aberta se emenda na página, e só ela e a que está
+//! sob o mouse mostram o botão de fechar.
 
-use super::theme::{BODY, CORNER, OVERLAY_CORNER, Palette, glyph, icon_button, line, text};
+use super::theme::{BODY, CORNER, OVERLAY_CORNER, Palette, glyph, icon, icon_button, line};
 use super::{Chat, Message, sidebar};
-use crate::state::{Page, Signal, State};
+use crate::state::{Signal, State, Viewer};
+use crate::viewer::Shown;
 use windows_reactor::*;
 
-/// Altura da barra de título e das abas, que encostam na página.
-const BAR: f64 = 48.0;
 const HEIGHT: f64 = 40.0;
 /// Curva que liga o pé da aba à página; ocupa também o espaço entre duas abas.
 const CURVE: f64 = 8.0;
 /// Lado da borda de onde saem as curvas.
 const OUTER: f64 = 2.0 * CURVE;
 /// As abas encolhem até `NARROWEST` para caber; depois disso, rolam.
-const WIDEST: f64 = 248.0;
-const NARROWEST: f64 = 136.0;
-/// À direita das abas: o botão de mais, um trecho livre para arrastar a janela e os
-/// botões dela.
-const AFTER: f64 = 40.0 + 48.0 + 144.0;
+const WIDEST: f64 = 216.0;
+const NARROWEST: f64 = 144.0;
+/// À esquerda das abas, para a curva da primeira.
+const BEFORE: f64 = 8.0;
+/// À direita delas: o botão de mais e os dois do painel.
+const AFTER: f64 = 40.0 + 80.0;
 
-/// `pane` é a largura da lateral, onde as abas começam.
-fn available(window: f64, pane: f64) -> f64 {
-    (window - pane - AFTER).max(NARROWEST)
+/// `panel` é a largura do Visor.
+fn available(panel: f64) -> f64 {
+    (panel - BEFORE - AFTER).max(NARROWEST)
 }
 
-fn width(state: &State, window: f64, pane: f64) -> f64 {
-    let share = available(window, pane) / state.tabs.len().max(1) as f64;
+fn width(state: &State, panel: f64) -> f64 {
+    let share = available(panel) / state.tabs().count().max(1) as f64;
     share.clamp(NARROWEST, WIDEST).floor()
 }
 
-/// Largura de todas as abas juntas. A primeira não tem a curva da esquerda.
-pub fn extent(state: &State, window: f64, pane: f64) -> f64 {
-    state.tabs.len() as f64 * width(state, window, pane) - CURVE
+/// Largura de todas as abas juntas.
+pub fn extent(state: &State, panel: f64) -> f64 {
+    state.tabs().count() as f64 * width(state, panel)
 }
 
-/// Onde rolar para a aba da tela aparecer, com um pedaço da anterior.
-pub fn offset(state: &State, window: f64, pane: f64) -> f64 {
-    let at = state.tabs.iter().position(|page| *page == state.page);
-    let width = width(state, window, pane);
+/// Onde rolar para a aba aberta aparecer, com um pedaço da anterior.
+pub fn offset(state: &State, panel: f64) -> f64 {
+    let open = state.viewer().map(|viewer| viewer.serial);
+    let at = state.tabs().position(|tab| Some(tab.serial) == open);
+    let width = width(state, panel);
     (at.unwrap_or(0) as f64 * width - width / 2.0).max(0.0)
-}
-
-/// Margem à direita da barra de título, escondida sob os botões da janela. O WinUI só
-/// recalcula onde a barra aceita cliques quando o tamanho dela muda; sem isto, as abas
-/// que surgem depois arrastariam a janela.
-pub fn nudge(state: &State, pane: f64) -> f64 {
-    let collapsed = if pane > sidebar::COMPACT { 0 } else { 8 };
-    (state.tabs.len() % 8 + collapsed) as f64
 }
 
 pub fn view(
     state: &State,
     palette: &Palette,
-    window: f64,
-    pane: f64,
-    hovered: Option<&Page>,
+    panel: f64,
+    hovered: Option<u64>,
     scroll: &ElementRef<ScrollView>,
     context: &ViewContext<Chat>,
-) -> Grid {
-    let width = width(state, window, pane);
-    let tabs = state.tabs.iter().enumerate().map(|(index, page)| {
+) -> StackPanel {
+    let width = width(state, panel);
+    let open = state.viewer().map(|viewer| viewer.serial);
+    let all: Vec<_> = state.tabs().collect();
+    let tabs = all.iter().enumerate().map(|(index, viewer)| {
+        let serial = viewer.serial;
+        let selected = Some(serial) == open;
         // A divisória some ao lado da aba aberta, que já tem forma própria.
-        let next = state.tabs.get(index + 1);
-        let divided = state.page != *page && next != Some(&state.page);
-        let hovered = hovered == Some(page);
-        keyed(
-            sidebar::tag(page),
-            tab(state, page, width, divided, hovered, palette, context),
-        )
+        let next = all.get(index + 1).map(|next| next.serial);
+        let look = TabLook {
+            width,
+            selected,
+            divided: !selected && (next.is_none() || next != open),
+            hovered: hovered == Some(serial),
+            // O Claude espera que ela volte à vista.
+            wanted: viewer.shown.is_browser() && state.is_page_wanted(),
+        };
+        keyed(serial.to_string(), tab(viewer, look, palette, context))
     });
     let tabs = ScrollView::new()
         .element_ref(scroll)
         .content_orientation(ScrollingContentOrientation::Horizontal)
         .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
         .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
-        .max_width(available(window, pane))
+        .max_width(available(panel))
         // O controle arredonda o próprio recorte; a sobra embaixo tira esses cantos do pé das abas.
         .height(HEIGHT + CORNER)
         .margin(Thickness::new(0.0, 0.0, 0.0, -CORNER))
-        .vertical_alignment(VerticalAlignment::Bottom)
         .content(
             StackPanel::new()
                 .height(HEIGHT)
@@ -88,83 +86,44 @@ pub fn view(
                 .keyed_children(tabs),
         );
     let add = icon_button(glyph::ADD, "Nova aba", palette.primary)
-        .on_click(context.message(Message::NewChat))
-        .tooltip("Nova aba (Ctrl+N)");
+        .on_click(context.message(Message::NewTab))
+        .tooltip("Nova aba (Ctrl+T)");
     let add = Border::new()
-        .margin(Thickness::new(4.0, 0.0, 4.0, 4.0))
-        .vertical_alignment(VerticalAlignment::Bottom)
+        .margin(Thickness::new(4.0, 0.0, 4.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
         .content(add);
-    let strip = StackPanel::new()
-        .grid_column(1)
+    StackPanel::new()
         .orientation(Orientation::Horizontal)
-        .children((tabs, add));
-    Grid::new()
-        .height(BAR)
-        .columns([GridLength::Pixel(pane), GridLength::Auto])
-        .children((brand(palette, pane > sidebar::COMPACT, context), strip))
+        .children((tabs, add))
 }
 
-/// O ícone do app e, com a lateral aberta, o nome dele e o botão de recolhê-la.
-fn brand(palette: &Palette, open: bool, context: &ViewContext<Chat>) -> Grid {
-    let icon = Image::new()
-        .source_data(EncodedImage::from_static(include_bytes!(
-            "../../assets/shark.png"
-        )))
-        .width(16.0)
-        .height(16.0);
-    let name = open.then(|| keyed("name", text("SharkAgent", super::theme::CAPTION, palette.primary)));
-    let brand = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .vertical_alignment(VerticalAlignment::Center)
-        .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
-        .spacing(16.0)
-        .is_hit_test_visible(false)
-        .keyed_children([keyed("icon", icon)].into_iter().chain(name));
-    let collapse = open.then(|| {
-        let button = icon_button(glyph::PANE, "Recolher a lateral", palette.primary)
-            .on_click(context.message(Message::TogglePane))
-            .tooltip("Recolher a lateral");
-        keyed("collapse", button)
-    });
-    let collapse = StackPanel::new()
-        .grid_column(1)
-        .vertical_alignment(VerticalAlignment::Center)
-        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
-        .keyed_children(collapse);
-    Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .children((brand, collapse))
-}
-
-fn tab(
-    state: &State,
-    page: &Page,
+struct TabLook {
     width: f64,
+    selected: bool,
     divided: bool,
     hovered: bool,
-    palette: &Palette,
-    context: &ViewContext<Chat>,
-) -> Border {
-    let (title, signal) = match page {
-        Page::Conversation(id) => (state.title(id), state.signal(id)),
-        _ => ("Nova conversa", Signal::None),
-    };
-    let selected = state.page == *page;
-    let first = state.tabs.first() == Some(page);
-    let start = if first { 0.0 } else { CURVE };
-    // Fechar a única aba nova só abriria outra igual.
-    let closable = (selected || hovered) && state.tabs[..] != [Page::New];
+    wanted: bool,
+}
+
+fn tab(viewer: &Viewer, look: TabLook, palette: &Palette, context: &ViewContext<Chat>) -> Border {
+    let TabLook { selected, .. } = look;
+    let (serial, title) = (viewer.serial, viewer.name());
+    let closable = selected || look.hovered;
     let (fill, weight, mark) = if selected {
         (palette.layer, FontWeight::SEMI_BOLD, ", selecionada")
     } else {
         (Color::transparent(), FontWeight::NORMAL, "")
     };
-    let light = (signal != Signal::None).then(|| {
-        let light = Border::new()
-            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-            .content(sidebar::signal(palette, signal));
-        keyed("signal", light)
-    });
+    let sign: View = if look.wanted {
+        sidebar::signal(palette, Signal::Waiting)
+    } else {
+        let glyph = match &viewer.shown {
+            Shown::Browser { .. } => glyph::AGENT,
+            Shown::Site(_) => glyph::WEB,
+            _ => glyph::READ,
+        };
+        icon(glyph, palette.secondary).into()
+    };
     let open = Button::new()
         .style(ButtonStyle::Subtle)
         .height(32.0)
@@ -174,32 +133,17 @@ fn tab(
         .automation_name(format!("Aba {title}{mark}"))
         .content(
             Grid::new()
-                .columns([GridLength::Auto, GridLength::STAR])
+                .columns([GridLength::Pixel(16.0), GridLength::STAR])
+                .column_spacing(8.0)
                 .children((
-                    Grid::new().keyed_children(light),
-                    line(title, BODY, palette.primary)
+                    Grid::new().children((sign,)),
+                    line(&title, BODY, palette.primary)
                         .font_weight(weight)
                         .grid_column(1),
                 )),
         )
-        .on_click(context.message(if selected {
-            Message::Nothing
-        } else {
-            Message::Open(page.clone())
-        }));
-    // Na barra de título só os controles recebem o mouse, e o resto arrasta a janela. Por
-    // isso a aba aberta também é um botão, só que sem reagir.
-    let open = if selected {
-        let still = [
-            "SubtleButtonBackgroundPointerOver",
-            "SubtleButtonBackgroundPressed",
-        ];
-        open.resource_overrides(still.into_iter().fold(ResourceOverrides::new(), |still, key| {
-            still.set(key, Color::transparent())
-        }))
-    } else {
-        open
-    };
+        .on_click(context.message(Message::SelectTab(serial)))
+        .tooltip(&title);
     let mut parts = vec![keyed("open", open)];
     if closable {
         let close = Button::new()
@@ -217,7 +161,7 @@ fn tab(
                     .font_size(12.0)
                     .foreground(palette.primary),
             )
-            .on_click(context.message(Message::CloseTab(Some(page.clone()))));
+            .on_click(context.message(Message::CloseTab(Some(serial))));
         parts.push(keyed("close", close));
     }
     let body = Border::new()
@@ -228,11 +172,9 @@ fn tab(
         .content(Grid::new().keyed_children(parts));
     let mut pieces = vec![keyed("body", body)];
     if selected {
-        if !first {
-            pieces.push(keyed("left", foot(palette, true).grid_column(0)));
-        }
+        pieces.push(keyed("left", foot(palette, true).grid_column(0)));
         pieces.push(keyed("right", foot(palette, false).grid_column(2)));
-    } else if divided {
+    } else if look.divided {
         let divider = Border::new()
             .width(1.0)
             .height(16.0)
@@ -241,20 +183,15 @@ fn tab(
             .grid_column(2);
         pieces.push(keyed("divider", divider));
     }
-    let (middle, entered, exited) = (page.clone(), page.clone(), page.clone());
     Border::new()
-        .width(width - CURVE + start)
+        .width(look.width)
         .height(HEIGHT)
         .background(Color::transparent())
-        .on_pointer_entered(
-            context.callback(move |_: PointerEventInfo| Message::HoverTab(entered.clone(), true)),
-        )
-        .on_pointer_exited(
-            context.callback(move |_: PointerEventInfo| Message::HoverTab(exited.clone(), false)),
-        )
+        .on_pointer_entered(context.callback(move |_: PointerEventInfo| Message::HoverTab(serial, true)))
+        .on_pointer_exited(context.callback(move |_: PointerEventInfo| Message::HoverTab(serial, false)))
         .on_pointer_pressed(context.callback(move |info: PointerEventInfo| {
             if info.is_middle_button_pressed {
-                Message::CloseTab(Some(middle.clone()))
+                Message::CloseTab(Some(serial))
             } else {
                 Message::Nothing
             }
@@ -262,7 +199,7 @@ fn tab(
         .content(
             Grid::new()
                 .columns([
-                    GridLength::Pixel(start),
+                    GridLength::Pixel(CURVE),
                     GridLength::STAR,
                     GridLength::Pixel(CURVE),
                 ])
@@ -305,31 +242,25 @@ fn foot(palette: &Palette, left: bool) -> Border {
 mod tests {
     use super::*;
 
-    const WINDOW: f64 = 1240.0;
-    const PANE: f64 = sidebar::WIDTH;
-
     #[test]
     fn tabs_shrink_to_fit_and_then_scroll() {
         let mut state = State::new(String::new());
-        let tabs = |count: usize| (0..count).map(|id| Page::Conversation(id.to_string())).collect();
-        state.tabs = tabs(2);
-        assert_eq!(width(&state, WINDOW, PANE), WIDEST);
-        state.tabs = tabs(4);
-        let four = width(&state, WINDOW, PANE);
-        assert!((NARROWEST..WIDEST).contains(&four) && 4.0 * four <= available(WINDOW, PANE));
-        assert!(
-            width(&state, WINDOW, sidebar::COMPACT) > four,
-            "a lateral recolhida dá espaço"
-        );
-        state.tabs = tabs(30);
-        assert_eq!(width(&state, WINDOW, PANE), NARROWEST);
-        assert_eq!(offset(&state, WINDOW, PANE), 0.0);
-        state.page = Page::Conversation("29".into());
-        let end = offset(&state, WINDOW, PANE) + available(WINDOW, PANE);
-        assert!(end >= 30.0 * NARROWEST, "a última aparece inteira");
-        let before = nudge(&state, PANE);
-        assert_ne!(before, nudge(&state, sidebar::COMPACT));
-        state.tabs.pop();
-        assert_ne!(before, nudge(&state, PANE));
+        let open = |state: &mut State, count: usize| {
+            for index in state.tabs().count()..count {
+                state.show_in_viewer(Shown::Site(format!("https://{index}.dev")));
+            }
+        };
+        open(&mut state, 2);
+        assert_eq!(width(&state, 720.0), WIDEST);
+        open(&mut state, 4);
+        let four = width(&state, 720.0);
+        assert!((NARROWEST..WIDEST).contains(&four) && 4.0 * four <= available(720.0));
+        open(&mut state, 30);
+        assert_eq!(width(&state, 720.0), NARROWEST);
+        let end = offset(&state, 720.0) + available(720.0);
+        assert!(end >= extent(&state, 720.0), "a última aparece inteira");
+        let first = state.tabs().next().unwrap().serial;
+        state.select_tab(first);
+        assert_eq!(offset(&state, 720.0), 0.0);
     }
 }

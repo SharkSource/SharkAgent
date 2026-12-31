@@ -199,6 +199,9 @@ pub mod glyph {
     pub const SEARCH: &str = "\u{E721}";
     pub const WEB: &str = "\u{E774}";
     pub const OTHER: &str = "\u{E90F}";
+    pub const BACK: &str = "\u{E72B}";
+    /// Um painel que se recolhe para a direita.
+    pub const TUCK: &str = "\u{EA49}";
     pub const REFRESH: &str = "\u{E72C}";
     pub const PANE: &str = "\u{E700}";
     pub const KEY: &str = "\u{E8D7}";

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **Primeiro uso** | Página | F2, F21, F22 | Nova |
 | **Início** | Página | F6, F7, F16, F17, F23 | Muda |
-| **Conversa** | Página, em abas | F1, F3, F4, F5, F6, F7, F10, F17, F18, F19 | Muda |
+| **Conversa** | Página | F1, F3, F4, F5, F6, F7, F10, F17, F18, F19 | Muda |
 | **Alterações** | Painel à direita da Conversa | F9 | Nova |
 | **Tarefas** | Lista que se abre do botão no alto da Conversa | F12 | Nova |
 | **Contexto** | Painel à direita da Conversa | F11 | Nova |
@@ -48,7 +48,7 @@ flowchart TD
     D --> M[Ajustes]
 ```
 
-A lateral e as abas dão acesso a Início, Procurar, Projetos, Ajustes e conversas a partir de qualquer tela.
+A lateral dá acesso a Início, Procurar, Projetos, Ajustes e conversas a partir de qualquer tela.
 
 ## Primeiro uso
 
@@ -113,6 +113,10 @@ O plano formatado fica na conversa. No lugar da caixa, um cartão pergunta se é
 | Arquivo de texto do projeto | Nome clicável | Visor, só leitura |
 | Word, Excel, PowerPoint, compactado | Cartão com nome e tamanho | **Abrir no Windows** ou **Mostrar na pasta** |
 | Programa ou script | Cartão com nome e tamanho | O script abre como texto; o programa só tem **Mostrar na pasta** |
+
+### Abas do Visor
+
+Cada conversa tem as suas. Em cima, as abas, **Nova aba**, **Ocupar a janela** e **Esconder o painel**; embaixo, voltar, recarregar, o endereço editável e **Abrir no navegador**. O globo no alto da conversa mostra ou esconde o painel. Se o Claude espera a página dele, o globo vira **Voltar à página do Claude**.
 
 ### Navegador do Claude
 

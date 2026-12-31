@@ -7,6 +7,7 @@ use crate::content::Kind;
 use crate::markdown::is_site;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -27,7 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(15);
 
 const CLOSE: &str = "fechar";
 const FAILED: &str = "falhou";
-/// `Esc` fecha o Visor também com o foco dentro da página, a menos que ela o use.
+/// `Esc` vale também com o foco dentro da página, a menos que ela o use.
 const KEYS: &str = r#"if (window === top) addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !event.defaultPrevented && !document.fullscreenElement)
     window.chrome.webview.postMessage("fechar");
@@ -47,7 +48,10 @@ pub enum Happening {
     Full(bool),
     /// Um link do conteúdo, que leva para fora dele.
     Follow(String),
-    Close,
+    /// O título da página e o endereço dela, que um site muda sem carregar outra.
+    Titled(String, String),
+    /// `Esc`, que a página não usou.
+    Leave,
 }
 
 /// A pasta dos dados: um perfil para os sites, um para os que o Claude usa e outro, sem rede, para
@@ -111,16 +115,14 @@ pub struct Web {
     /// O controle e os avisos registrados nele, que acabam com o componente.
     open: Rc<RefCell<Option<Open>>>,
     look: Rc<Cell<Look>>,
-    is_browser: bool,
+    serial: u64,
     /// Descartar o timer o cancelaria.
     _timer: Option<ComponentTimer>,
 }
 
 impl Drop for Web {
     fn drop(&mut self) {
-        if self.is_browser && self.open.borrow().is_some() {
-            BROWSER.take();
-        }
+        PAGES.with_borrow_mut(|pages| pages.remove(&self.serial));
     }
 }
 
@@ -131,6 +133,8 @@ struct Open {
 
 #[derive(Clone, PartialEq)]
 pub struct WebInput {
+    /// O número da aba, pelo qual ela é achada depois.
+    pub serial: u64,
     pub shown: Shown,
     pub look: Look,
     pub on_event: Callback<Happening>,
@@ -148,7 +152,7 @@ impl Component for Web {
         Self {
             open: Rc::default(),
             look: Rc::new(Cell::new(input.look)),
-            is_browser: input.shown.is_browser(),
+            serial: input.serial,
             _timer: Some(context.set_timeout(PATIENCE, ())),
         }
     }
@@ -177,16 +181,21 @@ impl Component for Web {
 
     fn view(&self, input: &WebInput, _: &mut ViewContext<Self>) -> View {
         let (open, look) = (Rc::clone(&self.open), Rc::clone(&self.look));
-        let WebInput { shown, on_event, .. } = input.clone();
+        let WebInput {
+            serial,
+            shown,
+            on_event,
+            ..
+        } = input.clone();
         windows_webview::webview_result(move |web: Result<WebView, IntegrationError>| {
             forget();
             let failed = match web {
-                Ok(web) => match start(&web, &shown, &look, &on_event) {
+                Ok(web) => match start(&web, serial, &shown, &look, &on_event) {
                     Ok(events) => {
-                        let started = web.navigate(&shown.start());
-                        if shown.is_browser() {
-                            BROWSER.set(Some(web.clone()));
+                        if shown.is_site() {
+                            PAGES.with_borrow_mut(|pages| pages.insert(serial, web.clone()));
                         }
+                        let started = web.navigate(&shown.start());
                         open.replace(Some(Open { web, _events: events }));
                         started.err().map(|error| error.to_string())
                     }
@@ -219,6 +228,7 @@ fn scheme(web: &WebView, look: Look) -> windows_webview::Result<()> {
 /// Prepara o controle antes da primeira página.
 fn start(
     web: &WebView,
+    serial: u64,
     shown: &Shown,
     look: &Rc<Cell<Look>>,
     on_event: &Callback<Happening>,
@@ -230,11 +240,12 @@ fn start(
     if !lower(Path::new(&place)).starts_with(&lower(&expected)) {
         return Err("O Visor não abriu no perfil dele, e o conteúdo não foi mostrado".to_owned());
     }
-    events(web, shown, look, on_event).map_err(|error| error.to_string())
+    events(web, serial, shown, look, on_event).map_err(|error| error.to_string())
 }
 
 fn events(
     web: &WebView,
+    serial: u64,
     shown: &Shown,
     look: &Rc<Cell<Look>>,
     on_event: &Callback<Happening>,
@@ -278,7 +289,7 @@ fn events(
     let (content, event, cancelled) = (shown.clone(), on_event.clone(), Rc::clone(&refused));
     events.push(web.on_navigation_starting(move |navigation| {
         let address = navigation.uri();
-        let guarded = content.is_browser() && GUARD.with_borrow(|guard| !guard.lets(&address));
+        let guarded = content.is_browser() && !lets(serial, &address);
         if content.allows(&address) && !guarded {
             DOWNLOADED.set(false);
             event.call(Happening::Loading(address));
@@ -311,7 +322,8 @@ fn events(
         let address = window.uri();
         // Sem um clique, é uma janela que ninguém pediu.
         if window.is_user_initiated() && is_site(&address) {
-            if content.is_site() {
+            // A do Claude é uma só, e a janela nova levaria a página para fora do alcance dele.
+            if content.is_browser() {
                 _ = same.navigate(&address);
             } else {
                 event.call(Happening::Follow(address));
@@ -329,11 +341,20 @@ fn events(
     })?);
     let event = on_event.clone();
     events.push(web.on_contains_fullscreen_element_changed(move |full| event.call(Happening::Full(full)))?);
+    if shown.is_site() {
+        let (event, page) = (on_event.clone(), web.clone());
+        events.push(web.on_document_title_changed(move |title| {
+            let address = page.source();
+            if is_site(&address) {
+                event.call(Happening::Titled(title, address));
+            }
+        })?);
+    }
     let event = on_event.clone();
     let title = shown.title();
     events.push(web.on_web_message_received(move |message| {
         match message.try_web_message_as_string().as_deref() {
-            Ok(CLOSE) => event.call(Happening::Close),
+            Ok(CLOSE) => event.call(Happening::Leave),
             Ok(FAILED) => event.call(Happening::Failed(format!(
                 "Não foi possível mostrar {title}: o formato não é conhecido ou o arquivo está incompleto"
             ))),
@@ -350,7 +371,7 @@ fn events(
     Ok(events)
 }
 
-/// Aonde a página do Claude pode ir.
+/// Aonde uma página do Claude pode ir.
 #[derive(Default)]
 struct Guard {
     sites: Vec<String>,
@@ -358,38 +379,63 @@ struct Guard {
     driving: bool,
 }
 
-impl Guard {
-    fn lets(&self, address: &str) -> bool {
-        !self.driving || address == "about:blank" || browser::may_go(address, &self.sites)
-    }
+/// Se a página da aba pode ir ao endereço.
+fn lets(serial: u64, address: &str) -> bool {
+    GUARDS.with_borrow(|guards| {
+        guards.get(&serial).is_none_or(|guard| {
+            !guard.driving || address == "about:blank" || browser::may_go(address, &guard.sites)
+        })
+    })
 }
 
-/// Diz se o Claude está usando a página dele.
-pub fn drive(driving: bool) {
-    GUARD.with_borrow_mut(|guard| guard.driving = driving);
+/// Diz de quais abas o Claude está usando a página. As que ele não tem mais são esquecidas.
+pub fn drive(tabs: impl Iterator<Item = (u64, bool)>) {
+    GUARDS.with_borrow_mut(|guards| {
+        let mut old = std::mem::take(guards);
+        guards.extend(tabs.map(|(serial, driving)| {
+            let sites = old.remove(&serial).unwrap_or_default().sites;
+            (serial, Guard { sites, driving })
+        }));
+    });
 }
 
-/// Os sites aonde ela pode ir a partir de agora.
-pub fn allow(sites: Vec<String>) {
-    GUARD.with_borrow_mut(|guard| *guard = Guard { sites, driving: true });
+/// Os sites aonde a página da aba pode ir a partir de agora.
+pub fn allow(serial: u64, sites: Vec<String>) {
+    let guard = Guard { sites, driving: true };
+    GUARDS.with_borrow_mut(|guards| guards.insert(serial, guard));
 }
 
-/// Onde a página do Claude está.
-pub fn address() -> Option<String> {
-    let address = BROWSER.with_borrow(|web| web.as_ref().map(WebView::source))?;
+fn page(serial: u64) -> Option<WebView> {
+    PAGES.with_borrow(|pages| pages.get(&serial).cloned())
+}
+
+/// Onde a página da aba está.
+pub fn address(serial: u64) -> Option<String> {
+    let address = page(serial)?.source();
     is_site(&address).then_some(address)
 }
 
-/// Leva a página do Claude a outro endereço.
-pub fn go(address: &str) {
-    if let Some(web) = BROWSER.with_borrow(Clone::clone) {
-        _ = web.navigate(address);
+pub fn go(serial: u64, address: &str) {
+    if let Some(page) = page(serial) {
+        _ = page.navigate(address);
     }
 }
 
-/// Chama uma função do protocolo de depuração na página do Claude.
-pub fn call(method: &str, params: &Value, done: impl FnOnce(Result<Value, String>) + 'static) {
-    let Some(web) = BROWSER.with_borrow(Clone::clone) else {
+pub fn back(serial: u64) {
+    if let Some(page) = page(serial) {
+        _ = page.go_back();
+    }
+}
+
+pub fn reload(serial: u64) {
+    if let Some(page) = page(serial) {
+        _ = page.reload();
+    }
+}
+
+/// Chama uma função do protocolo de depuração na página da aba.
+pub fn call(serial: u64, method: &str, params: &Value, done: impl FnOnce(Result<Value, String>) + 'static) {
+    let Some(web) = page(serial) else {
         return done(Err("A página ainda não abriu".to_owned()));
     };
     let done = Rc::new(Cell::new(Some(done)));
@@ -409,9 +455,9 @@ pub fn call(method: &str, params: &Value, done: impl FnOnce(Result<Value, String
 }
 
 thread_local! {
-    /// O controle da página que o Claude usa.
-    static BROWSER: RefCell<Option<WebView>> = const { RefCell::new(None) };
-    static GUARD: RefCell<Guard> = RefCell::default();
+    /// Os controles das abas que mostram sites.
+    static PAGES: RefCell<HashMap<u64, WebView>> = RefCell::default();
+    static GUARDS: RefCell<HashMap<u64, Guard>> = RefCell::default();
     /// Um arquivo a baixar encerra a navegação que o pediu.
     static DOWNLOADED: Cell<bool> = const { Cell::new(false) };
 }

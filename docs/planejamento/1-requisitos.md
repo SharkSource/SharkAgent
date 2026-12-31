@@ -60,7 +60,7 @@ Prioridade: **1** = sem isso não publica; **2** = entra na 2.0; **3** = pode fi
 | F21 | **Levar os dados antigos** | 1 | Conversas do Claude aparecem uma só vez, com nome, seção e fixação. As de outros provedores ficam legíveis. Skills, plugins e servidores da biblioteca antiga podem ser copiados para o Claude Code. Nada antigo é apagado. |
 | F22 | **Instalador e atualização** | 1 | Em um Windows 10 ou 11 limpo, o app instala sem administrador e sem Node instalado, e atualiza a partir da 1.1.0. |
 | F23 | **Confiança na pasta** | 1 | Na primeira vez em uma pasta, o app mostra o que ela pode executar (hooks, servidores, skills) e pergunta. Sem o sim, nada disso é carregado. |
-| F24 | **Ver tudo no app** | 1 | Imagem, vídeo e áudio aparecem na conversa e se expandem para a tela inteira. Texto, código, PDF, página HTML, diagrama e link abrem no **Visor**, ao lado dela. Só o que ele não sabe mostrar (Word, Excel, PowerPoint, arquivo compactado) abre no programa do Windows, por um botão. Um programa ou script nunca é executado por um clique: o app só mostra onde ele está. |
+| F24 | **Ver tudo no app** | 1 | Imagem, vídeo e áudio aparecem na conversa e se expandem para a tela inteira. Texto, código, PDF, página HTML, diagrama e link abrem no **Visor**, ao lado dela, que é um navegador com abas. Só o que ele não sabe mostrar (Word, Excel, PowerPoint, arquivo compactado) abre no programa do Windows, por um botão. Um programa ou script nunca é executado por um clique: o app só mostra onde ele está. |
 | F25 | **Navegador para o Claude** | 2 | O Claude usa uma página dentro do Visor, à vista do usuário, que pode assumir a qualquer momento. Cada site novo pede permissão, e o perfil não tem as contas do usuário. |
 
 ## Fora do escopo

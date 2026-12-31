@@ -22,7 +22,7 @@ use crate::agent::servers;
 use crate::dictation::{Control, Heard, Listener};
 use crate::protocol::{Command, Event, LibraryChange, Mode, PageTrouble, ServerChange};
 use crate::settings::{ProjectMark, Settings, Theme};
-use crate::state::{Commands, Dialog, Dictation, Driver, Errand, Link, Page, PageTask, State};
+use crate::state::{Commands, Dialog, Dictation, Driver, Errand, Link, Page, PageTask, State, Viewer};
 use crate::update;
 use crate::viewer::web;
 use crate::voice::script::Part;
@@ -99,7 +99,8 @@ struct Chat {
     focus_timer: Option<ComponentTimer>,
     caret_timer: Option<ComponentTimer>,
     tab_timer: Option<ComponentTimer>,
-    hovered_tab: Option<Page>,
+    /// Aba do Visor sob o mouse.
+    hovered_tab: Option<u64>,
     /// Conversa da lateral sob o mouse.
     hovered_item: Option<String>,
     /// Modelos de letra e de letra do código à mostra nos ajustes.
@@ -238,7 +239,6 @@ impl Component for Chat {
         state.marks = settings.projects.clone();
         state.mode = settings.mode;
         state.can_unask = settings.bypass_allowed;
-        state.restoring = Some(settings.tabs.clone());
         let chat = Self {
             bridge: bridge.clone(),
             state,
@@ -276,6 +276,7 @@ impl Component for Chat {
                 search: ElementRef::new(),
                 choices: ElementRef::new(),
                 tabs: ElementRef::new(),
+                address: ElementRef::new(),
             },
         };
         chat.listen(context);
@@ -292,9 +293,9 @@ impl Component for Chat {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         let shown = self.shown();
         let page = self.state.page.clone();
-        let viewing = self.state.viewer.as_ref().map(|viewer| viewer.serial);
+        let viewing = self.state.viewer().map(|viewer| viewer.serial);
         let whole_screen = self.state.is_whole_screen();
-        let strip = (self.width, self.pane_width());
+        let strip = self.panel_width();
         let reading = reading_key(&self.state);
         let dictation = self.state.dictation;
         let talking = self.state.talk.is_some();
@@ -379,11 +380,6 @@ impl Component for Chat {
                 state.show(self.before_search.take().unwrap_or(Page::New))
             }
             Message::NewChat => state.new_conversation(None),
-            Message::CloseTab(page) => {
-                let page = page.unwrap_or_else(|| state.page.clone());
-                state.close_tab(&page)
-            }
-            Message::NextTab(back) => state.next_tab(back),
             Message::Project(work_dir) => state.new_conversation(Some(work_dir)),
             Message::UseSkill(name) => {
                 self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::CaretToEnd));
@@ -458,9 +454,9 @@ impl Component for Chat {
             Message::Add(step) => state.add(step),
             Message::Refresh => state.check_account(),
             Message::HoldPage(held) => state.hold_page(held),
-            Message::PageDone(session_id, id, reply) => {
-                if let Some(address) = web::address() {
-                    state.page_moved(address);
+            Message::PageDone(serial, session_id, id, reply) => {
+                if let Some(address) = web::address(serial) {
+                    state.page_moved(serial, address);
                 }
                 vec![Command::PageReply {
                     session_id,
@@ -478,26 +474,28 @@ impl Component for Chat {
             }
         };
         for errand in std::mem::take(&mut self.state.errands) {
-            let Errand {
-                session_id,
-                id,
-                sites,
-                task,
-            } = errand;
-            web::allow(sites);
+            let Errand { serial, task } = errand;
             match task {
-                PageTask::Allow => {}
-                PageTask::Go(address) => web::go(&address),
-                PageTask::Call { method, params } => {
+                PageTask::Allow(sites) => web::allow(serial, sites),
+                PageTask::Go(address) => web::go(serial, &address),
+                PageTask::Back => web::back(serial),
+                PageTask::Reload => web::reload(serial),
+                PageTask::Call {
+                    session_id,
+                    id,
+                    method,
+                    params,
+                } => {
                     let sender = context.sender();
-                    web::call(&method, &params, move |reply| {
-                        _ = sender.send(Message::PageDone(session_id, id, reply));
+                    web::call(serial, &method, &params, move |reply| {
+                        _ = sender.send(Message::PageDone(serial, session_id, id, reply));
                     });
                 }
             }
         }
-        let driver = self.state.viewer.as_ref().map(|viewer| viewer.driver);
-        web::drive(driver == Some(Driver::Claude));
+        let pages = self.state.viewers.iter();
+        let pages = pages.filter(|viewer| viewer.shown.is_browser());
+        web::drive(pages.map(|viewer| (viewer.serial, viewer.driver == Driver::Claude)));
         for command in commands {
             _ = self.bridge.tx.send(command);
         }
@@ -508,25 +506,29 @@ impl Component for Chat {
             let marks = self.state.marks.clone();
             self.change_settings(|settings| settings.projects = marks);
         }
-        if let Some(tabs) = self.state.saved_tabs() {
-            self.change_settings(|settings| settings.tabs = tabs);
-        }
         if self.state.page != Page::Settings {
             self.speakers_timer = None;
         } else if self.speakers_timer.is_none() {
             self.speakers_timer = Some(context.set_timeout(Duration::ZERO, Message::FindSpeakers));
         }
-        if viewing != self.state.viewer.as_ref().map(|viewer| viewer.serial) {
+        let viewer = self.state.viewer();
+        let now_viewing = viewer.map(|viewer| viewer.serial);
+        let blank = viewer.is_some_and(Viewer::is_blank);
+        if viewing != now_viewing {
             crate::media::bring_back();
+            // A aba pode ter acabado de surgir.
+            self.tab_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ShowTab(TAB_TRIES)));
         }
         if whole_screen != self.state.is_whole_screen() {
             crate::media::fill_screen(!whole_screen);
         }
-        if viewing.is_some() && self.state.viewer.is_none() {
+        if self.state.viewers.is_empty() {
             web::forget();
-            if self.state.has_box() {
-                self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
-            }
+        }
+        if viewing != now_viewing && blank {
+            self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusAddress));
+        } else if viewing.is_some() && now_viewing.is_none() && self.state.has_box() {
+            self.focus_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::FocusInput));
         }
         self.follow_reading(reading, context);
         self.follow_dictation(dictation, context);
@@ -566,8 +568,7 @@ impl Component for Chat {
             self.marked = false;
             self.mark_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::Mark));
         }
-        if self.state.page != page || (self.width, self.pane_width()) != strip {
-            // A aba pode ter acabado de surgir.
+        if self.panel_width() != strip {
             self.tab_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::ShowTab(TAB_TRIES)));
         }
         if scroll && self.turn > 0 && !self.state.read_aloud {
@@ -578,7 +579,7 @@ impl Component for Chat {
         if scroll || self.shown() != shown {
             // Só há para onde rolar depois que o conteúdo novo for medido.
             // Com a conversa volta a página do Claude, que lhe tira um pedaço.
-            let again = self.state.shown_viewer().is_some();
+            let again = self.state.viewer().is_some();
             let next = Message::ScrollToEnd(again);
             self.scroll_timer = Some(context.set_timeout(LAYOUT_DELAY, next));
         }
@@ -695,12 +696,13 @@ impl Component for Chat {
             |key, message| KeyAccelerator::new(key, AcceleratorModifiers::Control, context.message(message));
         let sender = context.sender();
         // Quem usa o Esc primeiro é o que está mais perto do usuário.
-        let can_close = state.shown_viewer().is_some()
+        let can_leave = state.can_leave_viewer()
             && state.mention.is_none()
             && state.dictation == Dictation::Off
             && state.talk.is_none()
             && state.dialog.is_none()
             && deciding(state).is_none();
+        let has_viewer = state.viewer().is_some();
         // Só o `Border` oferece as teclas antes de elas chegarem ao campo com o foco.
         let body = Border::new()
             .grid_row(1)
@@ -708,12 +710,13 @@ impl Component for Chat {
                 let control = info.modifiers.contains(InputModifiers::CONTROL)
                     && !info.modifiers.contains(InputModifiers::ALT);
                 let back = info.modifiers.contains(InputModifiers::SHIFT);
+                if let Some(message) = viewer::shortcut(&info).filter(|_| has_viewer) {
+                    return sender.send(message);
+                }
                 let message = match info.key {
-                    VirtualKey::W if control && !back => Message::CloseTab(None),
-                    VirtualKey::TAB if control => Message::NextTab(back),
                     // O windows-reactor não tem o O entre os atalhos.
                     VirtualKey::O if control && !back => Message::NextDisplay,
-                    VirtualKey::ESCAPE if can_close => Message::CloseViewer,
+                    VirtualKey::ESCAPE if can_leave => Message::LeaveViewer,
                     _ => return false,
                 };
                 sender.send(message)
@@ -733,15 +736,14 @@ impl Component for Chat {
                 )
                 .content(content),
             );
-        let viewer = state.viewer.as_ref();
-        let viewer = viewer.map(|viewer| {
-            viewer::view(
-                viewer,
-                beside,
-                self.scheme != ColorScheme::Light,
-                palette,
-                context,
-            )
+        let viewer = (!state.viewers.is_empty()).then(|| {
+            let place = viewer::Panel {
+                width: beside,
+                room: self.panel_width(),
+                hovered: self.hovered_tab,
+                dark: self.scheme != ColorScheme::Light,
+            };
+            viewer::view(state, &place, palette, &self.refs, context)
         });
         Grid::new()
             .key_accelerators(KeyAccelerators::new([
@@ -757,21 +759,8 @@ impl Component for Chat {
                         TitleBar::new()
                             .preferred_height(WindowTitleBarHeight::Tall)
                             .is_pane_toggle_button_visible(false)
-                            .margin(Thickness::new(
-                                0.0,
-                                0.0,
-                                tabs::nudge(state, self.pane_width()),
-                                0.0,
-                            ))
-                            .left_header(tabs::view(
-                                state,
-                                palette,
-                                self.width,
-                                self.pane_width(),
-                                self.hovered_tab.as_ref(),
-                                &self.refs.tabs,
-                                context,
-                            )),
+                            .margin(Thickness::new(0.0, 0.0, header::nudge(self.pane_width()), 0.0))
+                            .left_header(header::brand(palette, self.pane_width(), context)),
                     ),
                     // Os controles só leem a letra ao nascer: trocá-la refaz a tela.
                     keyed(format!("body:{}:{}", theme::family(), theme::code_family()), body),

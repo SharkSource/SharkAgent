@@ -132,7 +132,7 @@ app/src/agent/
 - Imagem da internet nunca carrega sozinha: o endereço pode levar dados da conversa, e baixá-la avisa ao site. O cartão tem **Carregar imagem**, que a baixa do site mostrado, sem seguir para outro, e só aceita uma imagem.
 - Vídeo e áudio só tocam na conversa se o começo do arquivo for de mídia: uma lista de endereços com nome de vídeo levaria à rede.
 - Link abre em um perfil só do Visor, sem as contas do navegador. O endereço inteiro fica à vista. Downloads, janelas novas, câmera, microfone e localização são recusados.
-- Só um Visor vivo por vez, criado no primeiro uso e encerrado ao fechar o painel.
+- Uma aba é criada no primeiro uso e encerrada ao ser fechada. Até oito ficam vivas; as outras recarregam ao voltar.
 - Caminho de rede (`\\servidor\…`) não é aberto nem consultado: a regra de `paths::is_remote` vale aqui.
 
 ## Versões

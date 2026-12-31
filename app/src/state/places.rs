@@ -1,6 +1,6 @@
 //! As conversas salvas e os projetos: procurar, organizar e apagar.
 
-use super::{Commands, Dialog, Page, State};
+use super::{Commands, Dialog, State};
 use crate::protocol::{Command, ConversationItem, ItemChange};
 use crate::settings::ProjectMark;
 use std::collections::HashMap;
@@ -238,7 +238,7 @@ impl State {
             self.change_item(&session_id, |item| change.apply(item));
         }
         let mut commands = match change {
-            ItemChange::Archive(true) => self.close_tab(&Page::Conversation(session_id.clone())),
+            ItemChange::Archive(true) => self.drop_conversation(&session_id),
             _ => Vec::new(),
         };
         commands.push(Command::ChangeConversation { session_id, change });
@@ -365,7 +365,7 @@ impl State {
     }
 
     pub fn delete(&mut self, session_id: String) -> Commands {
-        let mut commands = self.close_tab(&Page::Conversation(session_id.clone()));
+        let mut commands = self.drop_conversation(&session_id);
         self.open.remove(&session_id);
         commands.push(Command::DeleteConversation { session_id });
         commands

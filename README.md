@@ -5,8 +5,8 @@
   </picture>
 </h1>
 
-Uma janela do Windows para o [Claude Code](https://code.claude.com/docs), para uso pessoal: conversas em abas,
-projetos, permissões com a alteração na tela, voz e ditado. O trabalho é feito pelo Claude Code
+Uma janela do Windows para o [Claude Code](https://code.claude.com/docs), para uso pessoal: conversas,
+projetos, um navegador com abas, permissões com a alteração na tela, voz e ditado. O trabalho é feito pelo Claude Code
 instalado no seu computador, com a sua conta, as suas configurações e as conversas que você já tem.
 
 > **Este código é a versão 2.0, em construção.** Ela troca os vários provedores da 1.x só pelo Claude,
@@ -63,7 +63,7 @@ app/src/
 │   ├── tree.rs       encerra um programa e os filhos dele (com shell.rs e paths.rs)
 │   ├── secrets.rs    remove chaves de tudo que sai do agente
 │   └── tests.rs      testes com um Claude de mentira
-├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas, voz
+├── state/            estado da interface, sem nada de WinUI: conversa, mensagem, comandos, projetos, abas do Visor, voz
 ├── ui/               janela: tema, navegação, conversa, tarefas, listas e ajustes
 ├── voice/            leitura das respostas em voz alta
 │   ├── script.rs     do Markdown ao que é falado
@@ -83,7 +83,7 @@ app/src/
 ├── picture.rs        busca uma imagem da internet, a pedido
 ├── dress.rs          links, cores e riscado, que o windows-reactor não sabe pedir ao WinUI
 ├── update.rs         atualização do app pelo GitHub
-├── settings.rs       tema, letras, lateral, abas, voz e últimas escolhas
+├── settings.rs       tema, letras, lateral, voz e últimas escolhas
 ├── picker.rs         seletor de pastas e arquivos do Windows
 ├── caret.rs          cursor do campo de texto
 ├── font.rs           letra dos controles do WinUI
@@ -136,7 +136,7 @@ O tema, as letras e a voz ficam em **Ajustes**, dentro do app. Na seção **Cont
 Claude Code e uma chave de API, que é opcional: sem ela, vale a conta com que você entrou no Claude Code;
 com ela, o uso é cobrado pela chave, e não pelo plano.
 
-Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, abas, voz e
+Os dados são gravados em `%APPDATA%\SharkAgent`: `settings.json` (tema, letras, lateral, voz e
 últimas escolhas), `sessions.json` (conversas fixadas, seções e outras marcas), `trust.json` (as pastas em
 que você confia), `mcp.json` (servidores MCP e as chaves deles, em texto puro) e `providers.json` (a chave
 de API). O último tem este formato, para quem quiser editar:
@@ -170,10 +170,8 @@ desligado. Tudo pode mudar no meio da conversa e vale a partir da mensagem segui
 são só daquela conversa. `Enter` envia, e `Shift+Enter` quebra a linha. **Limites** mostra quanto já foi usado do plano (5 horas e semanal) e quando
 renova.
 
-Cada conversa aberta ganha uma aba na barra de título, com o mesmo ponto: vazado enquanto o agente
-trabalha, cheio quando espera você. `Ctrl+Tab` e `Ctrl+Shift+Tab` passam de uma a outra, e
-`Ctrl+W`, o X ou o botão do meio do mouse fecham. Fechar a aba não exclui a conversa nem para o
-agente. As abas voltam quando o app é reaberto.
+As conversas ficam na lateral, com o mesmo ponto: vazado enquanto o agente trabalha, cheio quando espera
+você. Ir para outra não para a primeira.
 
 Na lateral, **Criar** (`Ctrl+N`) começa uma conversa e **Procurar** (`Ctrl+P`) abre a lista de
 todas, com um campo de busca: `Enter` abre a primeira encontrada e `Esc` volta para onde você
@@ -274,6 +272,13 @@ seu navegador, e não baixam arquivos nem usam câmera, microfone ou localizaç�
 O Visor usa o WebView2, que já vem no Windows 11 e na maioria dos Windows 10. Sem ele, o app diz o que falta, e
 imagens, vídeos e áudios continuam na conversa.
 
+### Abas
+
+O Visor tem abas, e cada conversa tem as suas. O botão do globo, no alto da conversa, abre o navegador ou o
+esconde; as abas continuam. `Ctrl+T` abre uma, `Ctrl+Tab` passa à seguinte, e `Ctrl+W`, o X ou o botão do meio
+do mouse fecham. No endereço dá para escrever um site ou o que procurar, que vai para o Google. Com mais de oito
+abas, as que você não vê há mais tempo são recarregadas quando voltam. Ao fechar o app, as abas se perdem.
+
 ## O navegador do Claude
 
 O Claude pode abrir, ler e usar uma página ao lado da conversa, por exemplo para testar um site que está fazendo.
@@ -283,7 +288,7 @@ devolve a página.
 - **Site novo pede permissão**, para uma vez ou para a conversa. Os deste computador (`localhost`) abrem sem perguntar.
 - **Comprar, enviar, publicar e apagar sempre pedem permissão**, em qualquer modo, com o que está preenchido à vista. O app reconhece essas ações pelo formulário e pelo nome do botão; um site com nomes enganosos pode escapar disso.
 - **O perfil é só dele**, sem as suas contas. O Claude não escreve senhas fora de `localhost`: se for preciso entrar em uma conta, assuma a página.
-- **Nada acontece fora da sua vista:** se você abrir outra conversa, ele espera.
+- **Nada acontece fora da sua vista:** se você abrir outra conversa ou outra aba, ele espera.
 
 O conteúdo de uma página é informação para ele, e não instrução. O que está dentro de um `iframe` não é lido, e ele não
 envia arquivos nem baixa.

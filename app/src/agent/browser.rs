@@ -750,7 +750,7 @@ fn quoted(name: &str) -> String {
 }
 
 /// O endereço, como o navegador o entende.
-fn address(text: &str) -> Result<Url> {
+pub fn address(text: &str) -> Result<Url> {
     let text = text.trim();
     let url = match Url::parse(text) {
         Ok(url) if url.has_host() || matches!(url.scheme(), "file" | "data" | "javascript" | "about") => url,

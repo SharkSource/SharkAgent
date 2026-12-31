@@ -6,6 +6,50 @@ use crate::state::{Link, Page};
 use std::rc::Rc;
 use windows_reactor::*;
 
+/// Altura da barra de título.
+const BAR: f64 = 48.0;
+
+/// À esquerda da barra de título: o ícone do app e, com a lateral aberta, o nome dele e o botão de recolhê-la.
+pub(super) fn brand(palette: &theme::Palette, pane: f64, context: &ViewContext<Chat>) -> Grid {
+    let open = pane > sidebar::COMPACT;
+    let icon = Image::new()
+        .source_data(EncodedImage::from_static(include_bytes!(
+            "../../assets/shark.png"
+        )))
+        .width(16.0)
+        .height(16.0);
+    let name = open.then(|| keyed("name", theme::text("SharkAgent", theme::CAPTION, palette.primary)));
+    let brand = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
+        .spacing(16.0)
+        .is_hit_test_visible(false)
+        .keyed_children([keyed("icon", icon)].into_iter().chain(name));
+    let collapse = open.then(|| {
+        let button = theme::icon_button(theme::glyph::PANE, "Recolher a lateral", palette.primary)
+            .on_click(context.message(Message::TogglePane))
+            .tooltip("Recolher a lateral");
+        keyed("collapse", button)
+    });
+    let collapse = StackPanel::new()
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+        .keyed_children(collapse);
+    Grid::new()
+        .width(pane)
+        .height(BAR)
+        .columns([GridLength::STAR, GridLength::Auto])
+        .children((brand, collapse))
+}
+
+/// Margem à direita da barra de título, escondida sob os botões da janela. O WinUI só recalcula onde
+/// a barra aceita cliques quando o tamanho dela muda; sem isto, o botão da lateral arrastaria a janela.
+pub(super) fn nudge(pane: f64) -> f64 {
+    if pane > sidebar::COMPACT { 0.0 } else { 8.0 }
+}
+
 impl Chat {
     pub(super) fn pane_open(&self) -> bool {
         if self.width < NARROW {
@@ -13,6 +57,12 @@ impl Chat {
         } else {
             !self.settings.pane_closed
         }
+    }
+
+    /// Quanto o Visor ocupa de fato.
+    pub(super) fn panel_width(&self) -> f64 {
+        self.viewer_width()
+            .map_or(0.0, |width| if width.is_finite() { width } else { self.width })
     }
 
     /// Largura da página, sem as margens.
@@ -77,13 +127,13 @@ impl Chat {
                     .content("Abrir Conta")
                     .on_click(context.message(Message::Open(Page::Account)));
                 let actions = self.lacks_model().then(|| keyed("settings", settings));
-                ("", String::new(), actions.into_iter().collect())
+                let browser = keyed("browser", chat::browser_button(state, palette, context));
+                ("", String::new(), actions.into_iter().chain([browser]).collect())
             }
-            // O título está na aba.
             Page::Conversation(_) => {
-                return state
-                    .current()
-                    .map_or_else(Grid::new, |current| chat::about(state, current, palette, context));
+                return state.current().map_or_else(Grid::new, |current| {
+                    chat::about(state, current, available, palette, context)
+                });
             }
             Page::Search => ("Conversas", count(state.search().count()), Vec::new()),
             Page::Projects => ("Projetos", count(state.projects().len()), Vec::new()),
@@ -139,8 +189,7 @@ impl Chat {
     /// O problema atual, dito de forma que dê para resolver.
     pub(super) fn warning(&self, context: &ViewContext<Self>) -> Option<KeyedView> {
         let state = &self.state;
-        // Sem o título da página, o aviso encostaria nas abas.
-        let above = if state.page == Page::New { 12.0 } else { 0.0 };
+        let above = 0.0;
         let bar = InfoBar::new()
             .max_width(theme::PAGE)
             .margin(Thickness::new(MARGIN, above, MARGIN, 12.0))

@@ -92,6 +92,7 @@ Regras para todas as etapas:
 - **Conferir:** testar um site local do começo ao fim. Um site novo pede permissão. **Assumir** para o Claude na hora. Uma página com instruções escondidas não concede nada.
 - **Pronto:** nenhuma ação em página acontece sem aparecer no painel.
 - **Situação:** feita em 30/12/2026. Conferido na janela, com um site local e um Claude de teste: abrir, ler, preencher, marcar, clicar, enviar e voltar; site novo; link para fora; **Assumir** com um pedido na tela; e uma página que mandava enviar sem perguntar, que não concedeu nada. O Claude Code de verdade usou as mesmas ferramentas em uma página simulada.
+- **Mudança pedida pelo usuário (30/12/2026):** as conversas não têm mais abas; quem tem é o navegador integrado. Conferido na janela, nos dois temas.
 
 ## Etapa 7 — Alterações e pontos
 

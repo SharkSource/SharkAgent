@@ -33,15 +33,18 @@ pub(super) enum Message {
     Navigate(Option<String>),
     Open(Page),
     NewChat,
-    /// Fecha a aba; sem página, a que está na tela.
-    CloseTab(Option<Page>),
+    /// Abre uma aba no Visor.
+    NewTab,
+    SelectTab(u64),
+    /// Fecha a aba do Visor; sem número, a que está à vista.
+    CloseTab(Option<u64>),
     /// Vai para a aba ao lado; verdadeiro é para a esquerda.
     NextTab(bool),
     /// Rola as abas até a da tela; o número diz quantas vezes ainda tentar de novo.
     ShowTab(u8),
     TabHidden(u8),
     /// Aba sob o mouse, que mostra o botão de fechar.
-    HoverTab(Page, bool),
+    HoverTab(u64, bool),
     HoverItem(String, bool),
     /// O clique não era com o botão do meio.
     Nothing,
@@ -216,11 +219,24 @@ pub(super) enum Message {
     Viewer(u64, Happening),
     WidenViewer,
     ReloadViewer,
-    CloseViewer,
+    /// `Esc`: sai da tela inteira ou fecha o que não é um site.
+    LeaveViewer,
+    /// Mostra ou esconde o painel.
+    ToggleViewer,
+    /// Volta à página que o Claude usa.
+    ShowPage,
+    /// O que se escreve no endereço; nada devolve o que havia.
+    Address(Option<String>),
+    /// O campo do endereço recebeu o foco: um clique o seleciona inteiro.
+    AddressFocus,
+    SelectAddress,
+    FocusAddress,
+    Visit,
+    PageBack,
     /// Assume a página que o Claude usa, ou a devolve.
     HoldPage(bool),
-    /// O que a página respondeu ao Claude: a conversa, o pedido e a resposta.
-    PageDone(String, u64, Result<Value, String>),
+    /// O que a página respondeu ao Claude: a aba, a conversa, o pedido e a resposta.
+    PageDone(u64, String, u64, Result<Value, String>),
     /// Abre o endereço no navegador do Windows.
     Browse(String),
     /// Abre o arquivo no programa do Windows.
@@ -278,14 +294,14 @@ impl Chat {
             }
             Message::HoverTab(page, true) => self.hovered_tab = Some(page),
             Message::HoverTab(page, false) => {
-                if self.hovered_tab.as_ref() == Some(&page) {
+                if self.hovered_tab == Some(page) {
                     self.hovered_tab = None;
                 }
             }
             Message::ShowTab(tries) => {
-                let (window, pane) = (self.width, self.pane_width());
-                let offset = tabs::offset(&self.state, window, pane);
-                let extent = tabs::extent(&self.state, window, pane);
+                let panel = self.panel_width();
+                let offset = tabs::offset(&self.state, panel);
+                let extent = tabs::extent(&self.state, panel);
                 let sender = context.sender();
                 let finished = move |result: Result<ScrollViewMetrics, IntegrationError>| {
                     // Logo que uma aba surge, o WinUI às vezes ignora o pedido e a faixa não sai do lugar.
@@ -572,12 +588,29 @@ impl Chat {
             }
             Message::WidenViewer => state.widen_viewer(),
             Message::ReloadViewer => state.reload_viewer(),
-            Message::CloseViewer => state.close_viewer(),
+            Message::LeaveViewer => state.leave_viewer(),
+            Message::ToggleViewer => state.toggle_viewer(),
+            Message::ShowPage => state.show_page(),
+            Message::NewTab => state.new_tab(),
+            Message::SelectTab(serial) => state.select_tab(serial),
+            Message::CloseTab(Some(serial)) => state.close_tab(serial),
+            Message::CloseTab(None) => state.close_this_tab(),
+            Message::NextTab(back) => state.next_tab(back),
+            Message::Address(text) => state.type_address(text),
+            Message::AddressFocus => {
+                self.caret_timer = Some(context.set_timeout(LAYOUT_DELAY, Message::SelectAddress));
+            }
+            Message::SelectAddress => crate::caret::select_all(self.window as _),
+            Message::FocusAddress => {
+                _ = self.refs.address.request_focus();
+            }
+            Message::Visit => state.visit(),
+            Message::PageBack => state.page_back(),
             Message::Browse(address) if is_site(&address) => update::open(&address),
             Message::Launch(found) => files::launch(&found),
             Message::Reveal(path) => files::reveal(&path),
             Message::ClearViewer => {
-                state.close_viewer();
+                state.close_viewers();
                 _ = context.spawn_background(|_| {
                     Message::ViewerCleared(web::clear().map_err(|error| error.to_string()))
                 });

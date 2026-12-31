@@ -356,68 +356,21 @@ fn voice_never_grants_a_permission() {
 }
 
 #[test]
-fn tabs_follow_the_open_conversations() {
+fn leaving_a_conversation_opens_a_new_one() {
     let conversation = |id: &str| Page::Conversation(id.into());
     let mut state = started();
-    assert_eq!(state.tabs, [conversation("s")], "a aba nova virou a conversa");
-    state.event(Event::Conversations {
-        items: vec![
-            item("s", r"C:\proj"),
-            item("b", r"C:\proj"),
-            item("c", r"C:\proj"),
-        ],
-    });
-    state.new_conversation(None);
-    state.new_conversation(None);
+    let items = ["s", "b", "c"].map(|id| item(id, r"C:\proj"));
+    state.event(Event::Conversations { items: items.into() });
+    // Ir a outra não interrompe nem esquece a primeira.
     state.show(conversation("b"));
-    state.show(Page::Settings);
-    state.show(conversation("s"));
-    assert_eq!(state.tabs, [conversation("s"), Page::New, conversation("b")]);
-
-    state.next_tab(true);
-    assert_eq!(state.page, conversation("b"));
-    state.next_tab(false);
-    assert_eq!(state.page, conversation("s"));
-    // Fechar não interrompe nem esquece a conversa.
-    let check = Command::CheckFolder {
-        work_dir: r"C:\proj".into(),
-    };
-    assert_eq!(state.close_tab(&conversation("s")), [check]);
-    assert_eq!(state.page, Page::New);
     assert_eq!(state.signal("s"), Signal::Working);
-    assert_eq!(state.saved_tabs(), Some(vec!["b".to_owned()]));
-    state.close_tab(&conversation("b"));
-    assert_eq!(state.page, Page::New, "fechar outra aba não muda a tela");
-    state.close_tab(&Page::New);
-    assert_eq!(
-        (state.page.clone(), state.tabs.len()),
-        (Page::New, 1),
-        "sempre sobra uma"
-    );
-
-    // Excluir a conversa na tela leva à aba vizinha, que precisa ser carregada.
-    state.show(conversation("b"));
-    state.show(conversation("c"));
-    let commands = state.delete("c".into());
-    assert!(matches!(&commands[0], Command::OpenConversation { session_id } if session_id == "b"));
-    assert_eq!(state.tabs, [Page::New, conversation("b")]);
-}
-
-#[test]
-fn tabs_come_back_when_the_app_opens() {
-    let mut state = ready();
-    state.restoring = Some(vec!["b".into(), "apagada".into()]);
-    assert_eq!(
-        state.saved_tabs(),
-        None,
-        "ainda não pode gravar por cima das antigas"
-    );
-    state.event(Event::Conversations {
-        items: vec![item("a", r"C:\proj"), item("b", r"C:\proj")],
-    });
-    assert_eq!(state.tabs, [Page::Conversation("b".into()), Page::New]);
+    let delete = |id: &str| Command::DeleteConversation {
+        session_id: id.into(),
+    };
+    assert_eq!(state.delete("c".into()), [delete("c")]);
+    assert_eq!(state.page, conversation("b"), "a da tela continua");
+    assert_eq!(state.delete("b".into()).last(), Some(&delete("b")));
     assert_eq!(state.page, Page::New);
-    assert_eq!(state.saved_tabs(), Some(vec!["b".to_owned()]));
 }
 
 #[test]
@@ -1202,7 +1155,7 @@ fn organizes_conversations() {
 
     state.show(Page::Conversation("2".into()));
     state.change("2".into(), ItemChange::Archive(true));
-    assert!(!state.tabs.contains(&Page::Conversation("2".into())));
+    assert_eq!(state.page, Page::New);
     assert_eq!(state.places().sections, ["Trabalho"]);
     assert_eq!(found(&state), ["1", "3", "2"], "as arquivadas vão para o fim");
     assert_eq!(state.projects().last().unwrap().conversations, 2);

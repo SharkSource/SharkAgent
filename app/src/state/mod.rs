@@ -9,7 +9,6 @@ mod draft;
 mod extensions;
 mod places;
 mod speech;
-mod tabs;
 #[cfg(test)]
 mod tests;
 mod viewer;
@@ -132,10 +131,6 @@ impl Dialog {
 pub struct State {
     pub link: Link,
     pub page: Page,
-    /// Conversas abertas em abas; `Page::New` aparece no máximo uma vez.
-    pub tabs: Vec<Page>,
-    /// Abas da última vez, até a lista de conversas dizer quais ainda existem.
-    pub restoring: Option<Vec<String>>,
     pub account: Account,
     /// Modelo da próxima conversa, pela posição em `account`.
     pub model: Option<usize>,
@@ -202,8 +197,13 @@ pub struct State {
     pub talk: Option<Talk>,
     /// Conversa interrompida pela voz: ao parar, recebe a mensagem que está na caixa.
     cut: Option<String>,
-    pub viewer: Option<Viewer>,
-    /// O que o Claude pediu à página aberta; a janela esvazia.
+    /// As abas do Visor, de todas as conversas.
+    pub viewers: Vec<Viewer>,
+    /// O Visor ocupa a janela, por escolha do usuário.
+    pub viewer_full: bool,
+    /// O painel está escondido, com as abas dele.
+    pub tucked: bool,
+    /// O que as páginas abertas precisam fazer; a janela esvazia.
     pub errands: Vec<Errand>,
     /// Quantos conteúdos o Visor já abriu.
     viewed: u64,
@@ -216,8 +216,6 @@ impl State {
         Self {
             link: Link::Connecting,
             page: Page::New,
-            tabs: vec![Page::New],
-            restoring: None,
             account: Account::default(),
             model: None,
             list: Vec::new(),
@@ -258,7 +256,9 @@ impl State {
             dictating_on: Page::New,
             talk: None,
             cut: None,
-            viewer: None,
+            viewers: Vec::new(),
+            viewer_full: false,
+            tucked: false,
             errands: Vec::new(),
             viewed: 0,
         }
@@ -315,14 +315,11 @@ impl State {
             self.reading = None;
             self.cancel_dictation();
             self.talk = None;
-            // A do Claude fica como está, escondida: ele pode estar no meio de algo.
-            self.viewer.take_if(|viewer| !viewer.shown.is_browser());
-        }
-        let has_tab = matches!(page, Page::New | Page::Conversation(_));
-        if has_tab && !self.tabs.contains(&page) {
-            self.tabs.push(page.clone());
+            // As abas ficam, escondidas, até a conversa delas voltar.
+            self.viewers.retain(|viewer| !viewer.whole);
         }
         self.page = page;
+        self.refresh_page();
         match &self.page {
             Page::Conversation(session_id) => {
                 let session_id = session_id.clone();
@@ -365,6 +362,17 @@ impl State {
         commands
     }
 
+    /// A conversa foi arquivada ou excluída: se estava na tela, dá lugar a uma nova.
+    pub(super) fn drop_conversation(&mut self, session_id: &str) -> Commands {
+        let page = Page::Conversation(session_id.to_owned());
+        self.drop_tabs(&page);
+        if self.page == page {
+            self.new_conversation(None)
+        } else {
+            Vec::new()
+        }
+    }
+
     // Eventos do agente
 
     pub fn event(&mut self, event: Event) -> Commands {
@@ -403,12 +411,6 @@ impl State {
                     }
                 }
                 self.list = items;
-                if let Some(mut ids) = self.restoring.take() {
-                    ids.retain(|id| self.list.iter().any(|item| item.session_id == *id));
-                    let mut tabs: Vec<_> = ids.into_iter().map(Page::Conversation).collect();
-                    tabs.retain(|tab| !self.tabs.contains(tab));
-                    self.tabs.splice(0..0, tabs);
-                }
                 return commands;
             }
             Event::Library {
@@ -707,10 +709,7 @@ impl State {
         }
         let say = conversation.say(message);
         self.open.insert(session_id.clone(), conversation);
-        // A aba nova vira a da conversa, no mesmo lugar.
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| **tab == Page::New) {
-            *tab = Page::Conversation(session_id.clone());
-        }
+        self.move_tabs(&session_id);
         // Se o usuário já foi para outra tela, a conversa começa em segundo plano.
         if self.page == Page::New {
             self.page = Page::Conversation(session_id);

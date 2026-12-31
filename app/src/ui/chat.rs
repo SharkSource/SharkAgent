@@ -15,8 +15,8 @@ use crate::content::{self, size};
 use crate::diff::{Block, Kind};
 use crate::protocol::{Display, EFFORTS};
 use crate::state::{
-    ChoiceKind, Conversation, Dictation, Entry, File, MAX_FOLDERS, Mention, Page, State, Step, folder_name,
-    remaining, style_name,
+    ChoiceKind, Conversation, Dictation, Entry, File, MAX_FOLDERS, Mention, Page, Signal, State, Step,
+    folder_name, remaining, style_name,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -42,7 +42,9 @@ pub struct Refs {
     pub search: ElementRef<TextBox>,
     /// A lista da "/" e do "@".
     pub choices: ElementRef<ScrollView>,
+    /// As abas do Visor e o endereço da que está aberta.
     pub tabs: ElementRef<ScrollView>,
+    pub address: ElementRef<TextBox>,
 }
 
 impl Refs {
@@ -53,14 +55,48 @@ impl Refs {
     }
 }
 
-/// A pasta da conversa e o menu dela, no alto da página.
+/// Mostra ou esconde o Visor. Diz também quando o Claude espera a página dele.
+pub fn browser_button(state: &State, palette: &Palette, context: &ViewContext<Chat>) -> View {
+    let (name, hint) = match (state.is_page_wanted(), state.viewer().is_some()) {
+        (true, _) => (
+            "Voltar à página do Claude",
+            "O Claude espera para usar a página dele",
+        ),
+        (_, true) => ("Esconder o navegador", "Esconder o navegador; as abas continuam"),
+        _ => ("Navegador", "Navegador"),
+    };
+    if state.is_page_wanted() {
+        let content = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                sidebar::signal(palette, Signal::Waiting),
+                line(name, BODY, palette.primary),
+            ));
+        return Button::new()
+            .content(content)
+            .automation_name(name)
+            .on_click(context.message(Message::ShowPage))
+            .tooltip(hint);
+    }
+    icon_button(glyph::WEB, name, palette.primary)
+        .on_click(context.message(Message::ToggleViewer))
+        .tooltip(hint)
+}
+
+/// O título da conversa, a pasta e o menu dela, no alto da página.
 pub fn about(
     state: &State,
     conversation: &Conversation,
+    available: f64,
     palette: &Palette,
     context: &ViewContext<Chat>,
 ) -> Grid {
     let item = &conversation.item;
+    let title = line(state.title(&item.session_id), BODY, palette.primary)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .max_width((available * 0.5).max(120.0))
+        .automation_heading_level(AutomationHeadingLevel::Level1);
     let options = icon_button(glyph::MORE, "Opções da conversa", palette.primary)
         .menu(sidebar::conversation_menu(&state.places(), item, context));
     let folder = labeled(
@@ -72,16 +108,31 @@ pub fn about(
         keyed(
             "folder",
             folder
+                .grid_column(1)
+                .margin(Thickness::new(12.0, 0.0, 0.0, 0.0))
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .tooltip(&item.work_dir),
         ),
-        keyed("options", Border::new().grid_column(2).content(options)),
+        keyed("title", title),
+        keyed(
+            "browser",
+            Border::new()
+                .grid_column(3)
+                .content(browser_button(state, palette, context)),
+        ),
+        keyed("options", Border::new().grid_column(4).content(options)),
     ];
     if let Some(tasks) = work::tasks_button(conversation, palette, context) {
-        parts.push(keyed("tasks", Border::new().grid_column(1).content(tasks)));
+        parts.push(keyed("tasks", Border::new().grid_column(2).content(tasks)));
     }
     Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .columns([
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
         .column_spacing(4.0)
         .margin(Thickness::new(MARGIN, 8.0, MARGIN, 8.0))
         .keyed_children(parts)

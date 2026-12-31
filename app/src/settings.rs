@@ -40,8 +40,6 @@ pub struct Settings {
     pub code_font: String,
     /// O usuário recolheu a lateral.
     pub pane_closed: bool,
-    /// Conversas nas abas, para reabri-las na próxima vez.
-    pub tabs: Vec<String>,
     pub projects: Vec<ProjectMark>,
     /// Escolhas da última conversa iniciada, para a próxima começar igual.
     pub work_dir: String,
